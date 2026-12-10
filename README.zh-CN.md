@@ -1,0 +1,463 @@
+# binrestore
+
+> 状态：预览版 0.2.0。这是研究代码，不是成品。
+
+五条免责，按会坑到你的程度排序：
+
+1. 只管 x86-64 的 C 代码。Rust、C++、Go 的运行时语义（Result 判别位、panic 路径、虚表、RTTI）在这个工具看到之前就已经丢了，别指望还原出能跑的程序。
+2. 指令模型之外的东西——AVX、AVX-512、x87、MMX、异常处理、TLS——会变成一条注释加一个未知值。输出照样能编译，也照样是错的。
+3. 优化构建比调试构建还原得好。`-O0` 里那种跳到下一条指令的短路守卫目前会丢，反编译出来的条件可能看着干净，但算错。
+4. ELF 是二等公民：SysV 浮点参数不识别，`float`、`double` 形参会变成整数。
+5. 可读性还没做完：goto 多、表达式重复、没有结构体、数组、指针类型。能保证的是位精确，不是好看。
+
+不提供任何担保。要依赖某段输出，就把它编回去和原版做行为对比，`binrestore differ` 就是干这个的。
+
+纯 Python 从零实现的二进制 → 伪 C 反编译工具。
+
+把 PE / ELF / 裸二进制丢进去，得到能编译的 C 代码、函数边界、控制流图、交叉引用和字符串。
+指令解码只用 [capstone](https://github.com/capstone-engine/capstone)，不依赖 IDA、Ghidra 或任何商业 SDK。
+
+> 目标不是替代 IDA，而是整条流水线不到 8000 行，你可以完整读懂并随意改。
+
+下面这个函数原本写的是 `int64_t d = a - b; return (uint64_t)(d < 0 ? -d : d);`，
+编译器发的是两条减法，再用第一条减法的标志位二选一：
+
+```
+sub  rax, rdx        ; a - b，直译模型会丢掉这组标志位
+sub  rdx, rcx        ; b - a
+cmovge rax, rdx      ; a >= b ? b - a : a - b
+```
+
+```
+$ binrestore dec diff_corpus.dll --func c_absdiff
+uint64_t c_absdiff(uint64_t a1, uint64_t a2) {
+    return (int64_t)a2 >= (int64_t)a1 ? a2 - a1 : a1 - a2;
+}
+```
+
+把它读成「`a - b` 的结果为负」在减法溢出时就错；把第二条减法的标志位当成条件，分支直接
+反过来。`binrestore differ` 就是把两个版本喂同样的输入，这两种错都跑得出来。
+
+---
+
+## 安装
+
+需要 Python 3.9 以上。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+脚本会建 `.venv`、装 `capstone` / `pefile` / `networkx`、注册 `binrestore` 命令并跑自检。
+
+Linux / macOS：
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .
+binrestore selftest
+```
+
+国内网络可先设镜像再装：
+
+```powershell
+$env:PIP_INDEX_URL = "https://mirrors.huaweicloud.com/repository/pypi/simple"
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+---
+
+## 命令
+
+| 命令 | 作用 |
+|------|------|
+| `info` | 节区、入口点、导入导出 |
+| `funcs` | 列出识别到的函数（地址 / 大小 / 指令数） |
+| `dis` | 反汇编指定范围 |
+| `dec` | 还原伪 C，单函数或批量 |
+| `strings` | 提取数据段里的可打印字符串 |
+| `xref` | 谁引用了这个地址 |
+| `graph` | 导出 CFG 为 Graphviz dot |
+| `differ` | 把还原出来的函数和原二进制放在一起盲调，比对返回值 |
+| `selftest` | 跑内置回归样本 |
+
+模型表达不了的指令不会悄悄消失：它在输出里留一条注释，同时整次运行的统计打到 stderr：
+
+```
+$ binrestore dec avx.dll --func avx_add
+void avx_add() {
+    // [WARN] Unmodeled instruction: vmovups ymm0, ymmword ptr [rcx]
+    // [WARN] Unmodeled instruction: vaddps ymm0, ymm0, ymmword ptr [rdx]
+    // [WARN] Unmodeled instruction: vmovups ymmword ptr [r8], ymm0
+    return;
+}
+
+[Warning] 3 unmodeled instructions found (e.g., at 0x180001004). Semantic accuracy may be degraded. Use --strict to abort on unknown instructions.
+```
+
+加 `--strict` 就在第一条未知指令上直接终止，适合放进流水线：
+
+```
+Error: Strict mode enabled. Unmodeled instruction 'vmovups' encountered at 0x180001004. Aborting.
+```
+
+`--interactive` 默认关闭，脚本里永远不会弹提示：只有显式加上这个参数、且单个函数的未知指令达到十条以上，才会在打印该函数前问一次 `[y/N]`。
+
+文件头既不是 `MZ` 也不是 ELF 时，auto 模式直接拒绝：
+
+```
+Error: Unsupported file format. binrestore only supports PE, ELF, and Raw binaries.
+```
+
+裸二进制仍然能用，但必须自己说明：`--mode raw`。
+
+典型用法：
+
+```bash
+binrestore info notepad.exe
+binrestore funcs notepad.exe -n 30 --min-size 32
+binrestore dec notepad.exe --func sub_140001cb4 --asm
+binrestore dec notepad.exe --all -n 20 --out out/notepad
+binrestore xref notepad.exe --addr 0x1400270f0
+binrestore graph notepad.exe --func sub_140001cb4
+```
+
+裸二进制（shellcode、固件片段、手写样本）需要指定加载基址：
+
+```bash
+binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
+```
+
+---
+
+## 擅长什么
+
+- 函数发现三重兜底：符号/导出表、递归下降跟 `call`、序言特征扫描。即使是 strip 过的 release 版本也能拿到大部分真实边界。
+- 控制流还原：基本块、支配树、自然循环，重建 `if / if-else / while / do-while`。
+- 表达式折叠：寄存器搬运消失，`a * 2 + b` 保留为表达式而不是五条 `mov`。
+- 循环变量实体化：循环内既写又读的寄存器变成真变量，循环体不会是空的。
+- 栈槽、参数、全局、导入名都能还原。
+- 浮点参数与返回值：没写过就被读的 `xmm` 寄存器按 Windows 的位置规则记成参数
+  （`xmmK` 是第 K+1 个参数），签名叫 `float a3`；调试构建里参数在序言被溢出到栈上
+  也照样认得出来；最后一次标量写落在 `xmm0` 而不是 `rax` 的函数，返回类型是
+  `float`/`double`，`return *(float*)&xmm0;`。
+- 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
+- 密集 `switch`：走跳转表的间接跳转会被跟到每个目标（clang 的表里是相对表基址的偏移，
+  MSVC 的表里是相对模块基址的偏移，表另有位移），还原成以 case 下标为值的 `switch`，
+  case 的函数体会被找回来而不是丢掉。
+- 指令覆盖：`lock` 前缀系列（`xadd`/`cmpxchg`/`and`/`dec`）、`sbb`/`adc` 的借位、
+  SSE 搬运与运算（`movsd`/`xorps`/`addsd`…）、单操作数 `mul`、`cpuid`/`rdtsc`/`xgetbv`、
+  `int 0x29`→`__fastfail`、`bnd` 前缀分支、`bt`/`bts`/`btr`、溢出位分支（`jo`/`cmovo`）
+  都能还原成表达式或语句。
+- 方向标志：`rep movs`/`stos` 会跟随 `std`/`cld`，反向拷贝渲染成调整过起始指针的调用，
+  不会静默变成正向 `memcpy`。
+- 跨块条件：编译器常把 `cmp` 放前一块、`jcc` 放后一块，还会用一个 `cmp` 喂两条分支
+  （`cmp; ja L1; je L2`）；合并点现在也会在所有前驱标志一致时继承 `(cmp, carry, overflow)`。
+- 虚调用保留槽位：`call qword ptr [rcx+0x10]` 还原成 `(*(a1 + 0x10))(a1)`，并附
+  `// indirect call through a1 + 0x10`，调用图里能看到用了哪个槽，而不是裸 `(*fn_ptr)`。
+- 比较按操作数宽度、分有符号/无符号：`cmp ecx, edx; jl` 输出 `(int32_t)a1 < (int32_t)a2`，
+  `ja` 输出 `(uint32_t)a1 > (uint32_t)a2`。把 64 位参数拿来按 64 位比，是这类工具最隐蔽的谎。
+- 除法两半都建了模：`div ecx` 同时写商和余数，后面的 `mov eax, edx` 输出 `a1 % 3`（原来直接丢失）；
+  `movsxd rax, ecx` 从 32 位符号扩展成 `(int64_t)(int32_t)a1`（原来错成 `(int64_t)a1`）。
+- 标量浮点：`cvtsi2sd` / `addsd` / `mulsd` / `sqrtsd` / `cvttsd2si` 走 XMM 寄存器的类型化视图，
+  输出 `*(double*)(&xmm0) = sqrt((double)(int32_t)a1);`；`ucomisd` 按 double 比，
+  `jp`/`jnp` 变成 `__builtin_parity((uint8_t)(a - b))`，`bswap`、`movd`/`movq` 的 GPR↔XMM 通道搬运也建了模。
+- 打包 SSE 按指令名建助手：每条通道指令输出成一条同名调用 —— `cvtdq2pd` 变
+  `xmm0 = __v_cvtdq2pd(xmm1)`，`psrlq` 变 `xmm0 = __v_psrlq(xmm0, 8)`，`paddd` 变 `__v_paddd(xmm0, xmm1)`。
+  助手保留指令本身的操作数顺序和通道语义，所以数据流还在，也不会再把浮点打包加当成整数加。
+  `pextrb`/`pextrw`/`pextrd`/`pextrq` 这类“从向量里抽一个通道到通用寄存器”的指令也算通道指令，
+  输出 `__v_pextrw(xmm3, 2)`，抽取结果零扩展，不再退化成未知值。
+  XMM 寄存器整体是一个 `unsigned __int128`，`*(double*)(&xmm0)` 就是它的低通道标量视图。
+- `mul`/`imul` 两个半区都写：`mul ecx` 同时给出 `rax = eax * ecx` 和
+  `rdx = __mulhi_u32(eax, ecx)`，后面的 `mov eax, edx` 才不会读到过期的 rdx。
+- 移位的进位变成掩码：`shr eax, 5; sbb eax, eax` 是编译器造 `-(bit)` 的固定套路，
+  现在把 CF 建模成“移出去的那一位”，整对输出成 `-(a1 >> 4 & 1)`。
+- 控制字不再丢：`stmxcsr`/`ldmxcsr`、`fnstcw`/`fldcw` 落到 `mxcsr` / `fpucw` 伪寄存器，
+  存取成对的保存/恢复能看见了。
+- 初始赋值不再被吃掉：只有后一次写不读前一次的结果时才折叠，`x = a; x = x + 5` 两行都保留。
+- 内联预算：值是按替换方式内联的，所以 `x = (x * 0x820) + (x >> 2)` 这类链每跑一遍长度翻倍。
+  超过 96 个节点就落进 `t1`、`t2`… 临时变量。没有这条，`shell32.dll` 里一个 477 条指令的
+  散列循环会长到 2^36 个节点，直接跑不完。
+- 不会被“过期值”骗：实在无法还原的指令仍然输出注释，同时把它的目标标成未知（`unk_4011a3`），
+  后面再读到它不会悄悄拿到上一次的旧值。
+- 生成的 C 真的能编译：`dec --all --out DIR` 会顺带写出 `binrestore_prelude.h`（通道助手）
+  和 `binrestore_globals.c`（全局存储）。编译门把「反编译出来的每个 .c 都过一遍编译器」当成
+  硬指标：`-Wall -Wextra -Werror`，告警即失败。四个 Windows 模块加两个 ELF 共享对象，4141 个文件、0 失败：
+
+  | 目标 | 函数数 | 文件数 | 失败 | 耗时 |
+  |------|--------|--------|------|------|
+  | `msvcrt.dll` | 1520 | 1521 | 0 | 367 s |
+  | `ucrtbase.dll` | 1200 | 1201 | 0 | 290 s |
+  | `kernel32.dll` | 800 | 801 | 0 | 198 s |
+  | `advapi32.dll` | 600 | 601 | 0 | 149 s |
+  | ELF64 `.so`（zig + musl） | 6 | 7 | 0 | 2 s |
+  | ELF32 `.so`（zig + musl） | 9 | 10 | 0 | 3 s |
+
+  两个 ELF 是用跑门的同一个编译器现编的，PE 和 ELF 两条链路都有真实端到端验证：
+
+  ```
+  zig cc -target x86_64-linux-musl -O1 -shared -fPIC t.c -o t64.so
+  zig cc -target x86-linux-musl   -O1 -shared -fPIC t.c -o t32.so
+  python scripts/compile_gate.py t64.so t32.so -n 500
+  ```
+
+  为走到 0 共修掉十三类真问题，归成五组：
+
+  - 与 C 库重名的符号：定义或导入叫 `sqrt`、`strspn`、`isalnum` 会和编译器内建冲突，
+    `strspn(a, b, c)` 这种多传一个寄存器参数的调用直接编译失败；统一改名为 `imp_*`，真名留在
+    文件头注释里。ELF 里真的定义了 `vsprintf` 也是同一堵墙，所以冲突表补齐了
+    `<stdio.h>` / `<wchar.h>` 的 varargs 家族。
+  - 局部变量零初始化：原来存在未初始化读取的 UB。
+  - 一个槽位一个宽度：分析按指令宽度读寄存器，同一槽位会以 `uint32_t` 和 `uint64_t` 同时
+    出现。现在局部变量按最宽的那次使用声明，而不是第一次：64 位比较撞上 32 位声明会变成
+    「恒假」，`uint32_t v; v << 32` 在 C 里是 UB 也不是机器算出的值（操作数加宽）。
+  - 字面量：`0x8000000000000000` 没有带符号 64 位类型（补 `ull`）、超过 2^64 拆成两段拼、
+    低于 `INT64_MIN` 的负数手常量（极常见的 `0x7fffffffffffffff` 掩码被符号扩展就是这种）
+    改印成补码十六进制，而不是编译器读成无符号的十进制。
+  - 调用与括号：`pshufd`/`pshuflw`/`pshufhw` 的立即数是指令的一部分而不是第三个实参；
+    自调用必须和本文件定义的函数原型对齐（少的补 0、多的截掉）；跳回自己入口的桩会变成
+    无限递归，prelude 里按需静音；槽位解析失败时原来印出未声明的 `fn_ptr`；`a == b | c`
+    合法但所有编译器都会告警，比较嵌在位运算下面统一加括号，混合符号比较补的 cast 也要
+    括起来（cast 只作用于第一个操作数）。
+  - `palignr` 立即数 ≥16 原来错返 0，而不是移出来的目标字节。
+
+`scripts/prelude_check.c` 是编译门的另一半：把真正的 prelude 和 `<immintrin.h>` 放在一起编译，
+逐个助手与它代表的指令做逐位比对（打包整数运算、通道移位、shuffle、`palignr`、六种转换、
+各宽度的乘法高位，64 轮随机 + 越界/NaN 用例），输出 `3013 checks, 0 mismatch(es)`。
+
+prelude 里还按需关掉了几条机械告警（未使用的标签/参数/只写变量、clang 的 `()` 弃用提示、
+跳回自身的桩造成的无限递归、二进制自己就往空指针写的 store）。它们是寄存器模型的副产品
+而不是缺陷；凡是会指向「算错值」的告警一条都没关。
+
+实测（三个 Windows 二进制、全部函数）。下表计数含 thunk 和小于 16 字节的函数，
+所以比 `dec --all` 默认写出的多（这三份分别是 289 / 233 / 1520 个）：
+
+| 指标 | notepad.exe (298) | winmm.dll (380) | msvcrt.dll (1652) |
+|------|-------------------|-----------------|-------------------|
+| 有语句输出 | 100% | 100% | 100% |
+| 无残留块（`if`/`while` 结构完整） | 82.2% | 83.2% | 74.9% |
+| 仅注释兜底的指令 | 0 行 | 0 行 | 3 行 |
+| `goto` 行数 | 686 | 1724 | 11830 |
+| C 行数 | 15553 | 19519 | 138633 |
+| 耗时 | 1.2s | 1.6s | 12.6s |
+
+msvcrt 这一列最能说明问题：1652 个函数、138633 行输出，只剩 3 条注释，
+而且全是标志位在别的块里设的条件跳转（`jns`、`jle`）和一条借位未知的 `sbb`。
+上一轮同一次跑是 280 条，几乎全是 SSE。`kernel32.dll` 前 600 个函数现在只剩 1 条，
+`shell32.dll` 前 1200 个函数 5 条 —— 后者是在修掉内联爆炸之后才跑得出来的。
+
+`goto` 这一列是上一条的代价：结构器证明不了形状的边，一律写成显式跳转，
+因为悄悄丢边能换来更短更漂亮但算错的代码。能控制的是跳转周围的噪音：
+紧跟在 `L:` 前一行、什么也不做的 `goto L` 已经折掉，连续跳到同一标签的条件
+合成一条 `||`，函数体末尾那个 `return;` 不再和收尾的 `return;` 重复。
+
+同一个输入，输出逐字节相同。这条不是白来的：寄存器集合、合并点、声明列表天然无序，
+直接遍历它们会让同一个二进制的函数序言赋值每次都换个顺序。现在这类遍历都按一个
+全序键排序（参数序号、栈偏移、名字），notepad.exe 的 298 个函数在四个不同的
+`PYTHONHASHSEED` 下哈希一致。
+
+## 差分执行
+
+编得过只能证明类型对得上，证明不了算得对 —— 有很长一段时间，一个错的 `jl`
+或一个建模错的 `sub` 编译起来完美无缺。`binrestore differ` 补的就是这一环：
+把反编译出来的函数体和原二进制放在同一组输入下盲调，比对返回值。
+
+它要求机器上有 C 编译器：`gcc`、`clang`、`cc`、MSVC 任意一个都行；一个都没有的话
+`pip install ziglang` 就够了（这个轮子约 100 MB）——工具会顺着自己所在的解释器去找，不需要配 PATH。
+`scripts/compile_gate.py` 同理。
+
+```bash
+zig cc -target x86_64-windows-gnu -O1 -shared -o out/diff_corpus.dll scripts/diff_corpus.c
+binrestore differ out/diff_corpus.dll -n 0 --rounds 64
+```
+
+第一行需要任意一个 x86_64 C 编译器；`scripts/build_corpus.py` 会自动找一个并做同样的事。
+
+```
+screen  : 11 eligible, 669 skipped
+          memory 224, vector 188, call 126, string op 75, not exported 24, indirect call 23, global 8, global write 1
+run     : 11 functions x 64 rounds, 6.4s
+          exact 64-bit agree : 11
+OK: 11 function(s), 11 exact, 0 mismatch(es)
+```
+
+只测能盲调的函数。参数是不是指针、要不要建内存模型，决定了一个函数能不能测。
+筛在指令层做，而不是在 lift 之后的 IR 上：内联会把内存访问吃干净 ——
+`__AdjustPointer` 读 `[rdx]` 的那条指令并进一条普通赋值后，body 里已经看不见访存，
+只看 IR 会把它当成纯函数，传个假指针进去直接把进程打崩。被拒绝的：`call` /
+间接 call / 尾调用、字符串指令、非栈基址的访存操作数、索引式 RIP 表、
+`xmm`/`ymm`/`mm`/`k` 寄存器。栈槽放行，`lea` 不算解引用。第二层过一遍 IR：
+全局必须是只读（ROM 或文件里为 0 的 `.bss`）且不被写；有除法时让输入避开 0。
+
+为什么按四个宽度比。原型是猜的：`uint64_t f(uint64_t, ...)`。返回 `int` 的函数
+`rax` 高半是未定义的，按 64 位比就会因为垃圾高位判错。所以每个函数在 64/32/16/8
+四个宽度上分别比，只有四个宽度、所有轮次全一致才算 exact。
+
+隔离。每个函数一个子进程（`python -m binrestore.diffexec --worker job.json`），
+原型猜错导致段错误只损失一个函数，不会带走整轮。
+
+符号撞名。导出名会和 harness 链接的 C 运行时撞车 —— `fpreset` 撞 mingw 的
+`CRT_fp10.obj`。撞了的符号在生成的定义里整体改名为 `br_g_<addr>`，harness 保留自己的。
+
+语料是 `scripts/diff_corpus.c`：18 个手写的整数函数，覆盖 `switch`、嵌套 `if`、
+`do/while`、旋转、混合宽度、`div`/`mul` 两半、符号扩展。它挣到了自己的位置 ——
+下面每一条都是它（而不是编译门）抓出来的：
+
+| 差分抓到的缺陷 | 位置 |
+|---|---|
+| 64 位 `jl`/`jge` 按无符号还原 | `lift._as_width` |
+| `sub` 后的关系比较按结果建模，而不是按两侧操作数 | `lift._track_carry` |
+| 合并点丢值，`abs`/`divmod`/`gcd` 直接返回 0 | `lift._merge_regs` |
+| `div`/`mul` 的隐式写，寄存器实体化之后丢失 | `lift._store_reg_value` |
+| 商和余数互相覆盖对方的输入 | `lift` 的 div 操作数固定 |
+| `mov r8, rdx` 之后 `xor edx, edx`，把除数清零 | `lift._snapshot_dependents` |
+| `rol`/`ror` 当成普通移位还原 | `lift` 的旋转处理 |
+| 8/16 位写不截断寄存器其余部分 | `lift._store_partial` |
+| 变量移位计数没有按宽度掩码 | `lift` 的移位掩码 |
+
+诚实的边界：碰到内存的函数没法这样测，而真实模块里绝大多数都碰内存。
+`msvcrt.dll` 里有 11 个函数合格，`ucrtbase.dll` 11 个，`kernel32.dll` 3 个。
+合格的那几个是真的被验证过的 —— 这比编译门能说的话多得多。
+
+## 做不到什么
+
+- 还原原始标识符名字、注释、宏 —— 编译期就没了。
+- 精确撤销优化（内联、循环展开、指令调度）。
+- 标志位在某个块里设置、却在有多个前驱的块里被测试的情况：汇合点能继承“大家都同意”的标志，
+  但从远处块来的 `jcc` 仍然只能输出注释。
+- `scas`/`cmps` 字符串比较：结果标志直接喂给后面的 `jcc`，目前保留成注释而不猜。
+- 类型恢复（参数仍是 `uint64_t`）。
+- 跳转表 `switch`、SEH / C++ 异常表。
+- 加壳、OLLVM 混淆、VMProtect 虚拟化 —— 得先脱壳。
+- ARM64 语义（目前只有基础反汇编）。
+- MSVC 编不了生成的 C：寄存器桶用的是 `unsigned __int128`，MSVC 没有这个类型；请用
+  GCC / Clang，且按 C11/C17 编译（C23 把 `()` 声明当 `(void)`，会拒绝那些参数个数未知的调用）。
+- 差分执行只覆盖纯整数函数：凡是要解引用指针的，harness 里没有内存模型可依，
+  真实模块里绝大多数函数在比对之前就被筛掉了。
+
+一个二进制对应无穷多个源码，任何工具（包括 IDA）都只能给出一种合理的等价形式。
+
+---
+
+## 流水线
+
+```
+文件 -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
+```
+
+1. loader — PE 用 `pefile`，ELF 手写解析（零依赖），统一按虚拟地址寻址。
+2. funcs — 函数发现，证据强的先用。
+3. cfg — 切块、连边、算支配集、找回边。
+4. lift — 寄存器近似 SSA；只有写内存才产生语句；`cmp`/`test` 变成待定条件，由后面的 `jcc` 消费。
+5. structurize — 重建 `if` / `else` / `while`；两臂的汇合点取「双方都能到的第一个块」，
+   最多试几个候选，证明不了就写成显式跳转 —— 宁可难看，不可猜错。
+6. naming + emit — 编栈槽号、命名函数、按优先级打印 C。
+
+`binrestore differ` 复用同一条流水线跑导出表，然后把结果和原二进制放进子进程逐个比对。
+
+详细原理（为什么“完美还原”不可能、折叠与实体化的具体规则、每个启发式的失效点）见
+[`docs/architecture.md`](docs/architecture.md)（英文）或 [`docs/architecture.zh-CN.md`](docs/architecture.zh-CN.md)（中文）。
+
+---
+
+## 可选 LLM 增强
+
+提升后你拿到的是 `v1 / v2 / r_rax`。想要语义化命名和注释：
+
+```bash
+export BINRESTORE_ALLOW_REMOTE=1
+export BINRESTORE_API_KEY="sk-..."
+export BINRESTORE_API_BASE="https://api.deepseek.com/v1"   # 可选
+export BINRESTORE_MODEL="deepseek-chat"                     # 可选
+
+binrestore dec target.exe --func sub_140001cb4 --llm
+```
+
+模型只被允许改名和写注释，控制流和算术不许动 —— 结果仍需人工核对。
+
+这个通道是双重开关：只配 key 不会生效。没设 `BINRESTORE_ALLOW_REMOTE=1` 时，`--llm` 直接报错退出，而不是把你的二进制还原结果悄悄传到别人的接口上。
+
+---
+
+## 目录
+
+```
+binrestore/
+├── install.ps1            Windows 一键安装
+├── src/binrestore/
+│   ├── loader.py          PE / ELF / raw 加载
+│   ├── disasm.py          capstone 封装、寄存器归一化
+│   ├── funcs.py           函数发现
+│   ├── cfg.py             基本块、支配树、循环
+│   ├── ir.py              表达式 / 语句 IR
+│   ├── lift.py            指令 → IR（核心）
+│   ├── structurize.py     控制流结构化
+│   ├── diffexec.py        和原二进制做差分执行
+│   ├── naming.py          命名 + 可选 LLM
+│   ├── emit.py            IR → C
+│   ├── pipeline.py        串联
+│   ├── cli.py             命令行
+│   └── selftest.py        内置回归样本
+├── docs/                  原理文档（中英双语）
+├── examples/              参考输出，每次发版前重新生成并对比
+├── samples/               手写汇编测试样本
+├── scripts/audit.py       整个二进制的质量指标
+├── scripts/audit_calls.py 找出输出里丢了调用的函数
+├── scripts/build_corpus.py 编译 scripts/diff_corpus.c 供 differ 用
+├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
+├── scripts/diff_corpus.c  差分执行用的 18 个整数函数
+├── scripts/regen_examples.py 用系统二进制重写 examples/*.c
+├── scripts/smoke.py       把每个子命令跑一遍
+└── out/                   还原产物（gitignore）
+```
+
+## 想扩展？
+
+| 目标 | 改哪里 |
+|------|--------|
+| 支持更多 x86 指令 | `lift.py` → `_handle_compute` |
+| 改进 `switch` 还原 | `structurize.py` → 加 cmp/je 链识别 |
+| ARM64 语义 | `lift.py` → 加架构专用 handler |
+| 换输出语言 | 只改 `emit.py`，IR 不变 |
+
+`ir.py` 是稳定接缝：只要 `Insn`、`Expr`、`Stmt` 形状不变，各阶段可独立替换。
+
+## 代码风格
+
+`src/` 和 `scripts/` 里每个文件都守同三条规矩，读者随便打开一个文件都知道去哪儿看：
+
+1. 每个模块开头有 banner。文件第一段字符串是标题、`====` 下划线，再接一段说明这个
+   模块负责什么、以及它故意不做什么：
+
+   ```python
+   """
+   Control flow structuring
+   ========================
+   Turns the flattened CFG produced by `lift` back into nested if/while/switch.
+   ...
+   """
+   ```
+
+2. 每个函数都有 docstring。多数只有一行；凡是“代码看着像随便写的”地方，docstring
+   讲的是为什么这样决定，而不是复述代码——为什么预算不退还、为什么 join 候选要试两次、
+   为什么宽度要抬到 64 位。
+
+3. 行内注释极少，说明文字全用英文。 模块顶部有 banner，每个函数有 docstring，代码本身
+   保持连续，diff 不会为了注释措辞吵架。src/ 和 scripts/ 里没有任何中日韩文字（No CJK characters），
+   保证全球开发者看到的 diff 完全一致。
+
+输出逐字节可复现——同一个二进制、同样的参数，换 `PYTHONHASHSEED` 也得到同一个文件，
+所以 `examples/` 里的对比才有意义。
+
+---
+
+## 合规
+
+只对你拥有或获授权分析的二进制使用：自己编译的程序、开源软件、CTF 题目、
+在实验环境下持有的恶意样本。
+
+逆向商业软件、绕过授权校验、破坏技术保护措施在多数司法辖区违法，本项目不支持这些用途。
+
+## 许可证
+
+MIT，见 [LICENSE](LICENSE)。

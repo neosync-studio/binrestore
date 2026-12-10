@@ -1,0 +1,601 @@
+"""
+binrestore.diffexec
+===================
+Differential execution: run a recovered function and the original binary's
+export side by side, on identical inputs, and compare what comes back.
+
+This is the only check in the project that answers "does it compute the same
+thing", as opposed to "does it compile". Everything else -- the compile gate,
+the prelude self-check -- proves syntax and helper semantics; this proves the
+lift.
+
+Only functions that are *safe to call blind* are eligible, and the screen is
+deliberately brutal:
+
+    * no memory access except the function's own stack slots and read-only
+      globals, whose initial bytes the harness reproduces from the image
+    * no writable globals (the two sides would each mutate their own copy and
+      drift apart for reasons that have nothing to do with the lift)
+    * no calls except the prelude's pure helpers (no I/O, no allocator)
+    * no vector registers (the driver passes integer arguments only)
+    * no loop that can only be left by a memory condition
+
+What survives is a few percent of a module, and every survivor can be executed
+without emulating the guest's address space. That is the point: a mismatch is
+then a real defect in the lift, not an artefact of the harness.
+
+Comparison is done at four widths because the C prototype is a guess: a real
+`int f(int)` leaves the upper half of rax undefined, while the recovered C
+sign-extends it, so the honest question is "does it agree to the width the
+function actually returns". Each function is reported at the widest width where
+every round agrees.
+
+    binrestore differ C:\\Windows\\System32\\msvcrt.dll -n 300 --rounds 32
+    binrestore differ module.dll --json results.json --keep work/
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from .ir import (
+    AddrOf, Assign, Binary, Break, Call, CallStmt, Const, For, Global, If, Load,
+    Return, Stmt, Switch, Var, While, walk_expr,
+)
+from .loader import Image
+from .pipeline import Decompiler
+from .prelude import PRELUDE, PRELUDE_NAME
+
+PURE_CALLS = ("__v_", "__mulhi_", "br_cpuid")
+
+EDGE_VALUES = [
+    0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 4095,
+    0xffff, 0x10000, 0x7fffffff, 0x80000000, 0xffffffff,
+    0x7fffffffffffffff, 0x8000000000000000, 0xffffffffffffffff,
+]
+
+SIGNATURE_RE = re.compile(
+    r"^(void|(?:unsigned\s+)?(?:__int128|u?int(?:8|16|32|64)_t))\s+(\w+)\s*\(",
+    re.MULTILINE,
+)
+EXTERN_RE = re.compile(r"^extern uint64_t (\w+);$", re.MULTILINE)
+
+
+def _walk_stmts(sts: Sequence[Stmt]):
+    """Yield every statement of the tree, nested bodies included."""
+    for s in sts:
+        yield s
+        for attr in ("then_body", "else_body", "body", "default"):
+            inner = getattr(s, attr, None)
+            if isinstance(inner, list):
+                yield from _walk_stmts(inner)
+        for _values, body in getattr(s, "cases", []) or []:
+            yield from _walk_stmts(body)
+        for attr in ("init", "step"):
+            inner = getattr(s, attr, None)
+            if isinstance(inner, Stmt):
+                yield inner
+
+
+def _has_break(sts: Sequence[Stmt]) -> bool:
+    """True when the body contains a break, which needs a loop around it."""
+    return any(isinstance(s, Break) for s in _walk_stmts(sts))
+
+
+def _global_value(image: Image, node: Global) -> Optional[int]:
+    """Initial 8 bytes of a global the harness may reproduce, or None.
+
+    A read-only table can be copied verbatim. A writable slot is only usable
+    when the file image holds zero there: that is the `.bss`/uninitialised case,
+    where the loader's value is zero as well. Anything else may have been set
+    up by the CRT before our first call, and guessing would produce noise.
+    """
+    if node.addr in image.imports:
+        return None
+    sec = image.section_of(node.addr)
+    if sec is None:
+        return None
+    raw = image.read(node.addr, 8)
+    if not raw or len(raw) < 8:
+        return None
+    value = int.from_bytes(raw, "little")
+    if sec.writable and value:
+        return None
+    return value
+
+
+def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
+    """Reject a function whose machine code touches anything we cannot supply.
+
+    This runs on the instruction stream rather than on the emitted body on
+    purpose: the lifter folds reads into registers and drops registers at merge
+    points, so a body-only check reports "no memory access" for a function that
+    starts with `movsxd rax, dword ptr [rdx]`.
+
+    The second return value says whether the arguments must avoid zero: a
+    hardware divide traps on a zero divisor, and INT64_MIN / -1 traps as well.
+    """
+    reasons: Set[str] = set()
+    avoid_zero = False
+    stack_bases = {"RSP", "RBP", "ESP", "EBP"}
+    for insn in fn.insns:
+        m = (insn.mnem or "").lower()
+        if m in ("div", "idiv"):
+            op = insn.ops[0] if insn.ops else None
+            if not (op is not None and op.kind == "imm" and op.imm != 0):
+                avoid_zero = True
+        if m.startswith(("movs", "stos", "lods", "cmps", "scas")):
+            reasons.add("string op")
+            continue
+        if m in ("call", "ljmp"):
+            reasons.add("call")
+            continue
+        if m == "jmp":
+            op = insn.ops[0] if insn.ops else None
+            if op is not None and op.kind == "reg":
+                reasons.add("indirect call")
+            elif op is not None and op.kind == "imm" and not (fn.start <= op.imm < fn.end):
+                reasons.add("call")
+            continue
+        for op in insn.ops:
+            if op.kind == "reg":
+                r = (op.reg or "").upper()
+                if r.startswith(("XMM", "YMM", "ZMM", "ST", "MM", "K")):
+                    reasons.add("vector")
+            elif op.kind == "mem":
+                mem = op.mem
+                if mem is None:
+                    continue
+                base = (mem.base or "").upper()
+                if m == "lea":
+                    continue
+                if base in stack_bases:
+                    continue
+                if base == "RIP" or (not base and not mem.index):
+                    if mem.index:
+                        reasons.add("memory")
+                        continue
+                    addr = (insn.end + mem.disp) if base == "RIP" else mem.disp
+                    if _global_value(image, Global(addr=addr, name="g_%x" % addr)) is None:
+                        reasons.add("global")
+                    continue
+                reasons.add("memory")
+    return reasons, avoid_zero
+
+
+def screen(body: Sequence[Stmt], image: Image, fn=None) -> dict:
+    """Decide whether this body can be executed blind.
+
+    Two layers, and both must pass:
+
+    * the instructions, because that is ground truth. A read the lifter folded
+      into a register that later got dropped appears in no statement at all, so
+      a body-only screen would call `movsxd rax, [rdx]` "pure" and then crash
+      the process by handing it a made-up pointer;
+    * the IR, which knows about ROM globals, division and helper calls.
+
+    Returns `{"reasons": [...], "avoid_zero": bool, "globals": {name: value}}`;
+    an empty reason list means eligible.
+    """
+    reasons: Set[str] = set()
+    globals_: Dict[str, int] = {}
+    avoid_zero = False
+
+    if fn is not None:
+        insn_reasons, insn_avoid_zero = _screen_insns(fn, image)
+        reasons |= insn_reasons
+        avoid_zero = avoid_zero or insn_avoid_zero
+
+    def allow_global(node: Global) -> None:
+        """Accept a global only when the harness can reproduce its bytes."""
+        value = _global_value(image, node)
+        if value is None:
+            reasons.add("global")
+            return
+        globals_[node.name or "g_%x" % node.addr] = value
+
+    def check_expr(e) -> None:
+        """Reject the function when an expression touches memory we cannot model."""
+        for node in walk_expr(e):
+            if isinstance(node, Global):
+                allow_global(node)
+            elif isinstance(node, Load):
+                inner = node.addr
+                if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
+                    continue
+                if isinstance(inner, Global):
+                    allow_global(inner)
+                    continue
+                reasons.add("memory")
+            elif isinstance(node, Call):
+                if not getattr(node, "indirect", "") and node.target.startswith(PURE_CALLS):
+                    continue
+                reasons.add("call")
+            elif isinstance(node, Var):
+                name = (node.name or "").lower()
+                if name.startswith(("xmm", "ymm", "zmm", "st", "k")):
+                    reasons.add("vector")
+            elif isinstance(node, Binary) and node.op in ("/", "%"):
+                rhs = node.right
+                if not (isinstance(rhs, Const) and rhs.value != 0):
+                    avoid_zero = True
+
+    for s in _walk_stmts(body):
+        if isinstance(s, While):
+            if isinstance(s.cond, Const) and s.cond.value and not _has_break(s.body):
+                reasons.add("unbounded loop")
+            check_expr(s.cond)
+        elif isinstance(s, If):
+            check_expr(s.cond)
+        elif isinstance(s, For):
+            check_expr(s.cond)
+        elif isinstance(s, Switch):
+            check_expr(s.value)
+        elif isinstance(s, Assign):
+            check_expr(s.src)
+            check_expr(s.dst)
+            if isinstance(s.dst, Load) and isinstance(s.dst.addr, Global):
+                reasons.add("global write")
+        elif isinstance(s, CallStmt):
+            check_expr(s.call)
+        elif isinstance(s, Return):
+            if s.value is not None:
+                check_expr(s.value)
+
+    return {"reasons": sorted(reasons), "avoid_zero": avoid_zero, "globals": globals_}
+
+
+def _signature(code: str) -> Optional[Tuple[str, bool]]:
+    """(defined identifier, returns void) of an emitted function."""
+    m = SIGNATURE_RE.search(code)
+    if not m:
+        return None
+    return m.group(2), m.group(1) == "void"
+
+
+def harness_source(items: Sequence[dict]) -> str:
+    """Render the harness .c: prelude, the function's own code, one wrapper."""
+    out = [
+        "/* differential harness -- built by `binrestore differ`, never read by a",
+        "   human. Read-only globals are defined with the bytes the image holds,",
+        "   everything else in the module is deliberately absent. */",
+        '#include "%s"' % PRELUDE_NAME,
+        "",
+    ]
+    defined: Dict[str, int] = {}
+    for it in items:
+        for name, value in it["globals"].items():
+            defined.setdefault(name, value)
+    for name in sorted(defined):
+        out.append("uint64_t %s = 0x%xull;" % (name, defined[name]))
+    if defined:
+        out.append("")
+    for it in items:
+        out.append("/* 0x%x %s */" % (it["addr"], it["name"]))
+        out.append(it["code"])
+        out.append("")
+    for it in items:
+        args = ", ".join("uint64_t a%d" % (i + 1) for i in range(it["params"]))
+        call = ", ".join("a%d" % (i + 1) for i in range(it["params"]))
+        body = "%s(%s); return 0;" % (it["cname"], call) if it["void"] \
+            else "return %s(%s);" % (it["cname"], call)
+        out.append("__declspec(dllexport) uint64_t br_test_%x(%s) { %s }"
+                   % (it["addr"], args, body))
+        out.append("")
+    return "\n".join(out)
+
+
+def find_cc(explicit: str) -> str:
+    """Compiler to use: the explicit argument, BINRESTORE_CC, then gcc/clang/cc/zig."""
+    if explicit:
+        return explicit
+    env = os.environ.get("BINRESTORE_CC")
+    if env:
+        return env
+    for cand in ("gcc", "clang", "cc"):
+        if shutil.which(cand):
+            return cand
+    try:
+        out = subprocess.run([sys.executable, "-m", "ziglang", "cc", "--version"],
+                             capture_output=True, text=True, timeout=30)
+        if out.returncode == 0:
+            return "%s -m ziglang cc" % sys.executable
+    except Exception:
+        pass
+    raise SystemExit("no C compiler found: install gcc/clang or `pip install ziglang`")
+
+
+def build_harness(items: Sequence[dict], workdir: str, cc: str) -> str:
+    """Write the harness source next to the prelude and build a shared library."""
+    with open(os.path.join(workdir, PRELUDE_NAME), "w", encoding="utf-8") as f:
+        f.write(PRELUDE)
+    csrc = os.path.join(workdir, "diff_harness.c")
+    with open(csrc, "w", encoding="utf-8") as f:
+        f.write(harness_source(items))
+    dll = os.path.join(workdir, "diff_harness.dll")
+    cmd = cc.split() + ["-std=gnu11", "-O1", "-shared", "-o", dll, "-I", workdir, csrc]
+    if "zig" in cc:
+        pos = cmd.index("cc") + 1
+        cmd[pos:pos] = ["-target", "x86_64-windows-gnu"]
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        raise SystemExit("harness build failed:\n" + (p.stderr or "")[-2000:])
+    return dll
+
+
+def _args_for(rng: random.Random, n: int, avoid_zero: bool) -> List[int]:
+    """Build one argument vector: mostly random, with edge values mixed in."""
+    pool = [v for v in EDGE_VALUES
+            if not (avoid_zero and (v == 0 or v == 0x8000000000000000))]
+    out = []
+    for _ in range(n):
+        r = rng.random()
+        if r < 0.45:
+            out.append(rng.getrandbits(64))
+        elif r < 0.80:
+            out.append(rng.choice(pool))
+        else:
+            out.append(rng.getrandbits(8))
+    if avoid_zero:
+        out = [v or 1 for v in out]
+    return out
+
+
+def _mask(v: int, bits: int) -> int:
+    """Truncate a value to the given width."""
+    return v & ((1 << bits) - 1)
+
+
+def _compare_rounds(orig, mine, nparams: int, rounds: int, seed: int,
+                    addr: int, avoid_zero: bool) -> dict:
+    """Run both sides for N rounds and report which widths agree."""
+    rng = random.Random(seed ^ addr)
+    agree = {64: True, 32: True, 16: True, 8: True}
+    detail = []
+    for _ in range(rounds):
+        args = _args_for(rng, nparams, avoid_zero)
+        try:
+            a = int(orig(*[ctypes.c_uint64(x) for x in args]))
+        except Exception as exc:
+            return {"status": "error", "detail": "original: %s" % exc,
+                    "agree": 0, "rounds": 0}
+        b = int(mine(*[ctypes.c_uint64(x) for x in args]))
+        if a != b and len(detail) < 3:
+            detail.append({"args": [hex(x) for x in args], "orig": hex(a), "mine": hex(b)})
+        for bits in (64, 32, 16, 8):
+            if agree[bits] and _mask(a, bits) != _mask(b, bits):
+                agree[bits] = False
+    width = 0
+    for bits in (64, 32, 16, 8):
+        if agree[bits]:
+            width = bits
+            break
+    return {"status": "ok", "agree": width, "rounds": rounds, "detail": detail}
+
+
+def _set_proto(fn, nparams: int) -> None:
+    """Give a loaded symbol the guessed prototype."""
+    fn.restype = ctypes.c_uint64
+    fn.argtypes = [ctypes.c_uint64] * nparams
+
+
+def run_worker(job_path: str) -> int:
+    """Child process: load both libraries and compare one function."""
+    with open(job_path, "r", encoding="utf-8") as f:
+        job = json.load(f)
+    orig = ctypes.CDLL(job["orig"])
+    mine = ctypes.CDLL(job["harness"])
+    try:
+        ofn = getattr(orig, job["export"])
+    except AttributeError:
+        result = {"status": "missing"}
+    else:
+        mfn = getattr(mine, "br_test_%x" % job["addr"])
+        _set_proto(ofn, job["params"])
+        _set_proto(mfn, job["params"])
+        result = _compare_rounds(ofn, mfn, job["params"], job["rounds"],
+                                 job["seed"], job["addr"], job["avoid_zero"])
+    with open(job["out"], "w", encoding="utf-8") as f:
+        json.dump(result, f)
+    return 0
+
+
+def _spawn(python: str, job: dict, timeout: float, src_root: str) -> dict:
+    """Run one worker in a subprocess with a timeout and parse its reply."""
+    fd, path = tempfile.mkstemp(suffix=".json", prefix="br_diff_")
+    os.close(fd)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(job, f)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = src_root + os.pathsep + env.get("PYTHONPATH", "")
+    try:
+        p = subprocess.run([python, "-m", "binrestore.diffexec", "--worker", path],
+                           capture_output=True, text=True, timeout=timeout, env=env)
+        if p.returncode != 0:
+            tail = (p.stderr or "").strip().splitlines()
+            return {"status": "crash", "detail": tail[-1] if tail else "no output"}
+        with open(job["out"], "r", encoding="utf-8") as f:
+            return json.load(f)
+    except subprocess.TimeoutExpired:
+        return {"status": "timeout"}
+    finally:
+        for p_ in (path, job.get("out")):
+            try:
+                if p_ and os.path.exists(p_):
+                    os.unlink(p_)
+            except OSError:
+                pass
+
+
+def collect(d: Decompiler, limit: int, min_size: int,
+            timeout: float) -> Tuple[List[dict], Dict[str, int]]:
+    """Decompile and screen; returns the eligible functions and skip counts."""
+    skipped: Dict[str, int] = {}
+
+    def skip(reason: str) -> None:
+        """Count a rejected function under the reason that rejected it."""
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    items: List[dict] = []
+    targets = [f for f in d.functions if f.kind != "thunk" and f.size >= min_size]
+    if limit:
+        targets = targets[:limit]
+    for fn in targets:
+        try:
+            r = d.decompile(fn, timeout=timeout or None)
+        except Exception:
+            skip("decompile failed")
+            continue
+        if r.lifted is None:
+            skip("decompile failed")
+            continue
+        verdict = screen(r.body, d.image, fn)
+        if verdict["reasons"]:
+            for why in verdict["reasons"]:
+                skip(why)
+            continue
+        sig = _signature(r.code)
+        if sig is None:
+            skip("no signature")
+            continue
+        export = d.image.exports.get(fn.start)
+        if not export:
+            skip("not exported")
+            continue
+        cname, is_void = sig
+        if is_void:
+            skip("void")
+            continue
+        unique = "br_g_%x" % fn.start
+        code = re.sub(r"\b%s\b" % re.escape(cname), unique, r.code)
+        items.append({
+            "addr": fn.start, "name": fn.name, "cname": unique, "void": is_void,
+            "export": export, "params": r.params, "code": code,
+            "globals": verdict["globals"], "avoid_zero": verdict["avoid_zero"],
+        })
+    return items, skipped
+
+
+def main(argv: Sequence[str]) -> int:
+    """Entry point of `binrestore differ`."""
+    ap = argparse.ArgumentParser(
+        prog="binrestore differ",
+        description="run recovered functions against the original exports")
+    ap.add_argument("file", nargs="?", default="",
+                    help="PE/ELF file to decompile and test")
+    ap.add_argument("-n", "--limit", type=int, default=300, help="functions to consider")
+    ap.add_argument("--min-size", type=int, default=16)
+    ap.add_argument("--rounds", type=int, default=32, help="random inputs per function")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--cc", default="", help='compiler, e.g. "zig cc"')
+    ap.add_argument("--timeout", type=float, default=20.0,
+                    help="seconds a single function may run (a hang is reported)")
+    ap.add_argument("--keep", default="", help="keep the harness in this directory")
+    ap.add_argument("--json", default="", help="write the full result table here")
+    ap.add_argument("--worker", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--mode", default="auto", choices=["auto", "pe", "elf", "raw"])
+    ap.add_argument("--bits", type=int, default=64, choices=[32, 64])
+    ap.add_argument("--arch", default="x64")
+    ap.add_argument("--base", default="0x1000")
+    args = ap.parse_args(argv)
+
+    if args.worker:
+        return run_worker(args.worker)
+
+    if not args.file:
+        raise SystemExit("differ: a target file is required")
+
+    if args.bits != 64 or not sys.maxsize > 2 ** 32:
+        raise SystemExit("differential execution needs a 64-bit target and a 64-bit Python")
+
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=int(args.base, 0))
+    t0 = time.time()
+    fns = d.analyze()
+    print("target  : %s  (%d functions, %.2fs)"
+          % (os.path.basename(args.file), len(fns), time.time() - t0))
+
+    items, skipped = collect(d, args.limit, args.min_size, 0.0)
+    print("screen  : %d eligible, %d skipped" % (len(items), sum(skipped.values())))
+    if skipped:
+        top = sorted(skipped.items(), key=lambda kv: -kv[1])
+        print("          " + ", ".join("%s %d" % (k, v) for k, v in top))
+    if not items:
+        print("nothing to compare: no pure integer function survived the screen")
+        return 0
+
+    workdir = args.keep or tempfile.mkdtemp(prefix="binrestore_diff_")
+    os.makedirs(workdir, exist_ok=True)
+    cc = find_cc(args.cc)
+    t1 = time.time()
+    dll = build_harness(items, workdir, cc)
+    print("harness : %s (%d functions, %d KB, %.1fs)"
+          % (os.path.basename(dll), len(items), os.path.getsize(dll) // 1024,
+             time.time() - t1))
+
+    src_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rows = []
+    t2 = time.time()
+    for it in items:
+        job = {
+            "orig": os.path.abspath(args.file), "harness": dll, "export": it["export"],
+            "addr": it["addr"], "params": it["params"], "rounds": args.rounds,
+            "seed": args.seed, "out": os.path.join(workdir, "result.json"),
+            "avoid_zero": it["avoid_zero"],
+        }
+        rows.append({"item": it, "result": _spawn(sys.executable, job,
+                                                  args.timeout, src_root)})
+    elapsed = time.time() - t2
+
+    exact = sum(1 for r in rows if r["result"].get("agree") == 64)
+    low32 = sum(1 for r in rows if r["result"].get("agree") == 32)
+    narrower = sum(1 for r in rows if r["result"].get("agree") in (16, 8))
+    bad = [r for r in rows if r["result"].get("agree") == 0
+           or r["result"].get("status") != "ok"]
+    print("run     : %d functions x %d rounds, %.1fs" % (len(rows), args.rounds, elapsed))
+    print("          exact 64-bit agree : %d" % exact)
+    print("          agree in low 32    : %d" % low32)
+    print("          agree in low 16/8  : %d" % narrower)
+    print("          disagree / unclear : %d" % len(bad))
+
+    for r in bad[:8]:
+        it, res = r["item"], r["result"]
+        print("  ! 0x%-10x %-30s %s" % (it["addr"], it["name"],
+                                         res.get("status", "?") +
+                                         (" agree=%d" % res["agree"] if "agree" in res else "")))
+        detail = res.get("detail")
+        if isinstance(detail, list):
+            for det in detail[:1]:
+                print("      args %s -> orig %s, ours %s"
+                      % (" ".join(det["args"]), det["orig"], det["mine"]))
+        elif isinstance(detail, str):
+            print("      " + detail[:160])
+
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump([{"addr": r["item"]["addr"], "name": r["item"]["name"],
+                        "params": r["item"]["params"], "result": r["result"]}
+                       for r in rows], f, indent=1)
+        print("wrote %s" % args.json)
+
+    if not args.keep:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print("\n%s: %d function(s), %d exact, %d mismatch(es)"
+          % ("FAIL" if bad else "OK", len(rows), exact, len(bad)))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

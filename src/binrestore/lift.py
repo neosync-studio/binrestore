@@ -1,0 +1,2317 @@
+"""
+binrestore.lift
+===============
+Instruction -> IR lifting. This is the layer that decides how readable the
+output pseudo-code is.
+
+The model is an approximate SSA (not formally verified):
+    1. keep a symbol table of "register -> expression currently held"
+    2. only memory writes produce statements -- register shuffling is
+       compiler noise and disappears into the folded expressions
+    3. cmp/test results are stored as a pending condition and assembled into
+       the if/while predicate when the following jcc is lifted
+    4. stack slots and parameter registers are recognised here; naming is
+       left to the naming pass
+
+This is a "looks right" decompiler: it does not claim to be line-for-line
+identical to the original source, but the control-flow skeleton and the
+arithmetic should be functionally equivalent to the binary.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+from .cfg import Block, CFG
+from .disasm import (
+    ARG_REGS_X64, ARG_REGS_X64_SYSV, JCC_MNEMS, Disassembler, Insn, MemRef,
+    Operand, canon_reg,
+)
+from .funcs import Function
+from .ir import (
+    AddrOf, Assign, AsmHint, Binary, Call, CallStmt, Cast, Comment, Const, Expr, Global,
+    Goto, Load, Return, Select, Stmt, Switch, Unary, Var, walk_expr,
+)
+from .loader import Image
+from .naming import c_ident
+from .switches import JumpTable
+
+
+JCC_COND = {
+    "je": ("==", True), "jz": ("==", True),
+    "jne": ("!=", True), "jnz": ("!=", True),
+    "jg": (">", True), "jnle": (">", True),
+    "jge": (">=", True), "jnl": (">=", True),
+    "jl": ("<", True), "jnge": ("<", True),
+    "jle": ("<=", True), "jng": ("<=", True),
+    "ja": (">", False), "jnbe": (">", False),
+    "jae": (">=", False), "jnb": (">=", False), "jnc": (">=", False),
+    "jb": ("<", False), "jnae": ("<", False), "jc": ("<", False),
+    "jbe": ("<=", False), "jna": ("<=", False),
+    "js": ("<", True), "jns": (">=", True),
+    "jo": (None, True), "jno": (None, True),
+    "jp": (None, True), "jnp": (None, True),
+}
+
+CMP_MNEMS = {"cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd"}
+
+COMPARE_OPS = {"==", "!=", "<", ">", "<=", ">="}
+
+PREFIX_MNEMS = {"lock", "bnd", "rep", "repe", "repne", "xacquire", "xrelease", "notrack"}
+
+NORETURN_CALLS = {"br_fastfail", "ExitProcess", "TerminateProcess", "abort", "__stack_chk_fail"}
+
+STRING_MNEMS = {
+    "movsb": 8, "movsw": 16, "movsd": 32, "movsq": 64,
+    "stosb": 8, "stosw": 16, "stosd": 32, "stosq": 64,
+    "lodsb": 8, "lodsw": 16, "lodsd": 32, "lodsq": 64,
+    "scasb": 8, "scasw": 16, "scasd": 32, "scasq": 64,
+    "cmpsb": 8, "cmpsw": 16, "cmpsd": 32, "cmpsq": 64,
+}
+
+FLAG_WRITE_MNEMS = {
+    "add", "sub", "adc", "sbb", "and", "or", "xor", "inc", "dec", "neg",
+    "shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr",
+    "imul", "mul", "div", "idiv", "bt", "bts", "btr", "btc",
+}
+
+ZF_MNEMS = {
+    "add", "sub", "and", "or", "xor", "inc", "dec", "neg",
+    "shl", "sal", "shr", "sar", "rol", "ror",
+}
+
+STACK_MNEMS = {"push", "pop", "leave", "enter", "endbr64", "endbr32", "nop", "cld", "std"}
+
+IGNORE_MNEMS = {"int3", "pause", "lfence", "sfence", "mfence",
+                "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta",
+                "prefetchw", "prefetchwt1", "vzeroupper", "vzeroall"}
+
+
+class UnmodeledInstruction(Exception):
+    """Raised in strict mode on the first instruction the lifter cannot model."""
+
+    def __init__(self, mnem: str, addr: int):
+        self.mnem = mnem
+        self.addr = addr
+        super().__init__(f"Unmodeled instruction '{mnem}' encountered at 0x{addr:x}")
+
+
+@dataclass
+class LiftedBlock:
+    block: Block
+    stmts: List[Stmt] = field(default_factory=list)
+    cond: Optional[Expr] = None
+    cond_inverted: bool = False
+    writes: Set[str] = field(default_factory=set)
+    reads: Set[str] = field(default_factory=set)
+
+
+@dataclass
+class LiftedFunction:
+    fn: Function
+    cfg: CFG
+    blocks: Dict[int, LiftedBlock]
+    stackvars: Dict[str, Var]
+    globals: Dict[int, Global]
+    ret_expr: Optional[Expr] = None
+    params_used: List[int] = field(default_factory=list)
+    float_params: Dict[int, int] = field(default_factory=dict)
+    ret_fp: Optional[int] = None
+    unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
+
+
+class Lifter:
+    def __init__(self, image: Image, dis: Disassembler, bits: int = 64,
+                 strict: bool = False):
+        """Bind the image and pick the calling convention from the file format."""
+        self.image = image
+        self.dis = dis
+        self.bits = bits
+        self.strict = strict
+        self.unmodeled: List[Tuple[int, str, str]] = []
+        self.callconv_sysv = image.fmt == "ELF"
+
+    def lift_function(self, fn: Function, cfg: CFG) -> LiftedFunction:
+        """Lift a whole function: find merge registers, then walk every block."""
+        self.fn = fn
+        self.callconv_sysv = self.image.fmt == "ELF"
+        self._arg_regs = ARG_REGS_X64_SYSV if self.callconv_sysv else ARG_REGS_X64
+        self.stackvars: Dict[str, Var] = {}
+        self.globals: Dict[int, Global] = {}
+        self.regvars: Dict[str, Var] = {}
+        self.materialize: Set[str] = set()
+        self._fp_known: Dict[str, int] = {}
+
+        lifted = self._pass(cfg)
+        carried = self._loop_carried(cfg, lifted) | self._merge_regs(cfg)
+        if carried:
+            self.materialize = carried
+            self.regvars = {}
+            lifted = self._pass(cfg)
+
+        self._fix_float_returns(lifted)
+        ret_expr = self._last_return(lifted)
+        self._dedup_calls(lifted)
+        self._promote_cross_block_calls(lifted)
+        return LiftedFunction(
+            fn=fn, cfg=cfg, blocks=lifted, stackvars=self.stackvars,
+            globals=self.globals, ret_expr=ret_expr,
+            params_used=sorted(self.params_used),
+            float_params=dict(self.float_params),
+            ret_fp=self.fp_ret_width,
+            unmodeled=list(self.unmodeled),
+        )
+
+    def _dedup_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """
+        Drop the standalone call statement when the same block also uses the
+        result. The check is per block on purpose: a call whose result is
+        returned by a *different* block (a loop body returning the last call)
+        must stay where it is, otherwise the body loses the call entirely.
+        """
+        for lb in lifted.values():
+            used: List[Call] = []
+
+            def gather(e: Optional[Expr]):
+                """Collect the calls of a block's condition and statements."""
+                for node in walk_expr(e):
+                    if isinstance(node, Call):
+                        used.append(node)
+
+            gather(lb.cond)
+            for s in lb.stmts:
+                if isinstance(s, Assign):
+                    gather(s.src)
+                elif isinstance(s, Return):
+                    gather(s.value)
+
+            lb.stmts = [
+                s for s in lb.stmts
+                if not (isinstance(s, CallStmt) and s.call in used)
+            ]
+
+    def _promote_cross_block_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """
+        `call` in one block, `ret` in another: keep the call where it happens
+        and return its result through a register variable.
+        """
+        owners: Dict[int, int] = {}
+        for lb in lifted.values():
+            for s in lb.stmts:
+                if isinstance(s, CallStmt):
+                    owners[s.call.site] = lb.block.id
+
+        for lb in lifted.values():
+            for s in lb.stmts:
+                if not isinstance(s, Return) or not isinstance(s.value, Call):
+                    continue
+                call = s.value
+                owner = owners.get(call.site)
+                if owner is None or owner == lb.block.id:
+                    continue
+                var = self._reg_var("RAX")
+                s.value = var
+                oblk = lifted[owner]
+                for j, t in enumerate(oblk.stmts):
+                    if isinstance(t, CallStmt) and t.call.site == call.site:
+                        oblk.stmts[j] = Assign(dst=var, src=t.call)
+                        break
+
+    def _pass(self, cfg: CFG) -> Dict[int, LiftedBlock]:
+        """One pass over the blocks in address order, carrying flags and registers."""
+        self.regs = {}
+        self.unmodeled = []
+        self.cmp = None
+        self.cmp_width = None
+        self.carry = None
+        self.overflow = None
+        self.df = False
+        self.uses_fp = False
+        self._wb_seq = 0
+        self._tmp_seq = 0
+        self.cdq_form = None
+        self.rsp_rel = 0
+        self.frame_size = 0
+        self.fp_off = 0
+        self.params_used = set()
+        self.float_params: Dict[int, int] = {}
+        self.xmm_params: Dict[str, Var] = {}
+        self.fp_ret_width: Optional[int] = None
+        self._write_at: Dict[str, int] = {}
+        self._xmm0_width = 128
+        self._cur_addr = 0
+        self._arg_written = set()
+        self._last_write: Dict[str, int] = self._scan_first_writes(cfg)
+        self._seed_assigns: List[Stmt] = []
+        arg_order = {r: i for i, r in enumerate(self._arg_regs)}
+        for reg in sorted(self.materialize, key=lambda r: (arg_order.get(r, 99), r)):
+            idx = self._xmm_arg_index(reg) if reg.startswith("XMM") else None
+            if idx is not None and reg in self._fp_known:
+                self.regs[reg] = self._float_param(idx, self._fp_known[reg])
+                continue
+            var = self._reg_var(reg)
+            self.regs[reg] = var
+            if reg in self._arg_regs and reg != "RAX" and self._reads_before_write(reg):
+                idx = self._arg_regs.index(reg)
+                self.params_used.add(idx)
+                self._seed_assigns.append(Assign(
+                    dst=var, src=Var(key=f"arg:{idx}", name=f"a{idx + 1}",
+                                     width=64, is_param=True)))
+
+        lifted: Dict[int, LiftedBlock] = {}
+        flags_out: Dict[int, Tuple[Optional[Expr], Optional[Expr], Optional[Expr]]] = {}
+        out_state: Dict[int, Dict[str, Expr]] = {}
+        prev = None
+        for va in cfg.order:
+            blk = cfg.blocks[va]
+            if prev is not None:
+                single = (blk.pred == [prev.id])
+                fallthrough = (prev.end == blk.start)
+                if not single:
+                    keep = set(self._arg_regs) | set(self.materialize)
+                    self.regs = {
+                        r: v for r, v in self.regs.items()
+                        if r in keep
+                        and isinstance(v, (Const, Var, Global, Unary, Binary))
+                        and not isinstance(v, Call)
+                    }
+                    self.rsp_rel = 0
+                    if not fallthrough:
+                        agreed = self._flags_agreed(blk, flags_out)
+                        self.cmp, self.carry, self.overflow = agreed
+                self._carry_state(blk, out_state, fallthrough)
+            lifted[blk.id] = self._lift_block(blk)
+            flags_out[blk.id] = (self.cmp, self.carry, self.overflow)
+            out_state[blk.id] = dict(self.regs)
+            prev = blk
+        if self._seed_assigns and lifted:
+            first = lifted[cfg.blocks[cfg.order[0]].id]
+            first.stmts[:0] = self._seed_assigns
+        return lifted
+
+    def _carry_state(self, blk: Block, out_state: Dict[int, Dict[str, Expr]],
+                     fallthrough: bool) -> None:
+        """
+        Adopt the exit state of a unique predecessor.
+
+        Address order is not control-flow order: a `jcc` target that sits after
+        the fall-through block is lifted later, and by then the running register
+        state belongs to the other path. Every value the branch computed was
+        thrown away with it, so the target read a fresh uninitialised register --
+        `a * b + 100` came out as `rax + 100`.
+        """
+        if len(blk.pred) != 1:
+            return
+        state = out_state.get(blk.pred[0])
+        if state is None:
+            return
+        keep = set(self._arg_regs) | set(self.materialize)
+        base = {r: v for r, v in self.regs.items() if r in keep}
+        base.update(state)
+        self.regs = base
+        if not fallthrough:
+            self.rsp_rel = 0
+
+    WRITES_FIRST = frozenset({
+        "mov", "movzx", "movzxw", "movsx", "movsxd", "movsbq", "movswq", "movslq",
+        "movzbq", "movzwq", "movzbl", "movzwl", "lea", "add", "sub", "adc", "sbb",
+        "and", "or", "xor", "imul", "mul", "shl", "shr", "sar", "sal", "rol",
+        "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "pop", "bswap", "xchg",
+        "cmovae", "cmova", "cmovb", "cmovbe", "cmove", "cmovg", "cmovge",
+        "cmovl", "cmovle", "cmovne", "cmovs", "cmovns", "sete", "setne",
+        "div", "idiv", "cdq", "cqo", "cdqe", "cwde",
+    })
+
+    READ_MODIFY = frozenset({
+        "add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr", "sar",
+        "sal", "rol", "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "imul",
+        "xchg", "xadd", "bts", "btr", "btc",
+    })
+
+    def _reads_first(self, blk: Block) -> Set[str]:
+        """Registers the block reads before writing them."""
+        out: Set[str] = set()
+        written: Set[str] = set()
+        for insn in blk.insns:
+            m = (insn.mnem or "").lower()
+            if m in ("ret", "retf", "iret", "iretq"):
+                if "RAX" not in written:
+                    out.add("RAX")
+                continue
+            for i, op in enumerate(insn.ops):
+                if op.kind != "reg":
+                    continue
+                r = canon_reg(op.reg)
+                if i == 0 and (m in self.WRITES_FIRST or m.startswith("set")):
+                    rmw = m in self.READ_MODIFY and not (
+                        len(insn.ops) > 1 and insn.ops[1].kind == "reg"
+                        and canon_reg(insn.ops[1].reg) == r)
+                    if rmw and r not in written:
+                        out.add(r)
+                    written.add(r)
+                elif r not in written:
+                    out.add(r)
+        return out
+
+    def _reads_before_write(self, reg: str) -> bool:
+        """Does the function read `reg` before any instruction writes it?"""
+        for insn in self.fn.insns:
+            m = (insn.mnem or "").lower()
+            for i, op in enumerate(insn.ops):
+                if op.kind != "reg" or canon_reg(op.reg) != reg:
+                    continue
+                if i == 0 and (m in self.WRITES_FIRST or m.startswith("set")):
+                    return m in self.READ_MODIFY
+                return True
+        return False
+
+    def _merge_regs(self, cfg: CFG) -> Set[str]:
+        """Registers a merge point reads: those need a variable, not an expression.
+
+        Two paths that both compute a value have nowhere in common to keep it
+        unless it lives in a variable; the alternative is that the merge reads an
+        uninitialised local (`abs()` came out as `return 0;`).
+        """
+        need: Set[str] = set()
+        for blk in cfg.blocks.values():
+            if len(blk.pred) > 1:
+                need |= self._reads_first(blk)
+        return need
+
+    @staticmethod
+    def _flags_agreed(blk: Block, flags_out: Dict[int, Tuple[Optional[Expr], Optional[Expr],
+                                                            Optional[Expr]]]):
+        """Adopt the incoming flags if every predecessor ends with the same ones."""
+        vals = [flags_out.get(p) for p in blk.pred]
+        vals = [v for v in vals if v is not None and v[0] is not None]
+        if not vals or len(vals) != len(blk.pred):
+            return (None, None, None)
+        first = vals[0]
+        if all(v == first for v in vals[1:]):
+            return first
+        return (None, None, None)
+
+    def _loop_carried(self, cfg: CFG, lifted: Dict[int, LiftedBlock]) -> Set[str]:
+        """Registers both written and read inside a loop -- i.e. loop variables."""
+        out: Set[str] = set()
+        for tail, head in cfg.back_edges():
+            loop = {head, tail}
+            stack = [tail]
+            while stack:
+                b = stack.pop()
+                for p in cfg.id_map[b].pred:
+                    if p not in loop:
+                        loop.add(p)
+                        stack.append(p)
+            w: Set[str] = set()
+            r: Set[str] = set()
+            for b in loop:
+                lb = lifted.get(b)
+                if lb:
+                    w |= lb.writes
+                    r |= lb.reads
+            out |= (w & r)
+        return out
+
+    def _xmm_var(self, reg: str) -> Var:
+        """
+        XMM registers are modelled as one 128-bit bucket each: scalar
+        instructions read the low lane through a `double`/`float` view, packed
+        instructions call a helper named after the instruction. Keeping a single
+        storage object makes `movaps`/`xorps`/`addsd` agree about where the
+        value lives.
+        """
+        key = f"vec:{reg}"
+        var = self.regvars.get(key)
+        if var is None:
+            var = Var(key=key, name=reg.lower(), width=128)
+            self.regvars[key] = var
+        self.regs[reg] = var
+        return var
+
+    def _sys_reg(self, key: str, name: str, width: int = 32) -> Var:
+        """Control/status word the model must not invent a value for (mxcsr, x87 cw)."""
+        var = self.regvars.get(key)
+        if var is None:
+            var = Var(key=key, name=name, width=width)
+            self.regvars[key] = var
+        return var
+
+    def _reg_var(self, reg: str) -> Var:
+        """Variable that stands for a register once it has to survive a merge point."""
+        if reg.startswith("XMM"):
+            return self._xmm_var(reg)
+        key = f"r:{reg}"
+        var = self.regvars.get(key)
+        if var is None:
+            var = Var(key=key, name=f"r_{reg.lower()}", width=64)
+            self.regvars[key] = var
+        return var
+
+    def _fix_float_returns(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """
+        Turn `return <rax>` into the xmm0 view when the function returns a float.
+
+        The decision has to wait until every block is lifted: a block is read in
+        address order, so at the time its `ret` is lifted the later block that
+        proves xmm0 carries the result has not been seen yet. Only plain register
+        returns are rewritten -- a tail call already leaves its result in xmm0 by
+        itself, and `ret imm` has no return value to speak of.
+        """
+        width = self._xmm0_width
+        if width not in (32, 64):
+            return
+        if self._write_at.get("XMM0", -1) <= self._write_at.get("RAX", -1):
+            return
+        target = self._xmm_var("XMM0")
+        for lb in lifted.values():
+            fixed: List[Stmt] = []
+            for s in lb.stmts:
+                if isinstance(s, Return) and (s.value is None or self._is_rax(s.value)):
+                    s = Return(Load(addr=AddrOf(target=target), width=width, fp=True))
+                fixed.append(s)
+            lb.stmts = fixed
+        self.fp_ret_width = width
+
+    @staticmethod
+    def _is_rax(e: Expr) -> bool:
+        """True when the expression is the plain rax register variable."""
+        return isinstance(e, Var) and e.key in ("r:RAX", "reg:RAX")
+
+    def _last_return(self, lifted: Dict[int, LiftedBlock]) -> Optional[Expr]:
+        """Value of the last return in the function, or None."""
+        for bid in sorted(lifted, reverse=True):
+            for s in reversed(lifted[bid].stmts):
+                if isinstance(s, Return):
+                    return s.value
+        return None
+
+    def _lift_block(self, blk: Block) -> LiftedBlock:
+        """Turn one basic block into lifted statements plus its terminator."""
+        lb = LiftedBlock(block=blk)
+        last_idx = len(blk.insns) - 1
+        table = blk.jump_table
+        subject: Optional[Expr] = None
+        for idx, insn in enumerate(blk.insns):
+            self._cur_addr = insn.addr
+            self._record_regs(insn, lb)
+            m = self._mnem(insn)
+            if table is not None and insn.addr == table.load_addr:
+                subject = self.regs.get(table.index_reg)
+            if table is not None and table.load_addr <= insn.addr < table.jmp_addr:
+                continue
+            nxt_is_jcc = (
+                (idx < last_idx and self._mnem(blk.insns[idx + 1]) in JCC_MNEMS)
+                or (idx == last_idx and blk.term == "jcc")
+            )
+
+            if self._handle_frame(insn):
+                continue
+
+            if m == "std":
+                self.df = True
+                continue
+            if m == "cld":
+                self.df = False
+                continue
+
+            if m in JCC_MNEMS:
+                lb.cond = self._build_condition(insn)
+                if not lb.cond:
+                    lb.stmts.append(AsmHint(text=self._note_unmodeled(insn)))
+                continue
+
+            if m in ("jmp", "ljmp"):
+                if table is not None:
+                    self._handle_switch(table, subject, lb.stmts)
+                else:
+                    self._handle_jmp(insn, lb.stmts)
+                continue
+
+            if m in ("ret", "retf", "iret", "iretq"):
+                if insn.ops and insn.ops[0].kind == "imm":
+                    lb.stmts.append(Return(Const(insn.ops[0].imm)))
+                else:
+                    expr = self._return_value()
+                    if not self._ends_noreturn(lb.stmts):
+                        lb.stmts.append(Return(self._simplify(expr) if expr else None))
+                continue
+
+            if m == "call":
+                self._handle_call(insn, lb.stmts)
+                continue
+
+            if m in CMP_MNEMS:
+                self._handle_cmp(insn)
+                continue
+
+            if m in STACK_MNEMS or m in IGNORE_MNEMS:
+                continue
+
+            if m.startswith("j"):
+                continue
+
+            before = {r: id(v) for r, v in self.regs.items()}
+            out = self._handle_compute(insn)
+            changed = [r for r, v in self.regs.items() if before.get(r) != id(v)]
+            out.extend(self._spill_registers(changed, []))
+
+            if m in FLAG_WRITE_MNEMS:
+                if m in ZF_MNEMS and insn.ops and insn.ops[0].kind == "reg":
+                    dst = insn.ops[0]
+                    if nxt_is_jcc:
+                        self._writeback_flags_result(dst, out)
+                    elif m != "sub":
+                        val = self.regs.get(dst.reg)
+                        self.cmp = (val, Const(0, dst.width or 64)) if val is not None else None
+                else:
+                    self.cmp = None
+                    self.overflow = None
+                    if m in ZF_MNEMS and insn.ops:
+                        dst_expr = self._read_operand(insn.ops[0], insn)
+                        if isinstance(dst_expr, (Load, Var, Global)):
+                            self.cmp = (dst_expr, Const(0, dst_expr.width or 64))
+
+            lb.stmts.extend(out)
+
+        lb.stmts = self._cleanup(lb.stmts)
+        return lb
+
+    def _writeback_flags_result(self, dst: Operand, out: List[Stmt]) -> None:
+        """
+        Materialise the result of an arithmetic instruction that is immediately
+        consumed by a jcc, e.g. `sub r10, 1; je`. Without this the decrement
+        only exists inside the folded predicate and the printed condition
+        refers to a value that was never updated.
+        """
+        width = dst.width or 64
+        new = self.regs.get(dst.reg)
+        if isinstance(new, Binary) and new.op in ("+", "-") and isinstance(new.left, Var):
+            var = new.left
+            if var.is_param:
+                self._wb_seq += 1
+                var = Var(key=f"wb:{dst.reg}:{self._wb_seq}",
+                          name=f"t{self._wb_seq}", width=width)
+            out.append(Assign(dst=var, src=self._simplify(new)))
+            self.regs[dst.reg] = var
+            self.cmp = (var, Const(0, width))
+            return
+        self.cmp = (new, Const(0, width)) if new is not None else None
+
+    NON_WRITE_FIRST = {"cmp", "test", "push", "jmp", "call", "bt", "ucomiss", "ucomisd"}
+
+    def _record_regs(self, insn: Insn, lb: LiftedBlock) -> None:
+        """Record which registers a block writes and reads."""
+        if not insn.ops:
+            return
+        for i, op in enumerate(insn.ops):
+            if op.kind != "reg" or not op.reg:
+                continue
+            if i == 0 and insn.mnem not in self.NON_WRITE_FIRST:
+                lb.writes.add(op.reg)
+            lb.reads.add(op.reg)
+
+    def _handle_frame(self, insn: Insn) -> bool:
+        """Stack bookkeeping: push, pop, leave, sub rsp and frame pointer setup."""
+        m = insn.mnem
+        if m in ("push", "pop"):
+            return True
+        if m == "leave":
+            self.rsp_rel = 0
+            return True
+        if m == "lea" and len(insn.ops) == 2:
+            a, b = insn.ops
+            if a.kind == "reg" and a.reg in ("RBP", "EBP") and b.kind == "mem":
+                mem = b.mem
+                if mem and mem.base in ("RSP", "ESP") and not mem.index:
+                    self.fp_off = (self.rsp_rel or 0) + mem.disp
+                    self.uses_fp = True
+                    return True
+            return False
+        if m == "mov" and len(insn.ops) == 2:
+            a, b = insn.ops
+            if a.kind == "reg" and b.kind == "reg" and a.reg == "RBP" and b.reg == "RSP":
+                self.rsp_rel = 0
+                self.fp_off = 0
+                self.uses_fp = True
+                return True
+            if a.kind == "reg" and b.kind == "mem":
+                mem = b.mem
+                if mem and (mem.base in ("ESP", "RSP")
+                            or (mem.base in ("RBP", "EBP") and self.uses_fp)):
+                    if mem.disp >= 2 * (self.bits // 8):
+                        self._get_stack_var(mem, mem.width)
+                return False
+            if a.kind == "mem" and b.kind == "reg":
+                return False
+        if m == "sub" and len(insn.ops) == 2:
+            a, b = insn.ops
+            if a.kind == "reg" and a.reg == "RSP" and b.kind == "imm":
+                self.rsp_rel -= b.imm
+                self.frame_size = max(self.frame_size, -self.rsp_rel)
+                return True
+        if m == "add" and len(insn.ops) == 2:
+            a, b = insn.ops
+            if a.kind == "reg" and a.reg == "RSP" and b.kind == "imm":
+                self.rsp_rel += b.imm
+                return True
+        if m == "sub" and len(insn.ops) == 2:
+            a, b = insn.ops
+            if a.kind == "reg" and a.reg == "RSP" and b.kind == "reg":
+                self.rsp_rel = None
+                return True
+        return False
+
+    def _as_width(self, e: Expr, w: int, signed: bool) -> Expr:
+        """
+        View an expression through the operand width of the comparison. A 32-bit
+        `cmp` ignores the upper half of the register, so `a1 >= a2` on the
+        64-bit parameters is wrong whenever the high bits differ.
+        """
+        if w >= 64 or w <= 0:
+            if not signed:
+                return e
+            if isinstance(e, Const):
+                v = e.value
+                if v >= 1 << 63:
+                    v -= 1 << 64
+                return Const(v, 64)
+            if isinstance(e, Cast) and e.width >= 64 and e.signed:
+                return e
+            return Cast(arg=e, width=64, signed=True)
+        if isinstance(e, Const):
+            mask = (1 << w) - 1
+            v = e.value & mask
+            if signed and v >> (w - 1):
+                v -= 1 << w
+            return Const(v, w)
+        if isinstance(e, Cast) and e.width == w and bool(e.signed) == bool(signed):
+            return e
+        if not signed and getattr(e, "width", None) == w:
+            return e
+        return Cast(arg=e, width=w, signed=signed)
+
+    @staticmethod
+    def _widen(e: Expr, w: int, signed: bool) -> Expr:
+        """Cast to a wider type, unless the expression is already that wide."""
+        if (getattr(e, "width", None) or 0) == w:
+            return e
+        return Cast(arg=e, width=w, signed=signed)
+
+    def _cc_condition(self, cc: str) -> Optional[Expr]:
+        """Condition for setcc/cmov, given the condition-code suffix ("ne", "b")."""
+        if cc in ("o", "no"):
+            return self._overflow_condition("j" + cc)
+        if cc in ("p", "np"):
+            return self._parity_condition(cc)
+        if self.cmp is not None:
+            op, _signed = JCC_COND.get("j" + cc, ("!=", True))
+            if op is None:
+                return None
+            a, b = self.cmp
+            width = self.cmp_width or 64
+            a = self._as_width(self._simplify(a), width, _signed)
+            b = self._as_width(self._simplify(b), width, _signed)
+            return self._simplify(Binary(op, a, b))
+        cf = self._carry_condition("j" + cc)
+        return cf
+
+    def _overflow_condition(self, m: str) -> Optional[Expr]:
+        """Predicate for overflow-only branches (jo/jno/...)."""
+        if self.overflow is None:
+            return None
+        if m in ("jo", "jno"):
+            ov = self._simplify(Binary("!=", self.overflow, Const(0, 64), 64))
+            return ov if m == "jo" else self._simplify(Unary("!", ov, 64))
+        return None
+
+    def _parity_condition(self, m: str) -> Optional[Expr]:
+        """
+        PF is the parity of the low byte of the result, so `jp`/`jnp` are
+        `__builtin_parity((uint8_t)(a - b)) == 0` / `!= 0`. This is what makes
+        NaN checks (`ucomisd; jp`) readable instead of a comment.
+        """
+        if self.cmp is None:
+            return None
+        a, b = self.cmp
+        if a is None or b is None:
+            return None
+        w = self.cmp_width or 64
+        res = self._simplify(Binary("-", self._simplify(a), self._simplify(b), w))
+        low = Cast(arg=res, width=8, signed=False)
+        call = Call(target="__builtin_parity", args=[low], width=32)
+        even = Binary("==", call, Const(0, 32), 32)
+        return self._simplify(even if m in ("jp", "p") else Unary("!", even, 32))
+
+    def _carry_condition(self, m: str) -> Optional[Expr]:
+        """Predicate for carry-only branches (jae/jb and friends)."""
+        if self.carry is None:
+            return None
+        if m in ("jae", "jnb", "jnc"):
+            return self._simplify(Unary("!", self.carry, 64))
+        if m in ("jb", "jnae", "jc"):
+            return self._simplify(self.carry)
+        return None
+
+    def _handle_cmp(self, insn: Insn) -> None:
+        """Turn a compare or test into the pending condition the next jcc consumes."""
+        if len(insn.ops) < 2:
+            return
+        if insn.mnem in ("ucomiss", "ucomisd", "comiss", "comisd"):
+            w = 32 if insn.mnem.endswith("ss") else 64
+            a = self._fp_operand(insn.ops[0], insn, w)
+            b = self._fp_operand(insn.ops[1], insn, w)
+            self.cmp = (a, b)
+            self.cmp_width = 64
+            self.carry = self._simplify(Binary("<", a, b, w))
+            self.overflow = Const(0, 64)
+            return
+        a = self._read_operand(insn.ops[0], insn)
+        b = self._read_operand(insn.ops[1], insn)
+        self.cmp_width = insn.ops[0].width or 64
+        if insn.mnem == "test":
+            width = a.width if a else 64
+            mask = self._simplify(Binary("&", a, b, width))
+            self.cmp = (mask, Const(0, width))
+            self.carry = Const(0, width)
+            self.overflow = Const(0, width)
+            return
+        self.cmp = (a, b)
+        if a is not None and b is not None:
+            self.carry = self._simplify(Binary("<", a, b, getattr(a, "width", 64) or 64))
+            self.overflow = self._of_expr(a, b, Binary("-", a, b, 64), 64, "sub")
+        else:
+            self.carry = None
+            self.overflow = None
+
+    def _build_condition(self, insn: Insn) -> Optional[Expr]:
+        """Condition expression for a jcc, from the pending flags."""
+        m = self._mnem(insn)
+        if m not in JCC_COND:
+            return None
+        if m in ("jo", "jno"):
+            return self._overflow_condition(m)
+        if m in ("jp", "jnp"):
+            return self._parity_condition(m)
+        op, signed = JCC_COND[m]
+        if self.cmp is None:
+            return self._carry_condition(m)
+        a, b = self.cmp
+        if a is None or b is None:
+            return None
+        a = self._simplify(a)
+        b = self._simplify(b)
+        width = self.cmp_width or getattr(a, "width", 64) or 64
+        a = self._as_width(a, width, signed)
+        b = self._as_width(b, width, signed)
+        if a is not None and a == b:
+            truth = op in ("==", ">=", "<=")
+            return Const(1 if truth else 0, width)
+        if m in ("je", "jz") and isinstance(b, Const) and b.value == 0:
+            cond = Binary("==", a, Const(0, width))
+        elif m in ("jne", "jnz") and isinstance(b, Const) and b.value == 0:
+            cond = Binary("!=", a, Const(0, width))
+        else:
+            cond = Binary(op, a, b)
+        return self._simplify(cond)
+
+    def _handle_call(self, insn: Insn, stmts: List[Stmt]) -> None:
+        """Emit a call statement and clobber the state a call destroys."""
+        if not insn.ops:
+            return
+        self.cmp = None
+        self.carry = None
+        self.overflow = None
+        op = insn.ops[0]
+        target_addr = None
+        name = ""
+        indirect = ""
+        target_expr: Optional[Expr] = None
+
+        if op.kind == "imm":
+            target_addr = op.imm
+            name = c_ident(self.image.name_at(target_addr) or "", f"sub_{target_addr:x}")
+        elif op.kind == "mem":
+            slot = self._mem_absolute(op.mem, insn)
+            if slot is not None and slot in self.image.imports:
+                name = c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
+                target_addr = slot
+            elif slot is not None:
+                g = self._global(slot)
+                name = g.name or f"g_{slot:x}"
+                indirect = "global"
+                target_expr = g
+                target_addr = slot
+            else:
+                target_expr = self._address_of(op.mem, insn)
+                desc = self._describe(target_expr)
+                if desc == "?":
+                    target_expr = None
+                    name = "(*?)"
+                    indirect = "slot"
+                else:
+                    name = f"(*({desc}))"
+                    indirect = "slot"
+                    stmts.append(Comment(text=f"indirect call through {desc}"))
+        elif op.kind == "reg":
+            src = self.regs.get(op.reg)
+            if isinstance(src, Load) and src.addr is not None:
+                target_expr = src.addr
+                desc = self._describe(target_expr)
+                name = f"(*({desc}))" if desc != "?" else "(*?)"
+                indirect = "slot"
+                if desc != "?":
+                    stmts.append(Comment(text=f"indirect call through {desc}"))
+            else:
+                target_expr = src if src is not None else self._reg_var(op.reg)
+                desc = self._describe(target_expr)
+                name = f"(*{desc})" if desc != "?" else "(*?)"
+                indirect = "value"
+
+        args: List[Expr] = []
+        for r in self._arg_regs:
+            v = self.regs.get(r)
+            if v is not None:
+                args.append(self._simplify(v))
+        while args and isinstance(args[-1], Const) and args[-1].value == 0:
+            args.pop()
+
+        call = Call(target=name, args=args, width=64, addr=target_addr or 0,
+                    site=insn.addr, indirect=indirect, target_expr=target_expr)
+        stmts.append(CallStmt(call=call))
+        self.regs["RAX"] = Call(target=name, args=list(args), width=64,
+                                addr=target_addr or 0, site=insn.addr,
+                                indirect=indirect, target_expr=target_expr)
+        for r in self._arg_regs:
+            if r != "RAX":
+                self.regs.pop(r, None)
+
+    def _handle_switch(self, table: JumpTable, subject: Optional[Expr],
+                       stmts: List[Stmt]) -> None:
+        """
+        Emit a recovered dispatch as a switch over the case index.
+
+        The index is whatever the register held before the table load overwrote
+        it -- in a `switch (c - '0')` dispatch that is the subtraction itself, so
+        the case numbers are the offsets from the low case, not the characters.
+        Arms that lead to the same block share one label.
+        """
+        value = subject if subject is not None else self._reg_var(table.index_reg)
+        value = Cast(arg=self._simplify(value), width=32, signed=False)
+        groups: Dict[int, List[int]] = {}
+        order: List[int] = []
+        for idx, target in enumerate(table.targets):
+            if target not in groups:
+                groups[target] = []
+                order.append(target)
+            groups[target].append(idx)
+        cases = [(groups[t], [Goto(label=f"loc_{t:x}")]) for t in order]
+        stmts.append(Switch(value=value, cases=cases, default=[]))
+
+    def _handle_jmp(self, insn: Insn, stmts: List[Stmt]) -> None:
+        """
+        A jump that leaves the function is a tail call, not a control-flow edge.
+        Rendering it as `return f(...)` is what turns an import thunk
+        (`jmp qword ptr [rip + iat]`) from an empty body into a forwarder.
+        """
+        if not insn.ops:
+            return
+        op = insn.ops[0]
+        name: Optional[str] = None
+        indirect = ""
+        target_expr: Optional[Expr] = None
+
+        if op.kind == "imm":
+            if self.fn.start <= op.imm < self.fn.end:
+                return
+            name = c_ident(self.image.name_at(op.imm) or "", f"sub_{op.imm:x}")
+        elif op.kind == "mem":
+            slot = self._mem_absolute(op.mem, insn)
+            if slot is None:
+                name = "(*?)"
+                indirect = "value"
+            elif slot in self.image.imports:
+                name = c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
+                if name == self.fn.name:
+                    name = f"x_imp_{name}"
+            else:
+                g = self._global(slot)
+                name = g.name or f"g_{slot:x}"
+                indirect = "global"
+                target_expr = g
+        elif op.kind == "reg":
+            val = self.regs.get(op.reg)
+            if isinstance(val, Load) and val.addr is not None:
+                target_expr = val.addr
+                desc = self._describe(target_expr)
+                name = f"(*({desc}))" if desc != "?" else "(*?)"
+                indirect = "slot"
+            else:
+                target_expr = val if val is not None else self._reg_var(op.reg)
+                desc = self._describe(target_expr)
+                name = f"(*{desc})" if desc != "?" else "(*?)"
+                indirect = "value"
+        if name is None:
+            return
+
+        args: List[Expr] = []
+        for r in self._arg_regs:
+            v = self.regs.get(r)
+            if v is not None:
+                args.append(self._simplify(v))
+        while args and isinstance(args[-1], Const) and args[-1].value == 0:
+            args.pop()
+
+        stmts.append(Return(Call(target=name, args=args, width=64, addr=0,
+                                 site=insn.addr, indirect=indirect,
+                                 target_expr=target_expr)))
+
+    BIN_MAP = {
+        "add": "+", "sub": "-", "imul": "*", "mul": "*",
+        "and": "&", "or": "|", "xor": "^",
+        "shl": "<<", "sal": "<<", "shr": ">>", "sar": ">>",
+        "rol": "<<", "ror": ">>",
+        "addss": "+", "addsd": "+", "addps": "+", "addpd": "+",
+        "subss": "-", "subsd": "-", "subps": "-", "subpd": "-",
+        "mulss": "*", "mulsd": "*", "mulps": "*", "mulpd": "*",
+        "divss": "/", "divsd": "/", "divps": "/", "divpd": "/",
+        "xorps": "^", "xorpd": "^", "pxor": "^",
+        "andps": "&", "andpd": "&", "pand": "&",
+        "orps": "|", "orpd": "|", "por": "|",
+    }
+
+    FP_ARITH = {
+        "addsd": "+", "subsd": "-", "mulsd": "*", "divsd": "/",
+        "addss": "+", "subss": "-", "mulss": "*", "divss": "/",
+    }
+
+    FP_BITWISE = {
+        "xorps", "xorpd", "pxor", "andps", "andpd", "pand",
+        "orps", "orpd", "por",
+    }
+
+    FP_COMPARE = frozenset({
+        "ucomiss", "ucomisd", "comiss", "comisd", "ptest",
+    })
+
+    PACKED_UNARY = {
+        "cvtdq2pd", "cvtdq2ps", "cvtpd2dq", "cvttpd2dq", "cvttps2dq",
+        "cvtpd2ps", "cvtps2pd", "cvtps2dq", "cvtqq2pd", "cvtqq2ps",
+    }
+
+    PACKED_SHIFT = {
+        "psrlq", "psllq", "psrld", "pslld", "psrlw", "psllw",
+        "psraw", "psrad", "psrldq", "pslldq",
+    }
+
+    PACKED_BIN = {
+        "addps", "addpd", "subps", "subpd", "mulps", "mulpd", "divps", "divpd",
+        "paddb", "paddw", "paddd", "paddq",
+        "psubb", "psubw", "psubd", "psubq",
+        "pmullw", "pmuludq", "pandn", "pavgb", "pavgw",
+        "pcmpeqb", "pcmpeqd", "pcmpgtb", "pcmpgtd",
+        "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+        "movlhps", "movhlps", "haddps", "haddpd",
+        "movlps", "movlpd", "movhps", "movhpd",
+    }
+
+    PACKED_IMM_BIN = {
+        "shufps", "shufpd", "palignr", "pblendw",
+    }
+
+    PACKED_UNARY_IMM = {
+        "pshufd", "pshuflw", "pshufhw",
+    }
+
+    PACKED_EXTRACT = {
+        "pextrb", "pextrw", "pextrd", "pextrq",
+    }
+
+    def _ends_noreturn(self, stmts: List[Stmt]) -> bool:
+        """True when the last statement already left the function for good."""
+        for s in reversed(stmts):
+            if isinstance(s, CallStmt) and isinstance(s.call, Call):
+                return s.call.target in NORETURN_CALLS
+            if not isinstance(s, (Comment, AsmHint)):
+                return False
+        return False
+
+    def _mnem(self, insn: Insn) -> str:
+        """Mnemonic with any folded instruction prefix removed ("lock xadd" -> "xadd")."""
+        m = insn.mnem
+        prefix, _, inner = m.partition(" ")
+        return inner if (inner and prefix in PREFIX_MNEMS) else m
+
+    def _handle_compute(self, insn: Insn) -> List[Stmt]:
+        """The arithmetic core: one branch per instruction family."""
+        m = self._mnem(insn)
+        out: List[Stmt] = []
+        ops = insn.ops
+        width = ops[0].width if ops else 64
+
+        if m == "bswap" and len(ops) == 1:
+            src = self._read_operand(ops[0], insn)
+            w = ops[0].width or 32
+            fn = "__builtin_bswap32" if w <= 32 else "__builtin_bswap64"
+            return self._write_operand(ops[0], Call(target=fn, args=[src], width=w), insn)
+
+        if m in ("inc", "dec", "neg", "not") and len(ops) == 1:
+            dst = self._read_operand(ops[0], insn)
+            if m == "inc":
+                val = Binary("+", dst, Const(1, width), width)
+            elif m == "dec":
+                val = Binary("-", dst, Const(1, width), width)
+            elif m == "neg":
+                self.carry = self._simplify(Binary("!=", dst, Const(0, width), width))
+                val = Unary("-", dst, width)
+            else:
+                val = Unary("~", dst, width)
+            return self._write_operand(ops[0], self._simplify(val), insn)
+
+        if m in ("bt", "bts", "btr", "btc") and len(ops) == 2:
+            target: Optional[Expr] = None
+            if ops[0].kind == "reg":
+                dst = self._read_operand(ops[0], insn)
+            elif ops[0].kind == "mem":
+                target = self._address_of(ops[0].mem, insn)
+                dst = self._read_operand(ops[0], insn)
+            else:
+                return self._asm(insn)
+            if ops[1].kind == "imm":
+                idx = Const(ops[1].imm, width)
+                mask = Const(1 << (ops[1].imm & (width - 1)), width)
+            else:
+                idx = self._read_operand(ops[1], insn)
+                mask = Binary("<<", Const(1, width),
+                              Binary("&", idx, Const(width - 1, width), width), width)
+            bit = Binary("&", Binary(">>", dst, idx, width), Const(1, width), width)
+            self.carry = self._simplify(bit)
+            self.cmp = None
+            self.overflow = None
+            if m == "bt":
+                return out
+            if m == "bts":
+                new = Binary("|", dst, mask, width)
+            elif m == "btr":
+                new = Binary("&", dst, Unary("~", mask, width), width)
+            else:
+                new = Binary("^", dst, mask, width)
+            if isinstance(target, (Global, Var)):
+                return [Assign(dst=target, src=self._simplify(new))]
+            return self._write_operand(ops[0], self._simplify(new), insn)
+
+        if m in self.FP_ARITH and len(ops) == 2 and self._has_xmm(ops):
+            w = 32 if m.endswith("ss") else 64
+            dst = self._fp_operand(ops[0], insn, w)
+            src = self._fp_operand(ops[1], insn, w)
+            return self._write_fp(ops[0], Binary(self.FP_ARITH[m], dst, src, w), w, insn)
+
+        if (m in self.PACKED_UNARY or m in self.PACKED_SHIFT
+                or m in self.PACKED_BIN or m in self.PACKED_IMM_BIN
+                or m in self.PACKED_UNARY_IMM or m in self.PACKED_EXTRACT):
+            return self._packed(insn, m, ops)
+
+        if m in ("movntps", "movntpd", "movntdq", "movntq", "movnti") and len(ops) == 2:
+            if ops[0].kind != "mem":
+                return self._asm(insn)
+            target = self._address_of(ops[0].mem, insn)
+            if target is None:
+                return self._asm(insn)
+            if m in ("movntps", "movntpd", "movntdq"):
+                w, val = 128, self._vec_operand(ops[1], insn)
+            elif m == "movntq":
+                w, val = 64, self._vec_operand(ops[1], insn)
+            else:
+                w, val = (ops[1].width or 64), self._read_operand(ops[1], insn)
+            if val is None:
+                return self._asm(insn)
+            return [Assign(dst=Load(addr=target, width=w), src=self._simplify(val))]
+
+        if m in ("stmxcsr", "ldmxcsr", "fnstcw", "fldcw", "fnstsw") and len(ops) == 1:
+            reg = self._sys_reg("sys:mxcsr", "mxcsr") if m.endswith("mxcsr") \
+                else self._sys_reg("sys:fcw", "fpucw")
+            if m in ("ldmxcsr", "fldcw"):
+                return [Assign(dst=reg, src=self._simplify(self._read_operand(ops[0], insn)))]
+            if ops[0].kind == "mem":
+                target = self._address_of(ops[0].mem, insn)
+                if target is not None:
+                    w = 32 if m.endswith("mxcsr") else (ops[0].width or 16)
+                    return [Assign(dst=Load(addr=target, width=w), src=reg)]
+            if m == "fnstsw" and ops[0].kind == "reg":
+                return self._write_operand(ops[0], reg, insn)
+            return self._asm(insn)
+
+        if m in ("rol", "ror") and len(ops) == 2:
+            w = ops[0].width or width
+            dst = self._read_operand(ops[0], insn)
+            if w and w < 64:
+                dst = Cast(arg=dst, width=w, signed=False)
+            amount = self._read_operand(ops[1], insn)
+            n = amount.value if isinstance(amount, Const) else None
+            if n is not None and w:
+                k = n % w
+                if k == 0:
+                    nv: Expr = dst
+                else:
+                    left, right = ("<<", ">>") if m == "rol" else (">>", "<<")
+                    nv = Binary("|", Binary(left, dst, Const(k, 64), w),
+                        Binary(right, dst, Const(w - k, 64), w), w)
+                return self._write_operand(ops[0], self._simplify(nv), insn)
+            if w:
+                mask = Const(w - 1, 64)
+                k = Binary("&", amount, mask, w)
+                inv = Binary("&", Binary("-", Const(w, 64), k, w), mask, w)
+                left, right = ("<<", ">>") if m == "rol" else (">>", "<<")
+                nv = Binary("|", Binary(left, dst, k, w), Binary(right, dst, inv, w), w)
+                return self._write_operand(ops[0], self._simplify(nv), insn)
+            return self._asm(insn)
+
+        if m in ("shld", "shrd") and len(ops) == 3:
+            w = ops[0].width or width
+            n = ops[2].imm if ops[2].kind == "imm" else None
+            if not w or n is None or not (0 < n < w):
+                return self._asm(insn)
+            dst = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            if m == "shld":
+                nv = Binary("|", Binary("<<", dst, Const(n, 64), w),
+                            Binary(">>", src, Const(w - n, 64), w), w)
+            else:
+                nv = Binary("|", Binary(">>", dst, Const(n, 64), w),
+                            Binary("<<", src, Const(w - n, 64), w), w)
+            return self._write_operand(ops[0], self._simplify(nv), insn)
+
+        if m in ("rcl", "rcr") and len(ops) == 2:
+            if self.carry is None:
+                return self._asm(insn)
+            w = ops[0].width or width
+            dst = self._read_operand(ops[0], insn)
+            amount = self._read_operand(ops[1], insn)
+            n = amount.value if isinstance(amount, Const) else None
+            if not w or n is None or n % (w + 1) != 1:
+                return self._asm(insn)
+            bit = Const(1 << (w - 1), w)
+            if m == "rcl":
+                nv = Binary("|", Binary("<<", dst, Const(1, 64), w),
+                              Binary("&", self.carry, Const(1, 64), w), w)
+            else:
+                nv = Binary("|", Binary(">>", dst, Const(1, 64), w),
+                              Binary("&", self.carry, bit, w), w)
+            return self._write_operand(ops[0], self._simplify(nv), insn)
+
+        if m in ("shl", "sal", "shr", "sar") and len(ops) == 2 and ops[1].kind == "reg":
+            w = ops[0].width or width or 64
+            dst = self._read_operand(ops[0], insn)
+            count = self._read_operand(ops[1], insn)
+            masked = self._simplify(Binary("&", count, Const(w - 1, 64), 64))
+            nv = self._simplify(Binary(self.BIN_MAP[m], dst, masked, w))
+            self._track_carry(m, dst, masked, nv, w)
+            return self._write_operand(ops[0], nv, insn)
+
+        if m in self.BIN_MAP and len(ops) == 2:
+            if self._has_xmm(ops) and m not in self.FP_BITWISE:
+                return self._asm(insn)
+            dst = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            val = Binary(self.BIN_MAP[m], dst, src, width)
+            nv = self._simplify(val)
+            self._track_carry(m, dst, src, nv, width)
+            return self._write_operand(ops[0], nv, insn)
+
+        if m in ("sbb", "adc") and len(ops) == 2:
+            dst = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            if self.carry is None:
+                return self._asm(insn)
+            sign = "-" if m == "sbb" else "+"
+            nv = self._simplify(Unary("-", self.carry, width)) if (m == "sbb" and dst == src) \
+                else self._simplify(Binary(sign, Binary(sign, dst, src, width), self.carry, width))
+            return self._write_operand(ops[0], nv, insn)
+
+        if m == "xadd" and len(ops) == 2:
+            old = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            res: List[Stmt] = []
+            if ops[0].kind == "mem":
+                snap = self._opaque(insn, "old", width)
+                res.append(Assign(dst=snap, src=old))
+                old = snap
+            res.extend(self._write_operand(ops[0], self._simplify(Binary("+", old, src, width)),
+                                           insn))
+            if ops[1].kind == "reg":
+                self.regs[ops[1].reg] = old
+            return res
+
+        if m in ("mul", "imul") and len(ops) == 1:
+            w = ops[0].width or width
+            src = self._read_operand(ops[0], insn)
+            rax = self.regs.get("RAX") or self._read_reg("RAX", w)
+            keys = {self._reg_var(r).key for r in ("RAX", "RDX") if r in self.materialize}
+            if self._mentions(rax, keys):
+                pinned_a = Var(key=f"tmp:mul_a:{insn.addr}",
+                               name=f"mul_a_{insn.addr:x}", width=w)
+                out.append(Assign(dst=pinned_a, src=self._simplify(rax)))
+                rax = pinned_a
+            if self._mentions(src, keys):
+                pinned_b = Var(key=f"tmp:mul_b:{insn.addr}",
+                               name=f"mul_b_{insn.addr:x}", width=w)
+                out.append(Assign(dst=pinned_b, src=self._simplify(src)))
+                src = pinned_b
+            out.extend(self._store_reg_value(
+                "RAX", self._simplify(Binary("*", rax, src, w))))
+            out.extend(self._store_reg_value(
+                "RDX", Call(target=f"__mulhi_{'s' if m == 'imul' else 'u'}{w}",
+                            args=[self._simplify(rax), self._simplify(src)],
+                            width=w)))
+            return out
+
+        if m == "int" and ops and ops[0].kind == "imm":
+            if ops[0].imm == 0x29:
+                out.append(CallStmt(call=Call(target="br_fastfail", args=[Const(0x29, 32)],
+                                              width=64, addr=0, site=insn.addr)))
+                return out
+            out.extend(self._asm(insn))
+            return out
+
+        if m == "cpuid":
+            call = Call(target="br_cpuid", args=self._probe_args(("RAX", "RCX")),
+                        width=32, addr=0, site=insn.addr)
+            out.append(CallStmt(call=call))
+            for reg in ("RAX", "RBX", "RCX", "RDX"):
+                self.regs[reg] = self._opaque(insn, "cpuid_" + reg.lower(), 32)
+            self.cmp = None
+            self.carry = None
+            return out
+
+        if m in ("rdtsc", "rdtscp"):
+            self.regs["RAX"] = self._opaque(insn, "tsc", 64)
+            self.regs["RDX"] = Const(0, 64)
+            self.cmp = None
+            return out
+
+        if m == "xgetbv":
+            call = Call(target="br_xgetbv", args=self._probe_args(("RCX",)), width=64,
+                        addr=0, site=insn.addr)
+            out.append(CallStmt(call=call))
+            self.regs["RAX"] = self._opaque(insn, "xcr", 64)
+            self.regs["RDX"] = Const(0, 64)
+            self.cmp = None
+            return out
+
+        if m == "imul" and len(ops) == 3:
+            a = self._read_operand(ops[1], insn)
+            b = self._read_operand(ops[2], insn)
+            return self._write_operand(ops[0], self._simplify(Binary("*", a, b, width)), insn)
+
+        if m == "cmpxchg" and len(ops) == 2:
+            old = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            rax = self.regs.get("RAX") or self._read_reg("RAX", width)
+            eq = self._simplify(Binary("==", rax, old, width))
+            tmp = Var("cas:" + hex(insn.addr), "old_" + hex(insn.addr)[2:], width)
+            self.regs["RAX"] = tmp
+            self.cmp = (tmp, rax)
+            self.carry = Const(0, width)
+            res = [Assign(dst=tmp, src=old)]
+            res.extend(self._write_operand(
+                ops[0], Select(cond=eq, a=src, b=tmp, width=width), insn))
+            return res
+
+        if m in ("movsd", "movss") and len(ops) == 2 and self._has_xmm(ops):
+            w = 32 if m == "movss" else 64
+            return self._write_fp(ops[0], self._fp_operand(ops[1], insn, w), w, insn)
+
+        if m == "movd" and len(ops) == 2:
+            is_xmm = (ops[0].kind == "reg" and ops[0].reg.startswith("XMM")) or \
+                     (ops[1].kind == "reg" and ops[1].reg.startswith("XMM"))
+            if not is_xmm:
+                return out
+            v = self._read_operand(ops[1], insn)
+            if v is None:
+                return out
+            if ops[0].kind == "reg" and ops[0].reg.startswith("XMM"):
+                return [Assign(dst=self._xmm_var(ops[0].reg), src=self._simplify(v))]
+            return self._write_operand(ops[0], self._simplify(v), insn)
+
+        if m in ("mov", "movabs", "movups", "movaps", "movdqu", "movdqa", "movq",
+                 "movss", "movsd"):
+            if len(ops) != 2:
+                return out
+            if ops[0].kind == "reg" and ops[0].reg.startswith("XMM"):
+                var = self._xmm_var(ops[0].reg)
+                return [Assign(dst=var, src=self._simplify(self._read_operand(ops[1], insn)))]
+            if ops[1].kind == "reg" and ops[1].reg.startswith("XMM"):
+                return self._write_operand(ops[0], self._xmm_var(ops[1].reg), insn)
+            return self._write_operand(ops[0], self._read_operand(ops[1], insn), insn)
+
+        if m in ("movzx", "movzbl", "movzwl", "movzbq", "movzwq"):
+            src = self._read_operand(ops[1], insn)
+            src_w = ops[1].width or width
+            if src_w < width:
+                src = Cast(arg=src, width=src_w, signed=False)
+            return self._write_operand(ops[0], Cast(arg=src, width=width, signed=False), insn)
+
+        if m in ("movsx", "movsxd", "movsbq", "movswq", "movslq"):
+            src = self._read_operand(ops[1], insn)
+            src_w = ops[1].width or width
+            if src_w < width:
+                src = Cast(arg=src, width=src_w, signed=True)
+            return self._write_operand(ops[0], Cast(arg=src, width=width, signed=True), insn)
+
+        if m == "lea" and len(ops) == 2 and ops[1].kind == "mem":
+            addr_expr = self._address_of(ops[1].mem, insn)
+            if isinstance(addr_expr, Var):
+                addr_expr = AddrOf(target=addr_expr)
+            if addr_expr is not None:
+                return self._write_operand(ops[0], addr_expr, insn)
+            return out
+
+        if m == "xchg" and len(ops) == 2:
+            a = self._read_operand(ops[0], insn)
+            b = self._read_operand(ops[1], insn)
+            swap: List[Stmt] = []
+            if ops[0].kind == "mem" and ops[1].kind == "reg":
+                snap = self._opaque(insn, "old", width)
+                swap.append(Assign(dst=snap, src=a))
+                a = snap
+            swap.extend(self._write_operand(ops[0], b, insn))
+            swap.extend(self._write_operand(ops[1], a, insn))
+            return swap
+
+        if m.startswith("set") and len(ops) == 1:
+            cond = self._cc_condition(m[3:])
+            if cond is None:
+                return out
+            return self._write_operand(ops[0], cond, insn)
+
+        if m.startswith("cmov") and len(ops) == 2:
+            cond = self._cc_condition(m[4:])
+            if cond is None:
+                return out
+            cur = self._read_operand(ops[0], insn)
+            src = self._read_operand(ops[1], insn)
+            return self._write_operand(
+                ops[0], Select(cond=cond, a=src, b=cur, width=width), insn
+            )
+
+        if m in ("div", "idiv") and len(ops) == 1:
+            w = ops[0].width or width
+            signed = (m == "idiv")
+            divisor = Cast(arg=self._read_operand(ops[0], insn), width=w, signed=signed)
+            rax = self.regs.get("RAX") or self._read_reg("RAX", w)
+            hi = self._simplify(self.regs.get("RDX"))
+            form = self.cdq_form
+            dividend: Expr
+            if form is not None and rax == form[0] and self.regs.get("RDX") == form[1]:
+                dividend, dw = form[2], w * 2 if w < 64 else 128
+            elif hi is None or (isinstance(hi, Const) and hi.value == 0):
+                dividend, dw = rax, w
+            else:
+                dw = w * 2
+                dividend = Binary(
+                    "|",
+                    Binary("<<", self._widen(hi, dw, signed), Const(w, 64), dw),
+                    self._widen(rax, dw, signed),
+                    dw,
+                )
+            keys = {self._reg_var(r).key for r in ("RAX", "RDX") if r in self.materialize}
+            if self._mentions(dividend, keys):
+                pinned = Var(key=f"tmp:dividend:{insn.addr}",
+                             name=f"dividend_{insn.addr:x}", width=dw)
+                out.append(Assign(dst=pinned, src=self._simplify(dividend)))
+                dividend = pinned
+            if self._mentions(divisor, keys):
+                pinned_d = Var(key=f"tmp:divisor:{insn.addr}",
+                               name=f"divisor_{insn.addr:x}", width=dw)
+                out.append(Assign(dst=pinned_d, src=self._simplify(divisor)))
+                divisor = pinned_d
+            quot = self._simplify(Binary("/", dividend, divisor, dw))
+            rem = self._simplify(Binary("%", dividend, divisor, dw))
+            if dw > w:
+                quot = Cast(arg=quot, width=w, signed=signed)
+                rem = Cast(arg=rem, width=w, signed=signed)
+            out.extend(self._store_reg_value("RAX", quot))
+            out.extend(self._store_reg_value("RDX", rem))
+            return out
+
+        if m in ("cdq", "cqo", "cdqe", "cwde") and not ops:
+            rax = self.regs.get("RAX") or self._read_reg("RAX", 64)
+            if m == "cwde":
+                self.regs["RAX"] = Cast(arg=Cast(arg=rax, width=16, signed=True),
+                                        width=32, signed=True)
+            elif m == "cdqe":
+                self.regs["RAX"] = Cast(arg=Cast(arg=rax, width=32, signed=True),
+                                        width=64, signed=True)
+            elif m == "cdq":
+                wide = Cast(arg=Cast(arg=rax, width=32, signed=True), width=64, signed=True)
+                hi = Binary(">>", wide, Const(32, 64), 64)
+                self.regs["RAX"] = wide
+                self.regs["RDX"] = hi
+                self.cdq_form = (wide, hi, wide)
+            else:
+                hi = Binary(">>", Cast(arg=rax, width=64, signed=True), Const(63, 64), 64)
+                self.regs["RDX"] = hi
+                dividend = Binary("|", Binary("<<", Cast(arg=hi, width=128, signed=True),
+                                              Const(64, 128), 128),
+                                  Cast(arg=rax, width=128, signed=True), 128)
+                self.cdq_form = (rax, hi, dividend)
+            return out
+
+        if m in ("cvtsi2sd", "cvtsi2ss") and len(ops) == 2:
+            w = 32 if m.endswith("ss") else 64
+            src = self._read_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            sw = ops[1].width or 32
+            if sw < 64:
+                src = Cast(arg=src, width=sw, signed=True)
+            return self._write_fp(ops[0], Cast(arg=self._simplify(src), width=w, fp=True),
+                                  w, insn)
+
+        if m in ("cvttsd2si", "cvttss2si") and len(ops) == 2:
+            sw = 64 if m == "cvttsd2si" else 32
+            src = self._fp_operand(ops[1], insn, sw)
+            dw = ops[0].width or 32
+            return self._write_operand(ops[0], Cast(arg=src, width=dw, signed=True), insn)
+
+        if m in ("cvtsd2ss", "cvtss2sd") and len(ops) == 2:
+            sw = 64 if m == "cvtsd2ss" else 32
+            dw = 32 if m == "cvtsd2ss" else 64
+            src = self._fp_operand(ops[1], insn, sw)
+            return self._write_fp(ops[0], Cast(arg=src, width=dw, fp=True), dw, insn)
+
+        if m in ("sqrtsd", "sqrtss") and len(ops) == 2:
+            w = 32 if m == "sqrtss" else 64
+            src = self._fp_operand(ops[1], insn, w)
+            return self._write_fp(ops[0], Call(target="sqrt", args=[src], width=w), w, insn)
+
+        if m in STRING_MNEMS and not (ops and ops[0].kind == "reg"
+                                      and ops[0].reg.startswith("XMM")):
+            return self._string_op(insn, m)
+
+        if m in ("rep", "movs", "stos", "lods", "cmps", "scas", "syscall", "cpuid", "rdtsc"):
+            out.extend(self._asm(insn))
+            return out
+
+        out.extend(self._asm(insn))
+        return out
+
+    def _string_op(self, insn: Insn, m: str) -> List[Stmt]:
+        """
+        Lift movs/stos/lods, honouring the direction flag.
+
+        `rep` forms become library calls (`memcpy` / `memset`); the single form
+        becomes one load or store plus the pointer step. `scas`/`cmps` are
+        compare loops whose flags feed the following `jcc`, so they stay as
+        comments instead of being guessed.
+        """
+        bits = STRING_MNEMS[m]
+        size = bits // 8
+        rep = insn.mnem.startswith(("rep", "repe", "repne"))
+        w = 64
+        rdi = self.regs.get("RDI") or self._read_reg("RDI", w)
+        rsi = self.regs.get("RSI") or self._read_reg("RSI", w)
+        rcx = self.regs.get("RCX") or self._read_reg("RCX", w)
+        cnt = Binary("*", rcx, Const(size, w), w) if size > 1 else rcx
+        step = Const(-size, w) if self.df else Const(size, w)
+        out: List[Stmt] = []
+
+        if m.startswith(("scas", "cmps")):
+            return self._asm(insn)
+
+        if m.startswith("lods"):
+            val = Cast(arg=Load(addr=rsi, width=bits), width=bits, signed=False)
+            out.append(Assign(dst=self._reg_var("RAX"), src=val))
+            self.regs["RAX"] = val
+            self.regs["RSI"] = self._simplify(Binary("+", rsi, step, w))
+            return out
+
+        if m.startswith("stos"):
+            rax = self.regs.get("RAX") or self._reg_var("RAX")
+            val = Cast(arg=rax, width=bits, signed=False) if bits < 64 else rax
+            if not rep:
+                out.append(Assign(dst=Load(addr=rdi, width=bits), src=val))
+                self.regs["RDI"] = self._simplify(Binary("+", rdi, step, w))
+                return out
+            dst = self._descend(rdi, rcx, size, w) if self.df else rdi
+            if self.df:
+                out.append(Comment(text="std: fill runs downward"))
+            out.append(CallStmt(call=Call(target="memset", args=[dst, val, cnt],
+                                          width=w, addr=0, site=insn.addr)))
+            self._finish_string(rdi, rsi, cnt, w)
+            return out
+
+        if not rep:
+            out.append(Assign(dst=Load(addr=rdi, width=bits), src=Load(addr=rsi, width=bits)))
+            self.regs["RDI"] = self._simplify(Binary("+", rdi, step, w))
+            self.regs["RSI"] = self._simplify(Binary("+", rsi, step, w))
+            return out
+        dst = self._descend(rdi, rcx, size, w) if self.df else rdi
+        src = self._descend(rsi, rcx, size, w) if self.df else rsi
+        if self.df:
+            out.append(Comment(text="std: copy runs downward"))
+        out.append(CallStmt(call=Call(target="memcpy", args=[dst, src, cnt],
+                                      width=w, addr=0, site=insn.addr)))
+        self._finish_string(rdi, rsi, cnt, w)
+        return out
+
+    def _descend(self, ptr: Expr, count: Expr, size: int, w: int) -> Expr:
+        """Start pointer of a descending `rep` block: ptr - (count - 1) * size."""
+        last = Binary("-", count, Const(1, w), w)
+        off = Binary("*", last, Const(size, w), w) if size > 1 else last
+        return self._simplify(Binary("-", ptr, off, w))
+
+    def _finish_string(self, rdi: Expr, rsi: Expr, cnt: Expr, w: int) -> None:
+        """Apply the pointer and counter updates a string instruction performs."""
+        sign = "-" if self.df else "+"
+        self.regs["RDI"] = self._simplify(Binary(sign, rdi, cnt, w))
+        self.regs["RSI"] = self._simplify(Binary(sign, rsi, cnt, w))
+        self.regs["RCX"] = Const(0, w)
+
+    @staticmethod
+    def _has_xmm(ops) -> bool:
+        """True when any operand is an XMM register."""
+        return any(op.kind == "reg" and op.reg.startswith("XMM") for op in ops)
+
+    def _vec_operand(self, op: Operand, insn: Insn) -> Optional[Expr]:
+        """Operand as a whole vector: the register bucket, or a wide memory read."""
+        if op.kind == "reg" and op.reg.startswith("XMM"):
+            return self._read_reg(op.reg, 128)
+        if op.kind == "mem":
+            target = self._address_of(op.mem, insn)
+            if target is None:
+                return None
+            return Load(addr=target, width=op.width or 128)
+        return None
+
+    def _packed(self, insn: Insn, m: str, ops) -> List[Stmt]:
+        """
+        Lane-wise SSE lifts to `dst = __v_<insn>(dst[, src][, imm])`.
+
+        The helper keeps the instruction's own operand order and exact lane
+        semantics (see the README table), which is the only honest way to expose
+        a 128-bit lane operation through a model that has no lane types.
+        """
+        dst_reg = ops[0]
+        if m in ("pextrb", "pextrw", "pextrd", "pextrq") and len(ops) == 3:
+            if ops[1].kind != "reg" or not ops[1].reg.startswith("XMM") \
+                    or ops[2].kind != "imm":
+                return self._asm(insn)
+            src = self._vec_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            lane = {"pextrb": 8, "pextrw": 16, "pextrd": 32, "pextrq": 64}[m]
+            value = Call(target="__v_" + m, args=[src, Const(ops[2].imm, 8)],
+                         width=lane)
+            return self._write_operand(ops[0], value, insn)
+        if dst_reg.kind != "reg" or not dst_reg.reg.startswith("XMM"):
+            if m in ("movlps", "movlpd") and dst_reg.kind == "mem" and len(ops) == 2:
+                target = self._address_of(dst_reg.mem, insn)
+                src = self._vec_operand(ops[1], insn)
+                if target is not None and src is not None:
+                    return [Assign(dst=Load(addr=target, width=64), src=src)]
+            return self._asm(insn)
+
+        dst = self._xmm_var(dst_reg.reg)
+        self._note_write(dst_reg.reg, 128)
+        if m in self.PACKED_SHIFT:
+            if len(ops) != 2 or ops[1].kind != "imm":
+                return self._asm(insn)
+            return [Assign(dst=dst, src=Call(target="__v_" + m,
+                                             args=[dst, Const(ops[1].imm, 8)],
+                                             width=128))]
+        if m in self.PACKED_UNARY_IMM:
+            if len(ops) != 3 or ops[2].kind != "imm":
+                return self._asm(insn)
+            src = self._vec_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            return [Assign(dst=dst, src=Call(target="__v_" + m,
+                                             args=[src, Const(ops[2].imm, 8)],
+                                             width=128))]
+        if m in self.PACKED_UNARY:
+            if len(ops) != 2:
+                return self._asm(insn)
+            src = self._vec_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            return [Assign(dst=dst, src=Call(target="__v_" + m, args=[src], width=128))]
+        if m in self.PACKED_IMM_BIN:
+            if len(ops) != 3 or ops[2].kind != "imm":
+                return self._asm(insn)
+            src = self._vec_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            return [Assign(dst=dst, src=Call(target="__v_" + m,
+                                             args=[dst, src, Const(ops[2].imm, 8)],
+                                             width=128))]
+        if len(ops) != 2:
+            return self._asm(insn)
+        src = self._vec_operand(ops[1], insn)
+        if src is None:
+            return self._asm(insn)
+        return [Assign(dst=dst, src=Call(target="__v_" + m, args=[dst, src], width=128))]
+
+    def _note_unmodeled(self, insn: Insn) -> str:
+        """Record an instruction the model cannot express, and return its text."""
+        text = f"{insn.mnem} {insn.op_str}".strip()
+        self.unmodeled.append((insn.addr, text, insn.mnem))
+        if self.strict:
+            raise UnmodeledInstruction(insn.mnem, insn.addr)
+        return text
+
+    def _asm(self, insn: Insn, dests=None) -> List[Stmt]:
+        """
+        Keep an instruction we cannot lift as a comment -- and mark what it wrote.
+
+        Leaving the previous value in the register model makes every later read
+        silently wrong: `cvtdq2pd xmm0, xmm1; movq rax, xmm0` used to hand back
+        the old xmm0 through rax with no hint that anything was missing.
+        """
+        if dests is None:
+            dests = insn.ops[:1] if insn.ops else []
+        for op in dests:
+            if op.kind != "reg":
+                continue
+            w = 128 if op.reg.startswith("XMM") else (op.width or 64)
+            self.regs[op.reg] = self._opaque(insn, "unk_" + op.reg.lower(), w)
+        return [AsmHint(text=self._note_unmodeled(insn))]
+
+    def _fp_view(self, e: Expr, width: int) -> Expr:
+        """Project an XMM bit bucket onto a float/double view."""
+        if isinstance(e, Load) and e.fp:
+            return e
+        if isinstance(e, Var):
+            if e.is_param and e.width == width:
+                return e
+            return Load(addr=AddrOf(target=e), width=width, fp=True)
+        return Cast(arg=e, width=width, fp=True)
+
+    def _fp_operand(self, op: Operand, insn: Insn, width: int) -> Expr:
+        """Operand as a float view: memory read, or the XMM bucket reinterpreted."""
+        if op.kind == "mem":
+            target = self._address_of(op.mem, insn)
+            if target is not None:
+                return Load(addr=self._fp_addr(target), width=width, fp=True)
+        if op.kind == "reg" and op.reg.startswith("XMM"):
+            canon = canon_reg(op.reg)
+            if self.regs.get(canon) is None:
+                seeded = self.xmm_params.get(canon)
+                if seeded is None:
+                    idx = self._xmm_arg_index(canon)
+                    if idx is not None and self._first_xmm_is_read(canon):
+                        seeded = self._float_param(idx, width)
+                        self.xmm_params[canon] = seeded
+                        self._fp_known[canon] = width
+                if seeded is not None:
+                    if seeded.width == width:
+                        return seeded
+                    return Load(addr=AddrOf(target=seeded), width=width, fp=True)
+        return self._fp_view(self._read_operand(op, insn), width)
+
+    @staticmethod
+    def _fp_addr(target: Expr) -> Expr:
+        """
+        A stack slot is an object with an address, not a pointer: the float view of
+        `v9` has to be `*(double*)(&v9)`, otherwise the emitted C dereferences the
+        slot's contents as a pointer.
+        """
+        if isinstance(target, Var) and target.key.startswith("stk:"):
+            return AddrOf(target=target)
+        return target
+
+    def _write_fp(self, op: Operand, value: Expr, width: int, insn: Insn) -> List[Stmt]:
+        """Store a float value back into a register slot or into memory."""
+        if op.kind == "reg":
+            var = self.regs.get(canon_reg(op.reg))
+            if not isinstance(var, Var) or (var.is_param and var.key.startswith("argf:")):
+                var = self._xmm_var(op.reg)
+            self._note_write(op.reg, width)
+            return [Assign(dst=Load(addr=AddrOf(target=var), width=width, fp=True),
+                           src=self._simplify(value))]
+        if op.kind == "mem":
+            target = self._address_of(op.mem, insn)
+            if target is None:
+                return self._asm(insn)
+            return [Assign(dst=Load(addr=self._fp_addr(target), width=width, fp=True),
+                           src=self._simplify(value))]
+        return self._asm(insn)
+
+    def _describe(self, e: Expr) -> str:
+        """Short human-readable form of an address expression, for comments."""
+        if isinstance(e, Var):
+            return e.name or e.key.replace(":", "_")
+        if isinstance(e, Global):
+            return e.name or f"g_{e.addr:x}"
+        if isinstance(e, Const):
+            return hex(e.value)
+        if isinstance(e, Binary) and e.right is not None:
+            left = self._describe(e.left) if e.left is not None else "?"
+            right = self._describe(e.right)
+            if left == "?" or right == "?":
+                return "?"
+            if e.op == "+":
+                return f"{left} + {right}"
+            if e.op == "*":
+                return f"{left} * {right}"
+        return "?"
+        if isinstance(e, Load) and e.addr is not None:
+            return f"*({self._describe(e.addr)})"
+        return "?"
+
+    def _probe_args(self, regs: Tuple[str, ...]) -> List[Expr]:
+        """Current values of the argument registers, used to build a call."""
+        vals: List[Expr] = []
+        for r in regs:
+            v = self.regs.get(r)
+            if v is not None:
+                vals.append(self._simplify(v))
+        return vals
+
+    def _opaque(self, insn: Insn, tag: str, width: int) -> Expr:
+        """A value the hardware produces but the model cannot know (cpuid, tsc)."""
+        key = f"op:{insn.addr:x}:{tag}"
+        return Var(key, f"{tag}_{insn.addr:x}", width)
+
+    def _track_carry(self, m: str, dst: Expr, src: Expr, res: Expr, width: int) -> None:
+        """Keep expressions for CF and OF so that `sbb` / `jo` have something to test."""
+        if m == "sub":
+            self.cmp = (dst, src)
+            self.cmp_width = width
+            self.carry = self._simplify(Binary("<", dst, src, width))
+            self.overflow = self._of_expr(dst, src, res, width, "sub")
+        elif m == "add":
+            self.carry = self._simplify(Binary("<", res, dst, width))
+            self.overflow = self._of_expr(dst, src, res, width, "add")
+        elif m in ("and", "or", "xor"):
+            self.carry = Const(0, width)
+            self.overflow = Const(0, width)
+        elif m in ("shl", "sal", "shr", "sar") and isinstance(src, Const) and 0 < src.value < width:
+            if m in ("shr", "sar"):
+                bit = src.value - 1
+            else:
+                bit = width - src.value
+            self.carry = self._simplify(
+                Binary("&", Binary(">>", dst, Const(bit, width), width),
+                       Const(1, width), width))
+            self.overflow = None
+        else:
+            self.carry = None
+            self.overflow = None
+
+    def _of_expr(self, a: Expr, b: Expr, res: Expr, width: int, op: str) -> Expr:
+        """
+        Signed overflow as a bit expression: the sign bit of (a ^ res) & (b ^ res)
+        for addition, (a ^ b) & (a ^ res) for subtraction.
+        """
+        top = Const(width - 1, width)
+        if op == "add":
+            bits = Binary("&", Binary("^", a, res, width), Binary("^", b, res, width), width)
+        else:
+            bits = Binary("&", Binary("^", a, b, width), Binary("^", a, res, width), width)
+        return self._simplify(Binary("&", Binary(">>", bits, top, width), Const(1, width), width))
+
+    def _read_operand(self, op: Operand, insn: Insn) -> Expr:
+        """Read any operand kind into an expression."""
+        if op.kind == "reg":
+            return self._read_reg(op.reg, op.width)
+        if op.kind == "imm":
+            width = op.width or 64
+            return Const(op.imm & ((1 << min(width, 64)) - 1), width)
+        if op.kind == "mem":
+            addr = self._address_of(op.mem, insn)
+            if isinstance(addr, Global):
+                return addr
+            if self._is_stack_var(addr):
+                return addr
+            return Load(addr=addr, width=op.width)
+        return Const(0)
+
+    @staticmethod
+    def _is_stack_var(e: Optional[Expr]) -> bool:
+        """True when the expression is a stack slot variable."""
+        return isinstance(e, Var) and e.key.startswith("stk:")
+
+    def _write_operand(self, op: Operand, value: Expr, insn: Insn) -> List[Stmt]:
+        """Store a value into an operand, spilling first when needed."""
+        if value is None:
+            return []
+        pre: List[Stmt] = []
+        value = self._spill(value, pre, op.width or 64)
+        return pre + self._store_operand(op, value, insn)
+
+    def _store_operand(self, op: Operand, value: Expr, insn: Insn) -> List[Stmt]:
+        """The store itself, without the spill preamble."""
+        if value is None:
+            return []
+        if op.kind == "reg":
+            if op.reg.startswith("XMM"):
+                var = self._xmm_var(op.reg)
+                self._note_write(op.reg, 128)
+                return [Assign(dst=var, src=self._simplify(value))]
+            if op.reg in self._arg_regs:
+                self._arg_written.add(self._arg_regs.index(op.reg))
+            w = op.width or 64
+            self._note_write(op.reg, w)
+            if w < 32:
+                return self._store_partial(op.reg, value, w)
+            if w == 32:
+                value = Cast(arg=value, width=32, signed=False)
+            if op.reg in self.materialize:
+                var = self._reg_var(op.reg)
+                var.width = max(var.width, w)
+                pre = self._snapshot_dependents(var, op.reg)
+                self.regs[op.reg] = var
+                return pre + [Assign(dst=var, src=self._simplify(value))]
+            mat = {self._reg_var(r).key for r in self.materialize}
+            if mat and self._mentions(value, mat) and not (
+                    isinstance(value, Var) and value.key == self._reg_var(op.reg).key):
+                var = self._reg_var(op.reg)
+                pre = self._snapshot_dependents(var, op.reg)
+                self.regs[op.reg] = var
+                if op.reg == "RAX":
+                    self.regs["EAX"] = var
+                return pre + [Assign(dst=var, src=self._simplify(value))]
+            self.regs[op.reg] = value
+            if op.reg == "RAX":
+                self.regs["EAX"] = value
+            return []
+        if op.kind == "mem":
+            target = self._address_of(op.mem, insn)
+            if target is None:
+                return []
+            if isinstance(target, Global) or self._is_stack_var(target):
+                return [Assign(dst=target, src=self._simplify(value))]
+            return [Assign(dst=Load(addr=target, width=op.width), src=self._simplify(value))]
+        return []
+
+    def _store_partial(self, reg: str, value: Expr, w: int) -> List[Stmt]:
+        """Write a byte/word lane and keep the rest of the register."""
+        canon = canon_reg(reg)
+        var = self._reg_var(canon)
+        var.width = 64
+        stmts: List[Stmt] = self._snapshot_dependents(var, canon)
+        old = self.regs.get(canon)
+        if old is not None and old is not var:
+            stmts.append(Assign(dst=var, src=self._simplify(old)))
+        mask = (1 << w) - 1
+        merged = Binary(
+            "|",
+            Binary("&", var, Const((1 << 64) - 1 - mask, 64), 64),
+            Binary("&", Cast(arg=value, width=w, signed=False), Const(mask, 64), 64),
+            64,
+        )
+        stmts.append(Assign(dst=var, src=self._simplify(merged)))
+        self.regs[canon] = var
+        self.regs[reg] = var
+        if canon == "RAX":
+            self.regs["EAX"] = var
+        return stmts
+
+    def _mentions(self, e: Optional[Expr], keys: Set[str]) -> bool:
+        """True when the expression references any of these variable keys."""
+        if e is None:
+            return False
+        for node in walk_expr(e):
+            if isinstance(node, Var) and node.key in keys:
+                return True
+        return False
+
+    def _snapshot_dependents(self, var: Var, skip: str) -> List[Stmt]:
+        """Copy values that alias `var` before it is overwritten.
+
+        A register holding an expression that mentions a materialised variable
+        does not hold a value, it holds a promise: `mov r8, rdx` followed by
+        `xor edx, edx` made the divisor zero. The fix is the same one a compiler
+        does -- spilling the aliased value before the store.
+        """
+        out: List[Stmt] = []
+        keys = {var.key}
+        seen: Set[str] = set()
+        for reg, expr in list(self.regs.items()):
+            if reg == skip or reg in self.materialize or reg in seen:
+                continue
+            if expr is None or not self._mentions(expr, keys):
+                continue
+            tgt = self._reg_var(reg)
+            out.append(Assign(dst=tgt, src=self._simplify(expr)))
+            self.regs[reg] = tgt
+            if reg == "RAX":
+                self.regs["EAX"] = tgt
+            seen.add(reg)
+        return out
+
+    def _store_reg_value(self, reg: str, value: Expr) -> List[Stmt]:
+        """Set a register the instruction writes implicitly (div, mul, cdq).
+
+        A materialised register is a variable, so the result has to become an
+        assignment: writing it into self.regs alone was lost at the next read.
+        """
+        value = self._simplify(value)
+        if reg in self.materialize:
+            var = self._reg_var(reg)
+            pre = self._snapshot_dependents(var, reg)
+            self.regs[reg] = var
+            return pre + [Assign(dst=var, src=value)]
+        self.regs[reg] = value
+        return []
+
+    def _read_reg(self, name: str, width: int) -> Expr:
+        """Current value of a register, as an expression of the right width."""
+        name = canon_reg(name)
+        if name.startswith("XMM"):
+            known = self.regs.get(name)
+            return known if known is not None else self._xmm_var(name)
+        if name in self.regs:
+            return self.regs[name]
+        if name in self.materialize:
+            var = self._reg_var(name)
+            self.regs[name] = var
+            return var
+        if name in self._arg_regs and name != "RAX":
+            idx = self._arg_regs.index(name)
+            if idx not in self._arg_written:
+                var = self._param(idx)
+                self.regs[name] = var
+                return var
+            if width < 64 and self._last_write.get(name, -1) > self._cur_addr:
+                return Cast(arg=self._param(idx), width=width, signed=False)
+        var = Var(key=f"reg:{name}", name=name.lower(), width=width)
+        self.regs[name] = var
+        return var
+
+    def _scan_first_writes(self, cfg) -> Dict[str, int]:
+        """Lowest address that writes each register, ignoring reads and branches."""
+        no_write = CMP_MNEMS | JCC_MNEMS | {"test", "jmp", "call", "push", "pop", "nop",
+                                            "ret", "leave", "endbr64", "endbr32", "cld",
+                                            "std", "ud2", "int3", "hlt"}
+        out: Dict[str, int] = {}
+        for va in cfg.order:
+            for insn in cfg.blocks[va].insns:
+                if not insn.ops or insn.ops[0].kind != "reg":
+                    continue
+                if self._mnem(insn) in no_write:
+                    continue
+                reg = canon_reg(insn.ops[0].reg)
+                if len(insn.ops) == 2 and insn.ops[1].kind == "reg" \
+                        and self._mnem(insn) in ("mov", "movabs") \
+                        and canon_reg(insn.ops[1].reg) == reg:
+                    continue
+                if reg not in out or insn.addr < out[reg]:
+                    out[reg] = insn.addr
+        return out
+
+    def _param(self, idx: int) -> Var:
+        """The argument variable for slot `idx`, created once."""
+        self.params_used.add(idx)
+        var = self.regvars.get(f"arg:{idx}")
+        if var is None:
+            var = Var(key=f"arg:{idx}", name=f"a{idx + 1}", width=64, is_param=True)
+            self.regvars[f"arg:{idx}"] = var
+        return var
+
+    def _first_xmm_is_read(self, reg: str) -> bool:
+        """Does the earliest instruction touching `reg` read it rather than write it?
+
+        An incoming float argument is read before anything writes the register;
+        a scratch register is written first (`xorps xmm0, xmm0`). Only compares
+        read their destination, every other SSE instruction writes it.
+        """
+        for insn in self.fn.insns:
+            m = (insn.mnem or "").lower()
+            for i, op in enumerate(insn.ops):
+                if op.kind != "reg" or canon_reg(op.reg) != reg:
+                    continue
+                if i == 0 and m not in self.FP_COMPARE:
+                    return False
+                return True
+        return False
+
+    def _xmm_arg_index(self, name: str) -> Optional[int]:
+        """Argument slot an SSE register stands for, or None when we cannot tell."""
+        if self.callconv_sysv:
+            return None
+        num = name[3:]
+        if not num.isdigit():
+            return None
+        idx = int(num)
+        return idx if idx < 4 else None
+
+    def _float_param(self, idx: int, width: int) -> Var:
+        """Seed a float/double argument that arrives in xmm<idx>."""
+        self.params_used.add(idx)
+        if width not in (32, 64):
+            width = 32
+        var = Var(key=f"argf:{idx}", name=f"a{idx + 1}", width=width, is_param=True)
+        self.float_params[idx] = width
+        return var
+
+    def _note_write(self, reg: str, width: int) -> None:
+        """Remember where the return registers were last written, and how wide."""
+        canon = canon_reg(reg)
+        self._write_at[canon] = self._cur_addr
+        if canon == "XMM0":
+            self._xmm0_width = width
+
+    def _return_value(self) -> Optional[Expr]:
+        """Expression the current `ret` really hands back."""
+        width = self._fp_return_width()
+        if width:
+            var = self.regs.get("XMM0")
+            if not isinstance(var, Var) or var.is_param or var.key.startswith("reg:"):
+                var = self._xmm_var("XMM0")
+            return Load(addr=AddrOf(target=var), width=width, fp=True)
+        return self.regs.get("RAX")
+
+    def _fp_return_width(self) -> Optional[int]:
+        """32/64 when the last scalar xmm0 write came after the last write to rax."""
+        if self._xmm0_width not in (32, 64):
+            return None
+        if self._write_at.get("XMM0", -1) <= self._write_at.get("RAX", -1):
+            return None
+        return self._xmm0_width
+
+    def _address_of(self, mem: Optional[MemRef], insn: Insn) -> Optional[Expr]:
+        """Address expression for a memory operand: stack slot, global or computed."""
+        if mem is None:
+            return None
+        base = mem.base
+
+        if base in ("RSP", "ESP") or (base in ("RBP", "EBP") and self.uses_fp):
+            return self._get_stack_var(mem, mem.width)
+
+        if base == "RIP":
+            return self._global(insn.end + mem.disp)
+
+        if not base and not mem.index:
+            return self._global(mem.disp & 0xFFFFFFFF if self.bits == 32 else mem.disp)
+
+        parts: List[Expr] = []
+        if base:
+            parts.append(self._read_reg(base, 64))
+        if mem.index:
+            idx = self._read_reg(mem.index, 64)
+            if mem.scale != 1:
+                idx = Binary("*", idx, Const(mem.scale), 64)
+            parts.append(idx)
+        addr: Expr = parts[0] if parts else Const(0)
+        for p in parts[1:]:
+            addr = Binary("+", addr, p, 64)
+        if mem.disp:
+            if mem.disp < 0:
+                addr = Binary("-", addr, Const(-mem.disp, 64), 64)
+            else:
+                addr = Binary("+", addr, Const(mem.disp), 64)
+        return addr
+
+    def _get_stack_var(self, mem: MemRef, width_bits: int) -> Var:
+        """Variable for a stack slot, created on first use."""
+        disp = mem.disp
+        if mem.base in ("RBP", "EBP"):
+            off = disp + self.fp_off
+        else:
+            off = (self.rsp_rel or 0) + disp
+        key = f"stk:{off}"
+        var = self.stackvars.get(key)
+        if var is None:
+            var = Var(key=key, name=f"v_{abs(off):x}", width=width_bits or 64)
+            self.stackvars[key] = var
+        return var
+    def _global(self, addr: int) -> Global:
+        """Global expression for an address, created on first use."""
+        g = self.globals.get(addr)
+        if g is not None:
+            return g
+        imp = self.image.imports.get(addr)
+        if imp is not None:
+            name = "x_imp_" + c_ident(imp.name, "", "g_")
+        else:
+            name = c_ident(self.image.name_at(addr) or "", "", "g_")
+        g = Global(addr=addr, name=name, is_string=self._looks_like_string(addr),
+                   is_code=bool(self.image.is_executable(addr)))
+        self.globals[addr] = g
+        return g
+
+    def _mem_absolute(self, mem: Optional[MemRef], insn: Insn) -> Optional[int]:
+        """Absolute address of a memory operand, when it has one."""
+        if mem is None:
+            return None
+        if mem.base == "RIP":
+            return insn.end + mem.disp
+        if not mem.base and not mem.index:
+            return mem.disp
+        return None
+
+    def _looks_like_string(self, addr: int) -> bool:
+        """Heuristic: do the bytes at this address read as ASCII text?"""
+        raw = self.image.read(addr, 8)
+        if not raw:
+            return False
+        return sum(1 for b in raw if 0x20 <= b < 0x7F) >= 6
+
+    def _simplify(self, e: Optional[Expr]) -> Optional[Expr]:
+        """Fold constants and drop identities such as `x + 0`."""
+        if e is None:
+            return None
+        if isinstance(e, Binary):
+            e.left = self._simplify(e.left)
+            e.right = self._simplify(e.right)
+            if isinstance(e.left, Const) and isinstance(e.right, Const):
+                return self._fold(e)
+            r = e.right
+            if e.op in ("+", "-") and isinstance(r, Const) and r.value == 0:
+                return e.left
+            if e.op == "+" and isinstance(r, Const) and r.value < 0:
+                e.op = "-"
+                e.right = Const(-r.value, r.width)
+            if e.op == "*" and isinstance(r, Const) and r.value == 1:
+                return e.left
+            if e.op in ("<<", ">>") and isinstance(r, Const) and r.value == 0:
+                return e.left
+            if e.op == "^" and e.left == e.right:
+                return Const(0, e.width)
+            if e.op == "&" and isinstance(r, Const) and r.value == 0:
+                return Const(0, e.width)
+            if e.op in ("&", "|") and e.left == e.right:
+                return e.left
+            if e.op == "-" and e.left == e.right:
+                return Const(0, e.width)
+            if e.op in ("==", "!=", "<", ">", "<=", ">=") and e.left == e.right:
+                return Const(1 if e.op in ("==", "<=", ">=") else 0, e.width)
+            if e.op in ("==", "!=") and isinstance(e.right, Const) and e.right.value == 0 \
+                    and isinstance(e.left, Binary) and e.left.op in COMPARE_OPS:
+                inv = {">": "<=", ">=": "<", "<": ">=", "<=": ">",
+                       "==": "!=", "!=": "=="}[e.left.op]
+                if e.op == "==":
+                    return Binary(inv, e.left.left, e.left.right, e.left.width)
+                return e.left
+        elif isinstance(e, Cast):
+            e.arg = self._simplify(e.arg)
+            if isinstance(e.arg, Const):
+                return Const(e.arg.value & ((1 << e.width) - 1), e.width)
+        elif isinstance(e, Unary):
+            e.arg = self._simplify(e.arg)
+            if isinstance(e.arg, Const):
+                return Const(-e.arg.value, e.width) if e.op == "-" \
+                    else Const(~e.arg.value, e.width)
+        elif isinstance(e, Load):
+            e.addr = self._simplify(e.addr)
+        return e
+
+    def _fold(self, e: Binary) -> Expr:
+        """Evaluate a binary operation whose operands are both constants."""
+        a, b = e.left.value, e.right.value
+        try:
+            ops = {
+                "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
+                "&": lambda: a & b, "|": lambda: a | b, "^": lambda: a ^ b,
+                "<<": lambda: a << b, ">>": lambda: a >> b,
+                "/": lambda: a // b if b else 0, "%": lambda: a % b if b else 0,
+            }
+            if e.op in ops:
+                val = ops[e.op]()
+                return Const(val & ((1 << min(e.width, 64)) - 1), e.width)
+        except Exception:
+            pass
+        return e
+
+    def _cleanup(self, stmts: List[Stmt]) -> List[Stmt]:
+        """Drop self-assignments, repeated writes and unreachable second returns."""
+        out: List[Stmt] = []
+        for s in stmts:
+            if isinstance(s, Return) and out and isinstance(out[-1], Return):
+                continue
+            if isinstance(s, Assign):
+                if s.dst == s.src:
+                    continue
+                if out and isinstance(out[-1], Assign) and out[-1].dst == s.dst:
+                    if not self._reads(out[-1].src, s.dst) and not self._reads(s.src, s.dst):
+                        out[-1] = s
+                        continue
+            out.append(s)
+        return out
+
+    def _reads(self, e: Optional[Expr], target: Expr) -> bool:
+        """True when the expression contains this exact sub-expression."""
+        return any(node == target for node in walk_expr(e))
+
+    MAX_EXPR_NODES = 96
+
+    @staticmethod
+    def _children(e: Expr) -> List[Optional[Expr]]:
+        """Direct sub-expressions of a node."""
+        if isinstance(e, (Unary, Cast)):
+            return [e.arg]
+        if isinstance(e, Binary):
+            return [e.left, e.right]
+        if isinstance(e, AddrOf):
+            return [e.target]
+        if isinstance(e, Load):
+            return [e.addr]
+        if isinstance(e, Select):
+            return [e.cond, e.a, e.b]
+        if isinstance(e, Call):
+            return list(e.args)
+        return []
+
+    def _node_size(self, e: Optional[Expr], memo: Optional[Dict[int, int]] = None,
+                   cap: int = 0) -> int:
+        """
+        Printed size of an expression: shared subterms count once per use, so
+        `x * k + (x >> 2)` costs more than `x` even though both point at the same
+        object. Iterative on purpose -- these trees get deep. With `cap` set the
+        walk stops as soon as the value is already too big, which is the only
+        thing the caller wants to know.
+        """
+        memo = {} if memo is None else memo
+        limit = cap or 0
+        stack: List[Tuple[Expr, bool]] = [(e, False)] if e is not None else []
+        while stack:
+            node, expanded = stack.pop()
+            if node is None or id(node) in memo:
+                continue
+            if expanded:
+                total = 1
+                for c in self._children(node):
+                    if c is not None:
+                        total += memo.get(id(c), 1)
+                memo[id(node)] = total
+                if limit and total > limit:
+                    return total
+            else:
+                stack.append((node, True))
+                for c in self._children(node):
+                    if c is not None and id(c) not in memo:
+                        stack.append((c, False))
+        return memo.get(id(e), 0) if e is not None else 0
+
+    def _spill(self, value: Optional[Expr], out: List[Stmt], width: int) -> Optional[Expr]:
+        """Park an oversized value in a temporary and hand back the temporary."""
+        if value is None or isinstance(value, (Const, Var, Global)):
+            return value
+        if self._node_size(value, cap=self.MAX_EXPR_NODES) <= self.MAX_EXPR_NODES:
+            return value
+        self._tmp_seq += 1
+        var = Var(key=f"t:{self._tmp_seq}", name=f"t{self._tmp_seq}", width=width or 64)
+        out.append(Assign(dst=var, src=value))
+        return var
+
+    def _spill_registers(self, regs: List[str], out: List[Stmt]) -> List[Stmt]:
+        """Same budget for the values that only live in the register model."""
+        for reg in regs:
+            val = self.regs.get(reg)
+            if not isinstance(val, (Binary, Cast, Call, Select, Unary, Load)):
+                continue
+            if self._node_size(val, cap=self.MAX_EXPR_NODES) <= self.MAX_EXPR_NODES:
+                continue
+            self._tmp_seq += 1
+            var = Var(key=f"t:{self._tmp_seq}", name=f"t{self._tmp_seq}",
+                      width=(128 if reg.startswith("XMM") else (val.width or 64)))
+            out.append(Assign(dst=var, src=val))
+            self.regs[reg] = var
+        return out
+
+
+
+

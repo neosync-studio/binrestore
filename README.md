@@ -1,0 +1,619 @@
+# binrestore
+
+> Status: preview build 0.2.0a1. Research code, not a product.
+
+Five disclaimers, ordered by how badly they can hurt you:
+
+1. The scope is x86-64 C. Rust, C++ and Go binaries lose their runtime semantics
+   (Result discriminants, panic paths, vtables, RTTI) before this tool sees them,
+   so do not expect a working program back.
+2. Anything outside the instruction model — AVX, AVX-512, x87, MMX, exception
+   handling, TLS — becomes a comment plus an unknown value. The output still
+   compiles, and it is still wrong.
+3. Optimised builds recover better than debug ones. The `-O0` short-circuit guard
+   that jumps to the next instruction is currently lost, so a recovered condition
+   can look clean and still be wrong.
+4. ELF is second class: SysV floating point arguments are not recognised, so
+   `float` and `double` parameters come out as integers.
+5. Readability is unfinished: heavy `goto`, duplicated expressions, no struct,
+   array or pointer types. Bit-exactness is the promise. Beauty is not.
+
+No warranty of any kind. Anything you intend to rely on has to be rebuilt and
+compared against the original; `binrestore differ` exists for exactly that.
+
+A from-scratch binary → pseudo-C decompiler in pure Python.
+
+Point it at a PE, ELF or raw binary and it gives you compilable C-like code,
+function boundaries, control flow graphs, call cross-references and strings —
+using only
+[capstone](https://github.com/capstone-engine/capstone) for instruction decoding.
+No IDA, no Ghidra, no proprietary SDK.
+
+> The point is not to replace IDA. The point is that you can read the whole
+> pipeline in under 8k lines and change it.
+
+This function was written as `int64_t d = a - b; return (uint64_t)(d < 0 ? -d : d);`.
+The compiler emits two subtractions and picks between them with the flags of the
+first one:
+
+```
+sub  rax, rdx        ; a - b, and the flags a naive model throws away
+sub  rdx, rcx        ; b - a
+cmovge rax, rdx      ; a >= b ? b - a : a - b
+```
+
+```
+$ binrestore dec diff_corpus.dll --func c_absdiff
+uint64_t c_absdiff(uint64_t a1, uint64_t a2) {
+    return (int64_t)a2 >= (int64_t)a1 ? a2 - a1 : a1 - a2;
+}
+```
+
+Reading it as "the result of `a - b` is negative" is wrong whenever the
+subtraction overflows, and reading the flags off the second subtraction inverts
+the branch. `binrestore differ` calls both versions on the same inputs and catches
+both mistakes.
+
+---
+
+## Install
+
+Requires Python 3.9+.
+
+```powershell
+git clone https://github.com/<you>/binrestore.git
+cd binrestore
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` creates a local venv, installs `capstone` / `pefile` / `networkx`,
+registers the `binrestore` command and runs the selftest.
+
+On Linux/macOS:
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e .
+binrestore selftest
+```
+
+---
+
+## Commands
+
+| command | what it does |
+|---------|--------------|
+| `info` | sections, entry point, imports, exports |
+| `funcs` | list discovered functions (address / size / instruction count) |
+| `dis` | disassemble a range |
+| `dec` | recover pseudo C for one function or a batch |
+| `strings` | extract ASCII and UTF-16LE strings from data sections |
+| `xref` | who references this address |
+| `graph` | export the CFG as Graphviz dot |
+| `differ` | call the decompiled functions and the original side by side, compare results |
+| `selftest` | run the built-in regression samples |
+
+An instruction the model cannot express never disappears silently. It stays in the
+output as a comment, and the run reports the total on stderr:
+
+```
+$ binrestore dec avx.dll --func avx_add
+void avx_add() {
+    // [WARN] Unmodeled instruction: vmovups ymm0, ymmword ptr [rcx]
+    // [WARN] Unmodeled instruction: vaddps ymm0, ymm0, ymmword ptr [rdx]
+    // [WARN] Unmodeled instruction: vmovups ymmword ptr [r8], ymm0
+    return;
+}
+
+[Warning] 3 unmodeled instructions found (e.g., at 0x180001004). Semantic accuracy may be degraded. Use --strict to abort on unknown instructions.
+```
+
+`--strict` turns the first hit into a hard stop, which is what a pipeline wants:
+
+```
+Error: Strict mode enabled. Unmodeled instruction 'vmovups' encountered at 0x180001004. Aborting.
+```
+
+`--interactive` is off by default and never prompts in a script: only when the flag
+is given and one function carries ten or more unmodeled instructions does it ask
+`[y/N]` before printing that function.
+
+A header that is neither `MZ` nor ELF is refused in auto mode:
+
+```
+Error: Unsupported file format. binrestore only supports PE, ELF, and Raw binaries.
+```
+
+Raw binaries still work, but only when you say so: `--mode raw`.
+
+### Typical session
+
+```bash
+# what is this file
+binrestore info notepad.exe
+
+# what functions are inside
+binrestore funcs notepad.exe -n 30 --min-size 32
+
+# decompile one function, keeping the raw instructions as comments
+binrestore dec notepad.exe --func sub_140001cb4 --asm
+
+# batch decompile into a folder
+binrestore dec notepad.exe --all -n 20 --out out/notepad
+
+# cap the structuring time per function (seconds, 0 = unlimited)
+binrestore dec notepad.exe --all --timeout 2
+
+# strings, including the wide ones Windows actually uses
+binrestore strings notepad.exe --min 6
+
+# who calls this?
+binrestore xref notepad.exe --addr 0x1400270f0
+
+# control flow graph
+binrestore graph notepad.exe --func sub_140001cb4
+```
+
+Raw binaries (shellcode, firmware slices, hand made samples) need a load base:
+
+```bash
+binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
+```
+
+---
+
+## What it does well
+
+- Function discovery with three fallbacks: symbol/export tables, recursive
+  descent over call targets, prologue pattern scan. A stripped release build still
+  yields most real function boundaries.
+- Condition recovery across block splits. Compilers routinely put the `cmp`
+  in one block and the `jcc` in the next, and reuse one `cmp` for two branches
+  (`cmp; ja L1; je L2`). Both shapes now produce real `if`s instead of comments.
+  A merge point inherits the flags too, but only when every predecessor ends with
+  the same `(cmp, carry, overflow)` state.
+- Control flow recovery: basic blocks, dominators, natural loops (including
+  one-block self loops), and `if / if-else / while / do-while` reconstruction.
+- Expression folding: register shuffling disappears; `a * 2 + b` survives as
+  an expression instead of five `mov`s.
+- Loop variables: registers that are both written and read inside a loop are
+  materialised as real variables, so the loop body is not empty.
+- Tail calls and import thunks: `jmp [iat]` renders as
+  `return __imp_name(...)` instead of an empty body.
+- Virtual dispatch keeps its slot: `call qword ptr [rcx+0x10]` becomes
+  `(*(a1 + 0x10))(a1)` with `// indirect call through a1 + 0x10`, so the call
+  graph shows which slot was used instead of a bare `(*fn_ptr)`.
+- Flags from memory-destination arithmetic: `add dword ptr [rbp-0x20], imm`
+  followed by `js` reads the slot back, instead of dropping the condition.
+- Comparisons keep their operand width and signedness: `cmp ecx, edx; jl`
+  renders as `(int32_t)a1 < (int32_t)a2`, `ja` as `(uint32_t)a1 > (uint32_t)a2`
+  — 64-bit parameters compared at 32 bits is the single most common silent lie.
+- Division results: both halves land in the model, `div ecx` sets the
+  quotient and the remainder, so `mov eax, edx` afterwards prints `a1 % 3`.
+  `movsxd rax, ecx` sign-extends from 32 bits: `(int64_t)(int32_t)a1`.
+- Scalar floating point: `cvtsi2sd / addsd / mulsd / sqrtsd / cvttsd2si` lift
+  through a typed view of the XMM register:
+  `*(double*)(&xmm0) = sqrt((double)(int32_t)a1);`. `ucomisd` compares doubles,
+  `jp`/`jnp` become `__builtin_parity((uint8_t)(a - b))`, `bswap` and
+  `movd`/`movq` GPR<->XMM lane moves are modelled too.
+- Packed SSE: every lane-wise instruction lifts to a call named after
+  itself — `cvtdq2pd` becomes `xmm0 = __v_cvtdq2pd(xmm1)`, `psrlq` becomes
+  `xmm0 = __v_psrlq(xmm0, 8)`, `paddd` becomes `__v_paddd(xmm0, xmm1)`. The
+  helper keeps the instruction's own operand order and exact lane semantics,
+  so the data flow stays visible; see the helper table below.
+- `mul`/`imul` write both halves: `mul ecx` leaves
+  `rax = eax * ecx`, `rdx = __mulhi_u32(eax, ecx)`, which is what makes a
+  following `mov eax, edx` readable instead of stale.
+- Shift carry becomes a mask: `shr eax, 5; sbb eax, eax` is the compiler
+  idiom for `-(bit)`, so CF is modelled as the bit that fell off the end and
+  the pair prints as `-(a1 >> 4 & 1)`.
+- Control words survive: `stmxcsr`/`ldmxcsr` and `fnstcw`/`fldcw` touch a
+  `mxcsr` / `fpucw` pseudo register, so a save/restore round trip stays visible
+  instead of being dropped.
+- No lost initialisers: a store is only folded into the next store to the
+  same slot when the second one does not read it, so `x = a; x = x + 5` keeps
+  both lines.
+- Inlining budget: values are inlined by substitution, so a chain such as
+  `x = (x * 0x820) + (x >> 2)` doubles in size every iteration. Past 96 nodes
+  the value is parked in a `t1`, `t2`, ... temporary. Without this one 477
+  instruction hash loop in `shell32.dll` grew past 2^36 nodes and never finished.
+- Stack slots, parameters, globals and import names are all recovered.
+- Float arguments and returns: an `xmm` register read before it is written becomes
+  a `float`/`double` parameter (Windows position rule: `xmmK` is argument `K + 1`),
+  including in debug builds where the argument is spilled to the stack in the
+  prologue, and a function whose last scalar write went to `xmm0` rather than `rax`
+  returns `float`/`double` instead of an integer.
+- Dense `switch`: an indirect jump through a jump table is followed to its targets
+  (clang offsets from the table base, MSVC offsets from the module base with the
+  table at a displacement) and printed as a `switch` over the case index, with the
+  case bodies recovered instead of dropped.
+- Instruction coverage: `lock`-prefixed atomics (`xadd`/`cmpxchg`/`and`/`dec`),
+  `sbb`/`adc` borrow chains, overflow-flag branches (`jo`/`cmovo`), `bt`/`bts`,
+  `cdq`/`cqo` sign extension, `movntps`-style non-temporal stores,
+  `cpuid`/`rdtsc`/`xgetbv`, `int 0x29` and `rep movs`/`stos`/`lods` all become
+  expressions or statements.
+- Nothing is silently stale: an instruction that cannot be lifted still
+  becomes a comment, and its destination is marked unknown (`unk_4011a3`), so
+  later code cannot read the previous contents by accident.
+- Direction flag: `rep movs`/`stos` honour `std`/`cld`, so a descending copy
+  is rendered with the adjusted start pointer instead of a silent forward `memcpy`.
+- Always valid C: when a construct cannot be structured it degrades to
+  `label` + `goto` rather than inventing a branch that is not there.
+
+### Packed SSE helper names
+
+The emitted code is pseudo-C, not something you compile with `<emmintrin.h>`, so
+the helpers are named after the instruction they replace: `__v_<insn>` keeps the
+instruction's own operand order and lane layout.
+
+| helper | instruction | shape |
+|---|---|---|
+| `__v_cvtdq2pd(v)` | `cvtdq2pd` | 2 × int32 lanes → 2 × double |
+| `__v_cvtdq2ps(v)` | `cvtdq2ps` | 4 × int32 → 4 × float |
+| `__v_cvtpd2dq(v)` / `__v_cvttpd2dq(v)` | `cvtpd2dq` / `cvttpd2dq` | 2 × double → 2 × int32 |
+| `__v_cvtpd2ps(v)` / `__v_cvtps2pd(v)` | `cvtpd2ps` / `cvtps2pd` | double ↔ float lanes |
+| `__v_psrlq(v, n)` / `__v_psllq(v, n)` | `psrlq` / `psllq` | per-64-bit-lane shift |
+| `__v_psrldq(v, n)` / `__v_pslldq(v, n)` | `psrldq` / `pslldq` | shift the whole register by n bytes |
+| `__v_addps(v, w)` … `__v_divpd(v, w)` | `addps`…`divpd` | packed float arithmetic |
+| `__v_paddd(v, w)` … `__v_psubq(v, w)` | `paddd`…`psubq` | packed integer arithmetic |
+| `__v_movlhps(v, w)` / `__v_movhps(v, w)` | lane moves | low/high 64-bit lane moves |
+| `__v_pextrb(v, n)` … `__v_pextrq(v, n)` | `pextrb`…`pextrq` | pull one lane out to a GPR, zero extended |
+
+The XMM register itself is one `unsigned __int128` variable, so
+`*(double*)(&xmm0)` is the scalar view of its low lane.
+
+### Compiling the output
+
+`dec --all --out DIR` writes one `.c` per function plus `binrestore_prelude.h`
+(the helpers above) and `binrestore_globals.c` (storage for every global the
+module touches). The files need C11 and the compiler's `__int128`, nothing else:
+
+```
+binrestore dec module.dll --all --out out
+gcc -std=gnu11 -I out -c out/fn_0001.c            # add -lm when linking
+```
+
+A compile gate decompiles a binary and compiles every emitted file with
+`-Wall -Wextra -Werror`; a warning counts as a failure on purpose. Four Windows
+modules and two ELF shared objects, 4141 files, 0 failures:
+
+| target | functions | files | failed | time |
+|---|---|---|---|---|
+| `msvcrt.dll` | 1520 | 1521 | 0 | 367 s |
+| `ucrtbase.dll` | 1200 | 1201 | 0 | 290 s |
+| `kernel32.dll` | 800 | 801 | 0 | 198 s |
+| `advapi32.dll` | 600 | 601 | 0 | 149 s |
+| ELF64 `.so` (zig, musl) | 6 | 7 | 0 | 2 s |
+| ELF32 `.so` (zig, musl) | 9 | 10 | 0 | 3 s |
+
+The ELF pair is produced by the same compiler that runs the gate, so both
+container formats the loader supports are covered by a real end-to-end build:
+
+```
+zig cc -target x86_64-linux-musl -O1 -shared -fPIC t.c -o t64.so
+zig cc -target x86-linux-musl   -O1 -shared -fPIC t.c -o t32.so
+python scripts/compile_gate.py t64.so t32.so -n 500
+```
+
+Reaching zero found thirteen real defects. They fall into five groups:
+
+- names the C library owns. A definition or import called `sqrt`, `strspn`
+  or `isalnum` clashes with the compiler's builtin, and `strspn(a, b, c)` — which
+  the lifter produces whenever a third argument register is still live — is
+  rejected outright ("too many arguments to function call"). Reserved names are
+  emitted as `imp_strspn`; the original name stays in the file header. An ELF
+  binary that really defines `vsprintf` hits the same wall, which is why the
+  table now also covers the varargs half of `<stdio.h>` and `<wchar.h>`.
+- uninitialised locals. `uint64_t v5;` read on a path the analysis could not
+  prove dead was a warning and undefined behaviour at once; locals start at zero.
+- one width per slot. The analysis reads a register at whatever width the
+  instruction asked for, so the same slot shows up as `uint32_t` and `uint64_t`
+  in one function. A local is now declared at its widest use, not its first:
+  a 64-bit comparison against a 32-bit declaration was "always false", and
+  `uint32_t v; v << 32` is undefined in C and not the value the machine
+  computed — the operand is widened instead. The same model fixed the
+  `-Wint-to-pointer-cast` cases.
+- literals. `0x8000000000000000` has no signed 64-bit type (`ull` suffix now
+  says it on purpose), a constant above 2^64 is assembled from two halves, and
+  a negative hand constant below `INT64_MIN` — the very common
+  `0x7fffffffffffffff` mask, sign-extended — is printed as its two's-complement
+  hex form instead of a decimal the compiler reads as unsigned.
+- calls and spelling. `pshufd`/`pshuflw`/`pshufhw` take the immediate as
+  part of the instruction, not as a third argument; a self-call has to match the
+  prototype the file defines (short argument lists are padded, surplus dropped);
+  a jump back to the function's own entry becomes infinite recursion, silenced in
+  the prelude; an indirect call whose slot could not be named printed `fn_ptr`,
+  an identifier nothing declares. And `a == b | c` is legal for `(a == b) | c` but
+  every compiler flags the spelling, so comparisons nested under `&`/`|`/`^` are
+  parenthesised — as is the cast the mixed-signedness rule inserts, because a
+  cast binds to the first operand only.
+- `palignr` at 16 bytes and above returned zero instead of the shifted
+  destination bytes (`scripts/prelude_check.c` caught it).
+
+The prelude also switches off a handful of mechanical diagnostics — unused label,
+unused parameter, unused-but-set local, clang's `()` deprecation, infinite
+recursion from a stub that jumps to itself, a store through a null pointer the
+binary really performs. They are consequences of the register model, not
+defects; nothing that points at a wrong value is silenced.
+
+`scripts/prelude_check.c` is the other half of the gate: it compiles the real
+prelude next to `<immintrin.h>` and compares the helpers with the instructions
+they replace — packed integer arithmetic, lane shifts, shuffles, `palignr`,
+every conversion, the high half of every multiply — 64 random rounds plus the
+out-of-range and NaN cases. It prints `3013 checks, 0 mismatch(es)`.
+
+## Measured output
+
+Three Windows binaries, every function decompiled. The counts below include
+thunks and bodies under 16 bytes, so they are larger than what `dec --all`
+writes by default (289 / 233 / 1520 for these three):
+
+| metric | notepad.exe (298) | winmm.dll (380) | msvcrt.dll (1652) |
+|---|---|---|---|
+| functions with statements | 100% | 100% | 100% |
+| `if`/`while` recovered (no leftover blocks) | 82.2% | 83.2% | 75.0% |
+| instructions kept only as `// asm:` comments | 0 lines | 0 lines | 3 lines |
+| alias/noise conditions (`x != x`) | 0 | 0 | 0 |
+| `goto` lines | 686 | 1 724 | 11 830 |
+| C lines | 15 553 | 19 519 | 138 633 |
+| decompile time | 1.2 s | 1.6 s | 12.6 s |
+
+The msvcrt run is the interesting one: 1652 functions, 138 360 lines of output and
+three comments left, all of them conditional jumps whose flags are set in a
+different block (`jns`, `jle`) or a `sbb` without a known borrow. One round ago
+the same run produced 280 comments, almost all of them SSE.
+
+The `goto` column is the honest cost of that last point. Every edge the
+structurer cannot express as an `if` or a loop is written out, because silently
+dropping an edge produced code that was shorter, prettier and wrong. What the
+pass does control is the noise around it: `goto L` on the line before `L:` is
+folded away, consecutive jumps to the same label become one `||` chain, and a
+`return;` at the end of a body no longer repeats the epilogue's own.
+
+The same input produces the same output, byte for byte. That is not free: the
+register set, the merge points and the declaration list are all naturally
+unordered, and iterating any of them straight printed the prologue assignments
+in a different order on every run. Every such loop now sorts on something total
+(argument index, stack offset, name), and the 298 functions of notepad.exe hash
+identically under four different `PYTHONHASHSEED` values.
+
+A stress run over the first 600 functions of `kernel32.dll` now produces a
+single comment, and 1200 of `shell32.dll` five. The `shell32` number is only
+reachable because of the inlining budget: before it, one unrolled hash loop
+made the whole run exceed ten minutes.
+
+## Differential execution
+
+Compiling the output proves the types line up. It does not prove the arithmetic
+is right, and for a long time a wrong `jl` or a mis-modelled `sub` compiled
+perfectly. `binrestore differ` closes that gap: it takes the decompiled body and
+the original binary, calls both on the same inputs, and compares the results.
+
+It needs a C compiler on the machine. Any of `gcc`, `clang`, `cc` or MSVC works;
+if you have none, `pip install ziglang` is enough (the wheel is about 100 MB) — the tool finds it through the
+interpreter it runs under, no PATH setup. The same goes for `scripts/compile_gate.py`.
+
+```bash
+zig cc -target x86_64-windows-gnu -O1 -shared -o out/diff_corpus.dll scripts/diff_corpus.c
+binrestore differ out/diff_corpus.dll -n 0 --rounds 64
+```
+
+The first line needs any x86_64 C compiler; `scripts/build_corpus.py` finds one for
+you and does the same thing.
+
+```
+screen  : 11 eligible, 669 skipped
+          memory 224, vector 188, call 126, string op 75, not exported 24, indirect call 23, global 8, global write 1
+run     : 11 functions x 64 rounds, 6.4s
+          exact 64-bit agree : 11
+OK: 11 function(s), 11 exact, 0 mismatch(es)
+```
+
+What gets tested. Only functions that can be called blind: no arguments that
+are pointers, no memory the harness has to model. The screen runs at the
+instruction level, not on the lifted IR, because inlining hides memory accesses —
+`__AdjustPointer` reads `[rdx]` in an instruction that disappears into a plain
+assignment, and the IR-only screen happily called it with a fake pointer and took
+the process down. Rejected: `call` / indirect call / tail call, string
+instructions, any memory operand that is not stack-relative, indexed RIP tables,
+`xmm`/`ymm`/`mm`/`k` registers. Stack slots are fine, `lea` is not a dereference.
+A second pass over the IR drops anything that writes a global, and asks for
+division to steer away from zero.
+
+Why four widths. The prototype is a guess: `uint64_t f(uint64_t, ...)`. A
+function that returns `int` leaves the high half of `rax` undefined, so a 64-bit
+compare would fail on garbage. Every function is therefore compared at 64, 32,
+16 and 8 bits and reported as exact only when all four agree across all rounds.
+
+Isolation. Each function gets its own subprocess
+(`python -m binrestore.diffexec --worker job.json`). A wrong prototype that
+segfaults costs one function, not the run.
+
+Name collisions. Exports collide with the C runtime the harness links
+against — `fpreset` clashes with mingw's `CRT_fp10.obj`. Such a symbol is
+renamed to `br_g_<addr>` throughout the emitted definition, so the harness keeps
+its own `fpreset`.
+
+The corpus is `scripts/diff_corpus.c`: eighteen hand-written integer functions
+covering `switch`, nested `if`, `do/while`, rotates, mixed widths, `div`/`mul`
+pairs and sign extension. It earned its place. Every defect below was found by
+it and by nothing else:
+
+| what the differential run caught | where |
+|---|---|
+| 64-bit `jl`/`jge` lifted as unsigned | `lift._as_width` |
+| `sub` followed by a relational `cmov` modelled on the result, not the operands | `lift._track_carry` |
+| values lost at merge points — `abs`, `divmod`, `gcd` returned 0 | `lift._merge_regs` |
+| `div`/`mul` implicit writes dropped once the register was materialised | `lift._store_reg_value` |
+| quotient and remainder overwriting each other's inputs | `lift` div pinning |
+| `mov r8, rdx` then `xor edx, edx` zeroing the divisor | `lift._snapshot_dependents` |
+| `rol`/`ror` lifted as plain shifts | `lift` rotate handling |
+| 8/16-bit writes not truncating the rest of the register | `lift._store_partial` |
+| variable shift counts not masked to the width | `lift` shift masking |
+
+The honest limit: a function that touches memory cannot be tested this way, and
+that is most of a real module. On `msvcrt.dll` eleven functions qualify, on
+`ucrtbase.dll` eleven, on `kernel32.dll` three. The ones that do qualify are
+checked properly, which is more than a compile gate ever says.
+
+
+## What it cannot do
+
+- Recover original identifier names, comments or macros — they are gone at compile time.
+- Undo optimisation (inlining, loop unrolling, instruction scheduling) exactly.
+- Recover flags that are set in one block and tested in a block with several
+  predecessors — the merge keeps agreed flag state, but a `jcc` whose flags came
+  from a distant block still prints as a comment.
+- `scas`/`cmps` string compares stay as comments because their flags feed the next `jcc`.
+- Model jump-table `switch` (the MSVC relative-offset table form), SEH / C++
+  exception tables.
+- See through packers, OLLVM obfuscation or VMProtect virtualisation — unpack first.
+- Full ARM64 semantics (ARM64 currently gets basic disassembly only).
+- MSVC cannot build the output: the register bucket is `unsigned __int128`.
+  Use GCC or Clang, and compile as C11/C17 — C23 reads `()` as `(void)` and
+  rejects the calls whose argument count is unknown.
+- Differential execution only covers pure integer functions. Anything that
+  dereferences a pointer has no memory model in the harness, so most of a real
+  module is screened out before it is ever compared.
+
+One binary maps to infinitely many sources; every tool, including IDA, can only
+return one plausible functionally-equivalent form.
+
+---
+
+## Pipeline
+
+```
+file -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
+```
+
+1. loader — PE via `pefile`, ELF hand-parsed (zero dependency), everything
+   normalised to virtual-address addressing.
+2. funcs — function discovery, strongest evidence first.
+3. cfg — block splitting, edges, dominator sets, back edges.
+4. lift — approximate SSA over registers; only memory writes emit statements;
+   `cmp`/`test` become pending conditions consumed by the next `jcc`.
+5. structurize — rebuild `if` / `else` / `while`; the join of two arms is the
+   first block both can reach, tried a few candidates deep before falling back to
+   an explicit jump, because a shape it cannot prove is kept as `goto` rather
+   than guessed away.
+6. naming + emit — number stack slots, name functions, print precedence-correct C.
+
+`binrestore differ` reuses that same pipeline for the export list, then compares
+the result against the binary in a subprocess per function.
+
+`docs/architecture.md` has the long version: why perfect recovery is impossible,
+the exact folding and materialisation rules, and where each heuristic breaks.
+
+---
+
+## Optional LLM pass
+
+Lifting gives you `v1 / v2 / r_rax`. If you want semantic names and comments:
+
+```bash
+export BINRESTORE_ALLOW_REMOTE=1
+export BINRESTORE_API_KEY="sk-..."
+export BINRESTORE_API_BASE="https://api.deepseek.com/v1"   # optional
+export BINRESTORE_MODEL="deepseek-chat"                     # optional
+
+binrestore dec target.exe --func sub_140001cb4 --llm
+```
+
+The model is only allowed to rename and comment. Control flow and arithmetic must
+stay untouched - review its output before trusting it.
+
+The pass is gated twice on purpose: a key alone does nothing. `--llm` without
+`BINRESTORE_ALLOW_REMOTE=1` exits with an error instead of quietly uploading the
+recovered code of your binary to someone else's endpoint.
+
+---
+
+## Layout
+
+```
+binrestore/
+├── install.ps1            one-shot setup (Windows)
+├── src/binrestore/
+│   ├── loader.py          PE / ELF / raw image loading
+│   ├── disasm.py          capstone wrapper, register canonicalisation
+│   ├── funcs.py           function discovery
+│   ├── cfg.py             basic blocks, dominators, loops
+│   ├── ir.py              expression / statement IR
+│   ├── lift.py            instruction -> IR (the core)
+│   ├── structurize.py     control flow structuring
+│   ├── diffexec.py        differential execution against the original binary
+│   ├── naming.py          naming + optional LLM pass
+│   ├── emit.py            IR -> C
+│   ├── pipeline.py        wiring
+│   ├── cli.py             command line
+│   └── selftest.py        built-in regression samples
+├── docs/                  architecture notes (EN + ZH)
+├── examples/              reference output, diffed before every release
+├── samples/               hand assembled test binaries
+├── scripts/audit.py       quality metrics over a whole binary
+├── scripts/audit_calls.py find functions whose emitted text lost a call
+├── scripts/build_corpus.py  compile scripts/diff_corpus.c for `differ`
+├── scripts/compile_gate.py  decompile + compile every function, report failures
+├── scripts/diff_corpus.c  18 integer functions used by `differ`
+├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
+├── scripts/smoke.py       run every subcommand once
+└── out/                   decompiler output (gitignored)
+```
+
+## Extending it
+
+| goal | where to change |
+|------|-----------------|
+| support more x86 instructions | `lift.py` → `_handle_compute` |
+| better `switch` recovery | `structurize.py` → add cmp/je chain detection |
+| ARM64 semantics | `lift.py` → architecture-specific handlers |
+| different output language | `emit.py` only; the IR stays the same |
+
+`ir.py` is the stable seam: as long as `Insn` and `Expr`/`Stmt` keep their shape,
+the stages can be replaced independently.
+
+## Code style
+
+Everything in `src/` and `scripts/` follows the same three rules, so a reader can
+open any file and know where to look:
+
+1. Every module starts with a banner. The first string in the file is a title,
+   a `====` underline, then a paragraph saying what the module owns and what it
+   deliberately does not do:
+
+   ```python
+   """
+   Control flow structuring
+   ========================
+   Turns the flattened CFG produced by `lift` back into nested if/while/switch.
+   ...
+   """
+   ```
+
+2. Every function has a docstring. Most are one line. Where the code looks
+   arbitrary, the docstring explains the decision instead of the mechanics — why
+   the budget is not refunded, why a join candidate is tried twice, why a width is
+   widened to 64 bits.
+
+3. Inline comments are deliberately rare. Anything worth saying lives in the banner 
+   or in a docstring, so the code itself is uninterrupted and a diff never argues about 
+   comment text. Wording is English only, with no CJK anywhere in src/ or scripts/.
+
+Output is byte-for-byte reproducible — same binary and same options give the same
+file, independent of `PYTHONHASHSEED` — so `examples/` diffs stay meaningful.
+
+---
+
+## Legal
+
+Use this only on binaries you own or are authorised to analyse: your own builds,
+open source software, CTF challenges, malware samples under a lab policy.
+
+Reverse engineering commercial software, bypassing licence checks or breaking
+protection measures is illegal in many jurisdictions. This project does not
+support those uses.
+
+## Licence
+
+MIT — see [LICENSE](LICENSE).

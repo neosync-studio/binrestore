@@ -1,0 +1,236 @@
+"""
+binrestore.cfg
+==============
+Split a linear instruction stream into basic blocks and build the control
+flow graph.
+
+Everything downstream depends on this:
+    * predecessors / successors -> can this be an if / while?
+    * dominators                -> natural loops (back edge = head dominates tail)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set
+
+from .disasm import JCC_MNEMS, Disassembler, Insn
+from .funcs import Function
+from .loader import Image
+from .switches import JumpTable, resolve
+
+
+@dataclass
+class Block:
+    id: int
+    start: int
+    insns: List[Insn] = field(default_factory=list)
+    succ: List[int] = field(default_factory=list)
+    pred: List[int] = field(default_factory=list)
+    term: str = "fall"
+    target: Optional[int] = None
+    fall_va: Optional[int] = None
+    jump_table: Optional[JumpTable] = None
+
+    @property
+    def end(self) -> int:
+        """End address: one past the last byte the block covers."""
+        return self.insns[-1].end if self.insns else self.start
+
+    def __repr__(self):
+        """Debug form: block id, address range, terminator and successors."""
+        return f"<B{self.id} 0x{self.start:x}-0x{self.end:x} {self.term} succ={self.succ}>"
+
+
+class CFG:
+    def __init__(self, image: Image, dis: Disassembler):
+        """Return an empty graph bound to one image."""
+        self.image = image
+        self.dis = dis
+        self.blocks: Dict[int, Block] = {}
+        self.order: List[int] = []
+        self.entry_block: Optional[int] = None
+        self.id_map: Dict[int, Block] = {}
+
+    def build(self, fn: Function) -> "CFG":
+        """Split a function into basic blocks and collect the leaders."""
+        insns = fn.insns
+        if not insns:
+            return self
+        starts = {i.addr for i in insns}
+        fn_range = (insns[0].addr, insns[-1].end)
+
+        leaders: Set[int] = {insns[0].addr}
+
+        self.tables: Dict[int, JumpTable] = {}
+        for insn in insns:
+            if (insn.mnem or "").lower() not in ("jmp", "ljmp"):
+                continue
+            if self.dis.branch_target(insn) is not None:
+                continue
+            table = resolve(insns, insn, self.image)
+            if table is not None:
+                self.tables[insn.addr] = table
+                leaders.update(t for t in table.targets if t in starts)
+
+        for insn in insns:
+            m = insn.mnem
+            if m in JCC_MNEMS or m in ("jmp", "ljmp"):
+                tgt = self.dis.branch_target(insn)
+                if tgt is not None and tgt in starts:
+                    leaders.add(tgt)
+                if insn.end in starts:
+                    leaders.add(insn.end)
+            elif m in ("ret", "retf", "iret", "hlt", "ud2"):
+                if insn.end in starts:
+                    leaders.add(insn.end)
+
+        leader_list = [a for a in sorted(leaders) if a in starts]
+        if not leader_list:
+            return self
+
+        by_addr = {i.addr: i for i in insns}
+        for idx, la in enumerate(leader_list):
+            nxt_leader = leader_list[idx + 1] if idx + 1 < len(leader_list) else fn_range[1]
+            body: List[Insn] = []
+            addr = la
+            while addr < nxt_leader and addr in by_addr:
+                ins = by_addr[addr]
+                body.append(ins)
+                addr = ins.end
+                if self.dis.is_terminator(ins):
+                    break
+            if not body:
+                continue
+            blk = Block(id=idx, start=la, insns=body)
+            self.blocks[la] = blk
+            self.order.append(la)
+
+        for new_id, va in enumerate(self.order):
+            self.blocks[va].id = new_id
+            self.id_map[new_id] = self.blocks[va]
+
+        self.entry_block = self.blocks[insns[0].addr].id
+        self._link()
+        return self
+
+    def _link(self):
+        """Resolve each block's terminator into successor block ids."""
+        for va in self.order:
+            blk = self.blocks[va]
+            last = blk.insns[-1]
+            m = last.mnem
+            nxt_va = last.end
+            nxt_blk = self.blocks.get(nxt_va)
+
+            if m in JCC_MNEMS:
+                blk.term = "jcc"
+                tgt = self.dis.branch_target(last)
+                if tgt is not None and tgt in self.blocks:
+                    blk.target = tgt
+                    blk.succ.append(self.blocks[tgt].id)
+                if nxt_blk is not None:
+                    blk.fall_va = nxt_va
+                    blk.succ.append(nxt_blk.id)
+            elif m in ("jmp", "ljmp"):
+                blk.term = "jmp"
+                tgt = self.dis.branch_target(last)
+                if tgt is not None and tgt in self.blocks:
+                    blk.target = tgt
+                    blk.succ.append(self.blocks[tgt].id)
+                elif tgt is not None and not self.image.is_executable(tgt):
+                    blk.term = "noreturn"
+                elif last.addr in self.tables:
+                    table = self.tables[last.addr]
+                    blk.term = "switch"
+                    blk.jump_table = table
+                    for arm in table.targets:
+                        arm_blk = self.blocks.get(arm)
+                        if arm_blk is not None and arm_blk.id not in blk.succ:
+                            blk.succ.append(arm_blk.id)
+                elif tgt is None and nxt_blk is not None:
+                    blk.fall_va = nxt_va
+                    blk.succ.append(nxt_blk.id)
+            elif m in ("ret", "retf", "iret", "hlt", "ud2"):
+                blk.term = "ret"
+            elif m == "call" and self._call_is_noreturn(last):
+                blk.term = "noreturn"
+            else:
+                blk.term = "fall"
+                if nxt_blk is not None:
+                    blk.fall_va = nxt_va
+                    blk.succ.append(nxt_blk.id)
+
+        for va in self.order:
+            blk = self.blocks[va]
+            for s in blk.succ:
+                p = self.id_map[s]
+                if blk.id not in p.pred:
+                    p.pred.append(blk.id)
+
+    def _call_is_noreturn(self, insn: Insn) -> bool:
+        """True when the call target is an import that never returns."""
+        tgt = self.dis.branch_target(insn)
+        if tgt is None:
+            return False
+        name = (self.image.name_at(tgt) or "").lower()
+        return name in ("exit", "abort", "__stack_chk_fail", "terminate", "fastfail",
+                        "_exit", "__assert_fail", "raise_exception")
+
+    def dominators(self) -> Dict[int, Set[int]]:
+        """Iterative dominator sets (Cooper's algorithm); block counts are small."""
+        reachable = self.reachable()
+        dom = {b: set(reachable) for b in reachable}
+        if self.entry_block is None:
+            return dom
+        dom[self.entry_block] = {self.entry_block}
+        changed = True
+        while changed:
+            changed = False
+            for b in reachable:
+                if b == self.entry_block:
+                    continue
+                preds = [p for p in self.id_map[b].pred if p in reachable]
+                if not preds:
+                    continue
+                new = set.intersection(*[dom[p] for p in preds]) | {b}
+                if new != dom[b]:
+                    dom[b] = new
+                    changed = True
+        return dom
+
+    def reachable(self) -> List[int]:
+        """Block ids reachable from the entry point."""
+        if self.entry_block is None:
+            return []
+        seen = {self.entry_block}
+        stack = [self.entry_block]
+        while stack:
+            b = stack.pop()
+            for s in self.id_map[b].succ:
+                if s not in seen:
+                    seen.add(s)
+                    stack.append(s)
+        return sorted(seen)
+
+    def back_edges(self) -> List[tuple]:
+        """All back edges (tail, head) where head dominates tail.
+
+        A self edge (jcc back to its own block) is a one-block loop and counts.
+        """
+        dom = self.dominators()
+        edges = []
+        for b in self.reachable():
+            for s in self.id_map[b].succ:
+                if s in dom.get(b, set()):
+                    edges.append((b, s))
+        return edges
+
+    def table(self) -> str:
+        """Human-readable block table, handy when a function structures wrong."""
+        lines = [f"{'blk':<5}{'start':>12}{'end':>12}  {'type':<10}-> successors"]
+        for va in self.order:
+            b = self.blocks[va]
+            succ = ", ".join(f"B{s}" for s in b.succ) or "-"
+            lines.append(f"B{b.id:<4}0x{b.start:>10x}0x{b.end:>10x}  {b.term:<10}{succ}")
+        return "\n".join(lines)

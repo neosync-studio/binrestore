@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# virtual env
+.venv/
+venv/
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# decompiler output (regenerate locally)
+out/
+*.dot
+
+# local scratch
+scripts/_debug_*.py
+
+# local delivery artifact
+*.zip

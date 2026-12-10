@@ -1,0 +1,410 @@
+"""
+binrestore.cli
+==============
+Command line entry point. Every subcommand exists to answer one question
+quickly:
+
+    info      what is inside this file (sections, entry, imports, exports)
+    funcs     which functions were found
+    dis       disassemble a range
+    dec       recover pseudo C for a function (the main feature)
+    strings   extract printable strings
+    xref      who references this address
+    graph     export the control flow graph as Graphviz dot
+    differ    run recovered functions against the original exports
+    selftest  run the built-in regression samples
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from typing import List
+
+from . import __version__
+from .lift import UnmodeledInstruction
+from .loader import UnsupportedFormat
+from .pipeline import Decompiler
+from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
+
+
+BANNER = f"binrestore {__version__} - binary to pseudo-C decompiler"
+
+INTERACTIVE_MIN = 10
+
+
+def warn(msg: str) -> None:
+    """Warn on stderr, in yellow when the terminal can render it."""
+    if sys.stderr.isatty():
+        print(f"\033[33m[Warning]\033[0m {msg}", file=sys.stderr)
+    else:
+        print(f"[Warning] {msg}", file=sys.stderr)
+
+
+def _hex(v: str) -> int:
+    """Parse an address argument written in hex or decimal."""
+    v = v.strip()
+    if not v:
+        return 0
+    return int(v, 16) if v.lower().startswith("0x") else int(v)
+
+
+def cmd_info(args) -> int:
+    """Print sections, entry point, imports and exports."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    print(d.image.summary())
+    if args.max_funcs:
+        fns = d.analyze()
+        named = sum(1 for f in fns if not f.name.startswith("sub_"))
+        print(f"\nfunctions: {len(fns)} (scan took {d.analyze_time:.2f}s)")
+        print(f"named     : {named}")
+    return 0
+
+
+def cmd_funcs(args) -> int:
+    """List the discovered functions with address, size and kind."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    fns = d.analyze()
+    print(f"{len(fns)} functions found in {d.analyze_time:.2f}s\n")
+    print(f"{'address':>16}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
+    shown = 0
+    for f in fns:
+        if args.min_size and f.size < args.min_size:
+            continue
+        print(f"0x{f.start:>14x}  {f.size:>6}  {len(f.insns):>5}  {f.kind:<6}  {f.name}")
+        shown += 1
+        if args.limit and shown >= args.limit:
+            break
+    return 0
+
+
+def cmd_dis(args) -> int:
+    """Disassemble a range around an address."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    insns = d.dis.decode_range(_hex(args.addr), args.count * 8 + 16)
+    if args.count > 0:
+        insns = insns[: args.count]
+    for ins in insns:
+        name = d.image.name_at(ins.addr)
+        mark = f"   ; {name}" if name else ""
+        print(f"0x{ins.addr:x}: {ins.raw.hex():<20} {ins.mnem:<8} {ins.op_str}{mark}")
+    return 0
+
+
+def _confirm_unmodeled(r) -> bool:
+    """Ask before showing a function whose model is mostly missing."""
+    count = len(r.unmodeled)
+    if count < INTERACTIVE_MIN or not sys.stdin.isatty():
+        return True
+    print(f"{count} unmodeled instructions in {r.fn.name}. Print anyway? [y/N] ",
+          end="", flush=True)
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def cmd_dec(args) -> int:
+    """Decompile one function, or every function into a folder."""
+    if args.llm:
+        from .naming import llm_available, remote_allowed
+        if not remote_allowed():
+            print("error: --llm uploads the recovered code to a third-party "
+                  "endpoint. Set BINRESTORE_ALLOW_REMOTE=1 to allow it.",
+                  file=sys.stderr)
+            return 2
+        if not llm_available():
+            print("error: --llm needs a key. Set BINRESTORE_API_KEY "
+                  "(or OPENAI_API_KEY) and try again.", file=sys.stderr)
+            return 2
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base), max_funcs=args.max_funcs)
+    fns = d.analyze()
+
+    if args.all:
+        targets = [f for f in fns if f.kind != "thunk" and f.size >= args.min_size]
+        if args.limit:
+            targets = targets[: args.limit]
+        results = d.decompile_all(limit=args.limit or len(targets),
+                                  min_size=args.min_size, annotate_asm=args.asm,
+                                  timeout=args.timeout or None, strict=args.strict)
+    else:
+        query = args.func or (f"0x{_hex(args.addr):x}" if args.addr else "")
+        if not query:
+            if not fns:
+                print("no function found", file=sys.stderr)
+                return 1
+            query = fns[0].name or f"0x{fns[0].start:x}"
+        hits = d.find(query)
+        if not hits:
+            print(f"function not found: {query}", file=sys.stderr)
+            return 1
+        results = [d.decompile(hits[0], annotate_asm=args.asm,
+                               timeout=args.timeout or None, strict=args.strict)]
+
+    if args.interactive:
+        results = [r for r in results if _confirm_unmodeled(r)]
+    total = sum(len(r.unmodeled) for r in results)
+    if total:
+        first = min(addr for r in results for addr, _, _ in r.unmodeled)
+        warn(f"{total} unmodeled instructions found (e.g., at 0x{first:x}). "
+             "Semantic accuracy may be degraded. Use --strict to abort on "
+             "unknown instructions.")
+
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+        prelude_path = write_prelude(args.out)
+        externs = []
+        for r in results:
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in r.fn.name)
+            path = os.path.join(args.out, f"{safe}_{r.fn.start:x}.c")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"// {os.path.basename(args.file)}  {r.fn.name}  @ 0x{r.fn.start:x}\n")
+                f.write(f"// recovered by binrestore; {len(r.fn.insns)} instructions "
+                        f"-> {len(r.code.splitlines())} lines\n")
+                f.write('#include "' + PRELUDE_NAME + '"\n\n')
+                f.write(r.code + "\n")
+            for line in r.code.splitlines():
+                if (line.startswith("extern uint64_t ") and line.endswith(";")
+                        and not line.endswith("();")):
+                    externs.append(line[len("extern uint64_t "):-1])
+        globals_c = os.path.join(args.out, "binrestore_globals.c")
+        with open(globals_c, "w", encoding="utf-8") as f:
+            f.write(f"// {os.path.basename(args.file)}  tentative definitions of "
+                    f"every global the module touches\n")
+            f.write("// compile together with the function .c files; without this "
+                    "file the link fails\n")
+            f.write('#include "' + PRELUDE_NAME + '"\n\n')
+            for name in sorted(externs):
+                f.write(f"uint64_t {name};\n")
+        print(f"wrote {len(results)} file(s) + {os.path.basename(prelude_path)} "
+              f"+ {os.path.basename(globals_c)} to {args.out}")
+        return 0
+
+    for r in results:
+        print("=" * 78)
+        print(f"// {r.fn.name}  @ 0x{r.fn.start:x}   {len(r.fn.insns)} insn  "
+              f"-> {len(r.code.splitlines())} lines  ({r.elapsed * 1000:.1f} ms)")
+        print("=" * 78)
+        code = r.code
+        if args.llm:
+            from .naming import extract_code, llm_enhance
+            try:
+                code = extract_code(llm_enhance(code))
+                print("// enhanced by LLM naming\n")
+            except Exception as exc:
+                print(f"error: LLM enhancement failed: {exc}", file=sys.stderr)
+                return 3
+        print(code)
+        print()
+    return 0
+
+
+def cmd_strings(args) -> int:
+    """Print the strings found in the data sections."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    strings = d.strings(min_len=args.min)
+    for addr, s in strings[: args.limit or len(strings)]:
+        print(f"0x{addr:x}: {s}")
+    print(f"\n{len(strings)} string(s)")
+    return 0
+
+def cmd_xref(args) -> int:
+    """Print who references an address."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    d.analyze()
+    hits = d.xrefs(_hex(args.addr))
+    if not hits:
+        print("no reference found")
+        return 0
+    for addr, text in hits:
+        print(f"0x{addr:x}: {text}")
+    return 0
+
+
+def cmd_graph(args) -> int:
+    """Write the CFG of one function as Graphviz dot."""
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+                   base=_hex(args.base))
+    fns = d.analyze()
+    query = args.func or (fns[0].name if fns else "")
+    hits = d.find(query)
+    if not hits:
+        print("function not found", file=sys.stderr)
+        return 1
+    r = d.decompile(hits[0])
+    lines = ["digraph cfg {", '  node [shape=box, fontname="Consolas"];']
+    for va in r.cfg.order:
+        b = r.cfg.blocks[va]
+        lines.append(f'  B{b.id} [label="B{b.id}\\n0x{b.start:x}"];')
+    for va in r.cfg.order:
+        b = r.cfg.blocks[va]
+        for s in b.succ:
+            lines.append(f"  B{b.id} -> B{s};")
+    lines.append("}")
+    out = args.out or f"cfg_{hits[0].start:x}.dot"
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print(f"wrote {out}")
+    return 0
+
+
+def cmd_prelude(args) -> int:
+    """Print (or write) the C header that emitted sources include."""
+    if args.out:
+        os.makedirs(args.out, exist_ok=True)
+        print(f"wrote {write_prelude(args.out)}")
+        return 0
+    print(PRELUDE)
+    return 0
+
+
+def cmd_differ(args) -> int:
+    """Differential execution: recovered code vs the original exports."""
+    from .diffexec import main as differ_main
+    argv = [args.file, "-n", str(args.limit), "--min-size", str(args.min_size),
+            "--rounds", str(args.rounds), "--seed", str(args.seed),
+            "--timeout", str(args.timeout), "--mode", args.mode,
+            "--bits", str(args.bits), "--arch", args.arch, "--base", args.base]
+    if args.cc:
+        argv.extend(["--cc", args.cc])
+    if args.keep:
+        argv.extend(["--keep", args.keep])
+    if args.json:
+        argv.extend(["--json", args.json])
+    return differ_main(argv)
+
+
+def cmd_selftest(args) -> int:
+    """Run the built-in regression samples."""
+    from .selftest import run_selftest
+    return run_selftest()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the argparse tree, one sub-command per verb."""
+    p = argparse.ArgumentParser(
+        prog="binrestore", description=BANNER,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="examples:\n"
+               "  binrestore info  C:\\Windows\\System32\\notepad.exe\n"
+               "  binrestore funcs sample.exe -n 20\n"
+               "  binrestore dec   sample.exe --all -n 5 --out out\n"
+               "  binrestore dec   sample.exe --func main --asm\n",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp):
+        """Arguments every sub-command shares: file, mode, base, bits, arch."""
+        sp.add_argument("file", help="target file (PE / ELF / raw binary)")
+        sp.add_argument("--mode", default="auto", choices=["auto", "pe", "elf", "raw"])
+        sp.add_argument("--base", default="0x1000", help="load base for raw mode")
+        sp.add_argument("--bits", type=int, default=64, choices=[32, 64])
+        sp.add_argument("--arch", default="x64")
+
+    sp = sub.add_parser("info", help="file structure overview")
+    common(sp)
+    sp.add_argument("--max-funcs", type=int, default=0,
+                    help="also scan functions (0 = skip)")
+    sp.set_defaults(handler=cmd_info)
+
+    sp = sub.add_parser("funcs", help="list discovered functions")
+    common(sp)
+    sp.add_argument("-n", "--limit", type=int, default=50)
+    sp.add_argument("--min-size", type=int, default=0)
+    sp.set_defaults(handler=cmd_funcs)
+
+    sp = sub.add_parser("dis", help="disassemble a range")
+    common(sp)
+    sp.add_argument("--addr", default="0x1000")
+    sp.add_argument("-c", "--count", type=int, default=30)
+    sp.set_defaults(handler=cmd_dis)
+
+    sp = sub.add_parser("dec", help="recover pseudo C (main feature)")
+    common(sp)
+    sp.add_argument("--func", default="", help="function name")
+    sp.add_argument("--addr", default="", help="function address")
+    sp.add_argument("--all", action="store_true", help="decompile in batch")
+    sp.add_argument("-n", "--limit", type=int, default=0)
+    sp.add_argument("--min-size", type=int, default=16)
+    sp.add_argument("--max-funcs", type=int, default=4000)
+    sp.add_argument("--out", default="", help="output directory")
+    sp.add_argument("--asm", action="store_true", help="keep raw asm as comments")
+    sp.add_argument("--llm", action="store_true",
+                    help="use an LLM to improve naming (needs BINRESTORE_ALLOW_REMOTE=1)")
+    sp.add_argument("--strict", action="store_true",
+                    help="abort on the first instruction the lifter cannot model")
+    sp.add_argument("--interactive", action="store_true",
+                    help="ask before printing a function with many unmodeled instructions")
+    sp.add_argument("--timeout", type=float, default=0.0,
+                    help="seconds per function before structuring gives up (0 = no limit)")
+    sp.set_defaults(handler=cmd_dec)
+
+    sp = sub.add_parser("strings", help="extract strings")
+    common(sp)
+    sp.add_argument("--min", type=int, default=4)
+    sp.add_argument("-n", "--limit", type=int, default=0)
+    sp.set_defaults(handler=cmd_strings)
+
+    sp = sub.add_parser("xref", help="cross references to an address")
+    common(sp)
+    sp.add_argument("--addr", required=True)
+    sp.set_defaults(handler=cmd_xref)
+
+    sp = sub.add_parser("graph", help="export the control flow graph")
+    common(sp)
+    sp.add_argument("--func", default="")
+    sp.add_argument("--out", default="")
+    sp.set_defaults(handler=cmd_graph)
+
+    sp = sub.add_parser("differ",
+                        help="run recovered functions against the original exports")
+    common(sp)
+    sp.add_argument("-n", "--limit", type=int, default=300)
+    sp.add_argument("--min-size", type=int, default=16)
+    sp.add_argument("--rounds", type=int, default=32,
+                    help="random inputs per function")
+    sp.add_argument("--seed", type=int, default=1)
+    sp.add_argument("--cc", default="", help='compiler, e.g. "zig cc"')
+    sp.add_argument("--timeout", type=float, default=20.0,
+                    help="seconds per function before it counts as a hang")
+    sp.add_argument("--keep", default="", help="keep the harness in this directory")
+    sp.add_argument("--json", default="", help="write the full result table here")
+    sp.set_defaults(handler=cmd_differ)
+
+    sp = sub.add_parser("prelude",
+                        help="print the C helper header emitted sources need")
+    sp.add_argument("--out", default="", help="write it into this directory")
+    sp.set_defaults(handler=cmd_prelude)
+
+    sp = sub.add_parser("selftest", help="run built-in regression samples")
+    sp.set_defaults(handler=cmd_selftest)
+
+    return p
+
+
+def main(argv: List[str] | None = None) -> int:
+    """Parse arguments and dispatch to the sub-command handler."""
+    args = build_parser().parse_args(argv)
+    try:
+        return args.handler(args)
+    except UnsupportedFormat as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except UnmodeledInstruction as exc:
+        print(f"Error: Strict mode enabled. {exc}. Aborting.", file=sys.stderr)
+        return 4
+    except FileNotFoundError as exc:
+        print(f"file not found: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if os.environ.get("BINRESTORE_DEBUG"):
+            import traceback
+            traceback.print_exc()
+        return 1
