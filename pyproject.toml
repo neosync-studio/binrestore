@@ -7,7 +7,7 @@ name = "binrestore"
 version = "0.2.0a1"
 description = "Binary to pseudo-C decompiler: turn PE/ELF files into compilable C"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [

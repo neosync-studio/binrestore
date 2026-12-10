@@ -58,7 +58,7 @@ both mistakes.
 
 ## Install
 
-Requires Python 3.9+.
+Requires Python 3.10+.
 
 ```powershell
 git clone https://github.com/<you>/binrestore.git

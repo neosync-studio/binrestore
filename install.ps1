@@ -13,14 +13,14 @@ foreach ($c in $candidates) {
     try {
         $exe, $extra = $c.Split(' ', 2)
         $ver = & $exe $extra -c "import sys;print('%d.%d' % sys.version_info[:2])" 2>$null
-        if ($LASTEXITCODE -eq 0 -and $ver -match '^(3\.(9|1\d|2\d))$') {
+        if ($LASTEXITCODE -eq 0 -and $ver -match '^(3\.(1\d|2\d))$') {
             $python = $c
             break
         }
     } catch { }
 }
 if (-not $python) {
-    Write-Host "Python 3.9+ not found. Install it first: https://www.python.org/downloads/" -ForegroundColor Red
+    Write-Host "Python 3.10+ not found. Install it first: https://www.python.org/downloads/" -ForegroundColor Red
     exit 1
 }
 Write-Host "using interpreter: $python"
