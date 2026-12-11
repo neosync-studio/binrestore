@@ -13,6 +13,7 @@ No external sample files needed: if this passes, the pipeline is alive.
 from __future__ import annotations
 
 import os
+import struct
 import tempfile
 
 from .pipeline import Decompiler
@@ -234,6 +235,139 @@ CASES = [
 ]
 
 
+def _mini_pe(raw_size: int = 0x200, nsec: int = 1) -> bytes:
+    """Build a one-section PE32+ image so the loader can be damaged on purpose."""
+    blob = bytearray(0x400)
+    blob[0:2] = b"MZ"
+    struct.pack_into("<I", blob, 0x3C, 0x80)
+    blob[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", blob, 0x84,
+                     0x8664, nsec, 0, 0, 0, 0xF0, 0x22)
+    opt = 0x98
+    struct.pack_into("<H", blob, opt, 0x20B)
+    struct.pack_into("<I", blob, opt + 16, 0x1000)
+    struct.pack_into("<Q", blob, opt + 24, 0x140000000)
+    struct.pack_into("<II", blob, opt + 32, 0x1000, 0x200)
+    struct.pack_into("<II", blob, opt + 56, 0x2000, 0x200)
+    struct.pack_into("<H", blob, opt + 68, 3)
+    struct.pack_into("<I", blob, opt + 108, 16)
+    sec = opt + 0xF0
+    blob[sec:sec + 8] = b".text\x00\x00\x00"
+    struct.pack_into("<IIII", blob, sec + 8, 0x1000, 0x1000, raw_size, 0x200)
+    struct.pack_into("<I", blob, sec + 36, 0x60000020)
+    blob[0x200:0x206] = bytes([0xB8, 1, 0, 0, 0, 0xC3])
+    return bytes(blob)
+
+
+def _mini_elf() -> bytes:
+    """Build an ELF64 carrying .dynsym, .rela.plt, .got.plt and one PLT stub."""
+    text = bytes([0x8D, 0x47, 0x01, 0xC3])
+    names = ["", ".text", ".dynsym", ".dynstr", ".rela.plt",
+             ".got.plt", ".plt", ".shstrtab"]
+    shstr = b""
+    offs = []
+    for n in names:
+        offs.append(len(shstr))
+        shstr += n.encode() + b"\x00"
+    dynstr = b"\x00puts\x00greet\x00"
+    blob = bytearray(0x900)
+
+    blob[0:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHI", blob, 0x10, 3, 0x3E, 1)
+    struct.pack_into("<Q", blob, 0x18, 0x1000)
+    struct.pack_into("<Q", blob, 0x20, 0)
+    struct.pack_into("<Q", blob, 0x28, 0x700)
+    struct.pack_into("<IHHHHHH", blob, 0x30, 0, 0x40, 0, 0, 0x40, 8, 7)
+
+    blob[0x100:0x100 + len(text)] = text
+    blob[0x200:0x200 + len(dynstr)] = dynstr
+    struct.pack_into("<IBBHQQ", blob, 0x300 + 24, 1, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<IBBHQQ", blob, 0x300 + 48, 6, 0x12, 0, 1, 0x1000, len(text))
+    struct.pack_into("<QQ", blob, 0x400, 0x5008, (1 << 32) | 7)
+    blob[0x600:0x606] = b"\xff\x25" + struct.pack("<i", 0x5008 - 0x6006)
+    blob[0x680:0x680 + len(shstr)] = shstr
+
+    rows = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        (offs[1], 1, 0x6, 0x1000, 0x100, len(text), 0, 0, 16, 0),
+        (offs[2], 11, 0x2, 0x3000, 0x300, 72, 3, 1, 8, 24),
+        (offs[3], 3, 0x2, 0x2000, 0x200, len(dynstr), 0, 0, 1, 0),
+        (offs[4], 4, 0x2, 0x4000, 0x400, 24, 2, 1, 8, 24),
+        (offs[5], 1, 0x3, 0x5000, 0x500, 16, 0, 0, 8, 0),
+        (offs[6], 1, 0x6, 0x6000, 0x600, 16, 0, 0, 16, 0),
+        (offs[7], 3, 0x0, 0, 0x680, len(shstr), 0, 0, 1, 0),
+    ]
+    for i, row in enumerate(rows):
+        struct.pack_into("<IIQQQQIIQQ", blob, 0x700 + i * 64, *row)
+    return bytes(blob)
+
+
+def _run_loader_cases(tmpdir: str) -> tuple[int, int]:
+    """Loader regressions for damaged PE headers and ELF symbol/PLT tables."""
+    ok = 0
+    fail = 0
+
+    def note(label: str, passed: bool, detail="") -> None:
+        nonlocal ok, fail
+        if passed:
+            print(f"  OK   {label}")
+            ok += 1
+        else:
+            print(f"  FAIL {label}: {detail}")
+            fail += 1
+
+    from .loader import load
+
+    print("\n[PE hardening]")
+    try:
+        path = os.path.join(tmpdir, "clamp.exe")
+        with open(path, "wb") as f:
+            f.write(_mini_pe(raw_size=0x99999))
+        img = load(path)
+        note("oversized raw size clamped",
+             any("clamped" in w for w in img.warnings)
+             and len(img.sections[0].data) == 0x200,
+             f"{len(img.sections[0].data)} bytes, {img.warnings[:2]}")
+
+        path = os.path.join(tmpdir, "nosections.exe")
+        with open(path, "wb") as f:
+            f.write(_mini_pe(nsec=0))
+        img = load(path)
+        note("empty section table salvaged",
+             bool(img.sections) and img.entry == 0x140001000 and img.loader == "pe-manual",
+             f"{img.loader} {len(img.sections)} sections {img.warnings[:2]}")
+
+        path = os.path.join(tmpdir, "brokenhead.exe")
+        with open(path, "wb") as f:
+            f.write(b"MZ" + b"\x00" * 0x3A + struct.pack("<I", 0x80) + b"\x00" * 0x40)
+        img = load(path)
+        note("unusable NT header mapped flat",
+             img.loader == "pe-flat" and img.sections and img.sections[0].executable,
+             f"{img.loader} {img.warnings[:2]}")
+    except Exception as exc:
+        print(f"  FAIL PE hardening: {type(exc).__name__}: {exc}")
+        fail += 1
+
+    print("\n[ELF tables]")
+    try:
+        path = os.path.join(tmpdir, "synthetic.so")
+        with open(path, "wb") as f:
+            f.write(_mini_elf())
+        img = load(path)
+        imp = img.imports.get(0x5008)
+        note("section headers parsed", img.loader == "elf-shdr" and len(img.sections) == 6,
+             f"{img.loader} {[s.name for s in img.sections]}")
+        note("defined function symbol named", img.symbols.get(0x1000) == "greet",
+             img.symbols)
+        note("rela.plt maps GOT slot", bool(imp) and imp.name == "puts", img.imports)
+        note("PLT stub named from GOT", img.symbols.get(0x6000) == "puts", img.symbols)
+    except Exception as exc:
+        print(f"  FAIL ELF tables: {type(exc).__name__}: {exc}")
+        fail += 1
+
+    return ok, fail
+
+
 def run_selftest() -> int:
     """Run every sample and print a pass/fail summary."""
     print("binrestore selftest")
@@ -319,6 +453,10 @@ def run_selftest() -> int:
 
     if not pe_ok:
         print("  ! no PE file available for testing (core features unaffected)")
+
+    more_ok, more_fail = _run_loader_cases(tmpdir)
+    ok += more_ok
+    fail += more_fail
 
     print("\n" + "=" * 60)
     print(f"result: {ok} passed / {fail} failed")

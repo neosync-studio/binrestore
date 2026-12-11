@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- PE loader hardening: hand-written 40-byte section table parsing when `pefile`
+  gives up, `SizeOfRawData` clamped to the file, missing section data zero-filled
+  up to a cap, `.headers`/`.flat` synthesis, and a flat-image fallback when the
+  NT header itself is unusable.
+- ELF symbol support: every `SHT_SYMTAB`/`SHT_DYNSYM` parsed into names and
+  sizes, `SHT_RELA`/`SHT_REL` relocations read, type 6/7 entries turned into
+  GOT-slot imports, `.plt` stubs named after the slot they jump through.
+- `PT_LOAD` fallback for ELF images whose section headers were stripped.
+- Loader diagnostics: `Image.loader` (`pefile`, `pe-manual`, `pe-flat`,
+  `elf-shdr`, `elf-phdr`, `raw`), `Image.relocs`, `Image.warnings`, and a
+  `[Warning] loader: ...` line on stderr for each degradation.
+- Regression cases for damaged PE headers and a synthetic ELF with `.dynsym`,
+  `.rela.plt`, `.got.plt` and a PLT stub (31 selftest checks total).
+
+### Changed
+- A damaged header now reports `Error: damaged image header: ...` with exit
+  code 3 instead of a traceback.
+
+### Known Limitations
+- Only x86-64 C-style binaries are supported.
+- AVX, x87, MMX, SEH/C++ EH, and TLS are not modeled.
+- No structural type recovery (structs, arrays, pointers are `uint64_t`).
+- SysV floating-point arguments (ELF) are not recognized.
+- ELF images without section headers keep their code but lose symbol names.
+- Generated code requires GCC/Clang (no MSVC support due to `__int128`).
+
 ## [0.2.0-preview.1] - 2026-12-10
 
 ### Added
@@ -24,4 +53,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SysV floating-point arguments (ELF) are not recognized.
 - Generated code requires GCC/Clang (no MSVC support due to `__int128`).
 
+[0.3.0]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.3.0
 [0.2.0-preview.1]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.2.0-preview.1

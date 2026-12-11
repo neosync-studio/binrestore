@@ -8,6 +8,8 @@ Key points:
       maintained internally.
     * Symbol, import and export tables are preserved -- they are the cheapest
       source of readability later on.
+    * PE and ELF are parsed defensively: damaged headers, truncated sections and
+      out-of-range tables degrade into warnings instead of tracebacks.
 """
 
 from __future__ import annotations
@@ -16,6 +18,21 @@ import os
 import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
+
+MAX_SECTION_BYTES = 0x1000000
+MAX_TABLE_ROWS = 1 << 16
+
+SHT_SYMTAB, SHT_DYNSYM = 2, 11
+SHT_RELA, SHT_REL = 4, 9
+SHT_NOBITS = 8
+STT_FUNC = 2
+STB_GLOBAL, STB_WEAK = 1, 2
+SHF_ALLOC = 0x2
+SHF_WRITE = 0x1
+SHF_EXECINSTR = 0x4
+PF_X, PF_W = 0x1, 0x2
+PT_LOAD = 1
+ET_DYN = 3
 
 
 @dataclass
@@ -56,6 +73,10 @@ class Image:
     exports: Dict[int, str] = field(default_factory=dict)
     is_dll: bool = False
     subsystem: str = ""
+    relocs: Dict[int, int] = field(default_factory=dict)
+    symbol_sizes: Dict[int, int] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+    loader: str = ""
 
     def section_of(self, va: int) -> Optional[Section]:
         """Section that contains a VA, or None."""
@@ -103,17 +124,21 @@ class Image:
         lines = [
             f"file       : {os.path.basename(self.path)}",
             f"format     : {self.fmt}  ({self.bits}-bit, {self.arch})",
+            f"loader     : {self.loader or 'default'}",
             f"image base : 0x{self.image_base:x}",
             f"entry point: 0x{self.entry:x}" + (f"  ({entry_name})" if entry_name else ""),
             f"sections   : {len(self.sections)}",
             f"symbols    : {len(self.symbols)}",
             f"imports    : {len(self.imports)}",
             f"exports    : {len(self.exports)}",
+            f"relocs     : {len(self.relocs)}",
         ]
         if self.subsystem:
             lines.append(f"subsystem  : {self.subsystem}")
         if self.is_dll:
             lines.append("type       : DLL")
+        if self.warnings:
+            lines.append(f"warnings   : {len(self.warnings)}")
         lines.append("")
         lines.append(f"{'name':<12}{'virtual addr':>18}{'virtual size':>14}{'raw offset':>14}  flags")
         for s in self.sections:
@@ -122,190 +147,663 @@ class Image:
                 f"{s.name:<12}{f'0x{s.va:x}':>18}{f'0x{s.vsize:x}':>14}"
                 f"{f'0x{s.raw_off:x}':>14}  {perm}"
             )
+        for w in self.warnings[:12]:
+            lines.append(f"warn: {w}")
+        if len(self.warnings) > 12:
+            lines.append(f"warn: ... {len(self.warnings) - 12} more")
         return "\n".join(lines)
 
 
-def _load_pe(path: str) -> Image:
-    """Parse a PE image: sections, imports, exports and symbols."""
-    import pefile
+class BadImage(ValueError):
+    """Raised when a header is damaged beyond what the fallbacks can repair."""
 
-    pe = pefile.PE(path, fast_load=False)
-    base = pe.OPTIONAL_HEADER.ImageBase
-    magic = pe.OPTIONAL_HEADER.Magic
+
+UNSUPPORTED_FORMAT = ("Error: Unsupported file format. binrestore only supports "
+                      "PE, ELF, and Raw binaries.")
+
+
+class UnsupportedFormat(ValueError):
+    """Raised when the header matches neither PE nor ELF in auto mode."""
+
+
+def _u16(buf: bytes, off: int, endian: str = "<") -> int:
+    """Read one unsigned 16-bit field, or 0 when it is out of bounds."""
+    if off < 0 or off + 2 > len(buf):
+        return 0
+    return struct.unpack_from(endian + "H", buf, off)[0]
+
+
+def _u32(buf: bytes, off: int, endian: str = "<") -> int:
+    """Read one unsigned 32-bit field, or 0 when it is out of bounds."""
+    if off < 0 or off + 4 > len(buf):
+        return 0
+    return struct.unpack_from(endian + "I", buf, off)[0]
+
+
+def _u64(buf: bytes, off: int, endian: str = "<") -> int:
+    """Read one unsigned 64-bit field, or 0 when it is out of bounds."""
+    if off < 0 or off + 8 > len(buf):
+        return 0
+    return struct.unpack_from(endian + "Q", buf, off)[0]
+
+
+def _cstr(buf: bytes, off: int, limit: int = 512) -> str:
+    """NUL-terminated string inside a buffer; empty when the offset is invalid."""
+    if not buf or off < 0 or off >= len(buf):
+        return ""
+    end = buf.find(b"\x00", off, min(len(buf), off + limit))
+    raw = buf[off:end if end != -1 else min(len(buf), off + limit)]
+    return raw.decode("utf-8", "replace")
+
+
+def _clamp_section(blob: bytes, name: str, raw_off: int, raw_size: int,
+                   vsize: int, executable: bool, warnings: List[str]) -> Tuple[int, bytes]:
+    """Return a file-bounded (raw_size, data) pair for one section header."""
+    size = len(blob)
+    if raw_size == 0 or raw_off >= size:
+        if vsize and executable:
+            fill = min(vsize, MAX_SECTION_BYTES)
+            warnings.append(f"{name}: no file data for 0x{vsize:x} code bytes, zero-filled")
+            return 0, b"\x00" * fill
+        if raw_off >= size and raw_off and raw_size:
+            warnings.append(f"{name}: raw offset 0x{raw_off:x} past EOF")
+        return 0, b""
+    avail = size - raw_off
+    if raw_size > avail:
+        warnings.append(f"{name}: raw size 0x{raw_size:x} clamped to 0x{avail:x}")
+        raw_size = avail
+    return raw_size, blob[raw_off:raw_off + raw_size]
+
+
+def _check_overlaps(sections: List[Section], warnings: List[str]) -> None:
+    """Warn about sections whose virtual ranges intersect."""
+    ordered = sorted(sections, key=lambda s: s.va)
+    prev: Optional[Section] = None
+    for s in ordered:
+        if prev is not None and s.va < prev.end and s.va != 0:
+            warnings.append(
+                f"{prev.name} and {s.name} overlap at 0x{s.va:x}")
+        prev = s
+
+
+class _PeMap:
+    """RVA -> file offset translation for hand-rolled PE tables."""
+
+    def __init__(self, blob: bytes, sections: List[Section], base: int):
+        """Bind the mapper to one image's section list."""
+        self.blob = blob
+        self.base = base
+        self.sections = sections
+
+    def offset(self, rva: int) -> Optional[int]:
+        """File offset backing an RVA, or None when it is not file-backed."""
+        va = self.base + rva
+        for s in self.sections:
+            if not (s.va <= va < s.va + max(s.vsize, s.raw_size)):
+                continue
+            delta = va - s.va
+            if delta >= s.raw_size:
+                return None
+            off = s.raw_off + delta
+            if 0 <= off < len(self.blob):
+                return off
+            return None
+        return None
+
+    def cstr(self, rva: int, limit: int = 512) -> str:
+        """NUL-terminated string at an RVA."""
+        off = self.offset(rva)
+        if off is None:
+            return ""
+        return _cstr(self.blob, off, limit)
+
+
+def _pe_header(blob: bytes) -> dict:
+    """Validate the DOS and NT headers and return the fields the loader needs."""
+    size = len(blob)
+    if size < 0x40 or blob[:2] != b"MZ":
+        raise BadImage("missing DOS header (MZ)")
+    e_lfanew = _u32(blob, 0x3C)
+    if e_lfanew < 0x40 or e_lfanew + 0x18 > size:
+        raise BadImage(f"NT header offset 0x{e_lfanew:x} is outside the file")
+    if blob[e_lfanew:e_lfanew + 4] != b"PE\x00\x00":
+        raise BadImage("missing PE signature")
+    coff = e_lfanew + 4
+    machine = _u16(blob, coff)
+    nsec = _u16(blob, coff + 2)
+    size_opt = _u16(blob, coff + 16)
+    opt = coff + 20
+    if size_opt < 0x60 or opt + size_opt > size:
+        raise BadImage("optional header truncated")
+    magic = _u16(blob, opt)
+    if magic not in (0x10B, 0x20B):
+        raise BadImage(f"unknown optional-header magic 0x{magic:x}")
     bits = 64 if magic == 0x20B else 32
-    arch = "x64" if bits == 64 else "x86"
+    entry_rva = _u32(blob, opt + 16)
+    base = _u64(blob, opt + 24) if bits == 64 else _u32(blob, opt + 28)
+    size_headers = _u32(blob, opt + 60)
+    dir_count = _u32(blob, opt + (108 if bits == 64 else 92))
+    dir_off = opt + (112 if bits == 64 else 96)
+    dirs: List[Tuple[int, int]] = []
+    for i in range(min(dir_count, 16)):
+        pos = dir_off + i * 8
+        if pos + 8 > opt + size_opt:
+            break
+        dirs.append((_u32(blob, pos), _u32(blob, pos + 4)))
+    return {
+        "pe_off": e_lfanew, "coff": coff, "machine": machine, "nsec": nsec,
+        "size_opt": size_opt, "opt": opt, "magic": magic, "bits": bits,
+        "entry_rva": entry_rva, "base": base, "size_headers": size_headers,
+        "dirs": dirs,
+    }
 
-    entry_rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
-    entry = base + entry_rva
 
+def _pe_sections(blob: bytes, info: dict, warnings: List[str]) -> List[Section]:
+    """Build sections straight from the 40-byte section headers."""
+    base = info["base"]
+    start = info["opt"] + info["size_opt"]
+    count = info["nsec"]
+    if count > 96:
+        warnings.append(f"section count {count} looks corrupt, first 96 kept")
+        count = 96
     sections: List[Section] = []
-    for s in pe.sections:
-        name = s.Name.decode("utf-8", "replace").rstrip("\x00")
-        va = base + s.VirtualAddress
-        exec_flag = bool(s.Characteristics & 0x20000000)
-        sections.append(
-            Section(
-                name=name,
-                va=va,
-                vsize=s.Misc_VirtualSize,
-                raw_off=s.PointerToRawData,
-                raw_size=s.SizeOfRawData,
-                data=bytes(s.get_data()),
-                executable=exec_flag,
-                writable=bool(s.Characteristics & 0x80000000),
-            )
-        )
+    for i in range(count):
+        off = start + i * 40
+        if off + 40 > len(blob):
+            warnings.append(f"section table truncated after {i} entries")
+            break
+        name = blob[off:off + 8].rstrip(b"\x00").decode("latin-1", "replace") or f"sec_{i}"
+        vsize, va_rva, raw_size, raw_off = struct.unpack_from("<IIII", blob, off + 8)
+        chars = _u32(blob, off + 36)
+        executable = bool(chars & 0x20000000)
+        raw_size, body = _clamp_section(blob, name, raw_off, raw_size, vsize,
+                                        executable, warnings)
+        sections.append(Section(
+            name=name, va=base + va_rva, vsize=vsize, raw_off=raw_off,
+            raw_size=raw_size, data=body, executable=executable,
+            writable=bool(chars & 0x80000000),
+        ))
+    return sections
 
-    symbols: Dict[int, str] = {}
-    imports: Dict[int, Import] = {}
-    exports: Dict[int, str] = {}
 
-    dll_name = ""
-    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
-        for entry_desc in pe.DIRECTORY_ENTRY_IMPORT:
-            dll_name = entry_desc.dll.decode("utf-8", "replace")
-            for imp in entry_desc.imports:
+def _pe_imports(blob: bytes, sections: List[Section], base: int, dirs, bits: int,
+                imports: Dict[int, Import], warnings: List[str]) -> None:
+    """Walk the import directory and fill the IAT slot map."""
+    if len(dirs) < 2 or not dirs[1][0]:
+        return
+    mapper = _PeMap(blob, sections, base)
+    off = mapper.offset(dirs[1][0])
+    if off is None:
+        warnings.append("import directory is not file-backed")
+        return
+    psize = 8 if bits == 64 else 4
+    for i in range(4096):
+        pos = off + i * 20
+        if pos + 20 > len(blob):
+            break
+        oft, _ts, _fc, name_rva, ft = struct.unpack_from("<IIIII", blob, pos)
+        if not any((oft, name_rva, ft)):
+            break
+        dll = mapper.cstr(name_rva)
+        thunk_rva = oft or ft
+        for j in range(MAX_TABLE_ROWS):
+            toff = mapper.offset(thunk_rva + j * psize)
+            if toff is None or toff + psize > len(blob):
+                break
+            value = _u64(blob, toff) if bits == 64 else _u32(blob, toff)
+            if value == 0:
+                break
+            flagged = value >> (psize * 8 - 1)
+            if flagged:
+                name = f"ord_{value & 0xffff}"
+            else:
+                name = mapper.cstr((value & 0x7FFFFFFF) + 2)
+                if not name:
+                    name = f"ord_{value & 0xffff}"
+            slot = base + ft + j * psize
+            imports[slot] = Import(addr=slot, name=name, dll=dll)
+        if not dll and not ft:
+            break
+
+
+def _pe_relocations(blob: bytes, sections: List[Section], base: int, dirs,
+                    relocs: Dict[int, int], warnings: List[str]) -> None:
+    """Walk the base relocation directory into a VA -> type map."""
+    if len(dirs) < 6 or not dirs[5][0] or not dirs[5][1]:
+        return
+    mapper = _PeMap(blob, sections, base)
+    off = mapper.offset(dirs[5][0])
+    if off is None:
+        warnings.append("relocation directory is not file-backed")
+        return
+    end = min(off + dirs[5][1], len(blob))
+    pos = off
+    blocks = 0
+    while pos + 8 <= end:
+        page, block_size = struct.unpack_from("<II", blob, pos)
+        if block_size < 8 or pos + block_size > end:
+            warnings.append("relocation block size invalid, tail ignored")
+            break
+        for entry in range(pos + 8, pos + block_size - 1, 2):
+            raw = _u16(blob, entry)
+            rtype, delta = raw >> 12, raw & 0xFFF
+            if rtype in (3, 10):
+                relocs[base + page + delta] = rtype
+        pos += block_size
+        blocks += 1
+        if blocks > MAX_TABLE_ROWS:
+            warnings.append("too many relocation blocks, tail ignored")
+            break
+
+
+def _finish_pe(path: str, blob: bytes, info: dict, sections: List[Section],
+               warnings: List[str], loader: str) -> Image:
+    """Add the header mapping, run the sanity checks and build the Image."""
+    base = info["base"]
+    entry = base + info["entry_rva"]
+    if not sections:
+        size = min(len(blob), MAX_SECTION_BYTES * 4)
+        sections.append(Section(
+            name=".flat", va=base, vsize=size, raw_off=0, raw_size=size,
+            data=blob[:size], executable=True, writable=True,
+        ))
+        warnings.append("no usable section table, mapped the whole file as .flat")
+    if sections:
+        first = min(s.va for s in sections)
+    else:
+        first = base + info["size_headers"]
+    if entry < first and info["size_headers"]:
+        size = min(info["size_headers"], len(blob), MAX_SECTION_BYTES)
+        sections.insert(0, Section(
+            name=".headers", va=base, vsize=size, raw_off=0,
+            raw_size=size, data=blob[:size], executable=True,
+        ))
+        warnings.append("entry point lies in the headers, mapped .headers")
+    _check_overlaps(sections, warnings)
+    sections.sort(key=lambda s: s.va)
+    subsystem = {2: "WINDOWS_GUI", 3: "WINDOWS_CUI", 1: "NATIVE"}.get(
+        _u16(blob, info["opt"] + 68), "")
+    is_dll = bool(_u16(blob, info["coff"] + 18) & 0x2000)
+    bits = info["bits"]
+    return Image(
+        path=path, fmt="PE", bits=bits, arch="x64" if bits == 64 else "x86",
+        image_base=base, entry=entry, sections=sections,
+        is_dll=is_dll, subsystem=subsystem, warnings=warnings, loader=loader,
+    )
+
+
+def _load_pe_manual(path: str, blob: bytes, info: dict,
+                    warnings: List[str], reason: str) -> Image:
+    """Salvage a PE whose headers pefile refuses: sections, IAT and relocations."""
+    warnings.append(f"header fallback: {reason}")
+    sections = _pe_sections(blob, info, warnings)
+    base = info["base"]
+    image = _finish_pe(path, blob, info, sections, warnings, "pe-manual")
+    _pe_imports(blob, image.sections, base, info["dirs"], info["bits"],
+                image.imports, warnings)
+    _pe_relocations(blob, image.sections, base, info["dirs"],
+                    image.relocs, warnings)
+    if len(info["dirs"]) > 0 and info["dirs"][0][0]:
+        warnings.append("export directory not recovered in fallback mode")
+    return image
+
+
+def _load_pe_flat(path: str, blob: bytes, reason: str) -> Image:
+    """Last resort: map the whole file as one executable blob."""
+    base = 0x400000
+    size = min(len(blob), MAX_SECTION_BYTES * 4)
+    sec = Section(name=".flat", va=base, vsize=size, raw_off=0, raw_size=size,
+                  data=blob[:size], executable=True, writable=True)
+    return Image(path=path, fmt="PE", bits=64, arch="x64", image_base=base,
+                 entry=base, sections=[sec],
+                 warnings=[f"headers unusable ({reason}), mapped as flat image"],
+                 loader="pe-flat")
+
+
+def _load_pe(path: str) -> Image:
+    """Parse a PE image: sections, imports, exports and base relocations."""
+    with open(path, "rb") as f:
+        blob = f.read()
+    try:
+        info = _pe_header(blob)
+    except BadImage as exc:
+        return _load_pe_flat(path, blob, str(exc))
+    warnings: List[str] = []
+    try:
+        import pefile
+    except ImportError:
+        return _load_pe_manual(path, blob, info, warnings, "pefile is not installed")
+    try:
+        pe = pefile.PE(data=blob, fast_load=False)
+    except Exception as exc:
+        return _load_pe_manual(path, blob, info, warnings,
+                               f"pefile rejected it ({exc.__class__.__name__})")
+
+    try:
+        base = info["base"]
+        sections: List[Section] = []
+        for s in getattr(pe, "sections", []):
+            name = s.Name.rstrip(b"\x00").decode("latin-1", "replace") or f"sec_{len(sections)}"
+            executable = bool(s.Characteristics & 0x20000000)
+            raw_size, body = _clamp_section(
+                blob, name, s.PointerToRawData, s.SizeOfRawData,
+                s.Misc_VirtualSize, executable, warnings)
+            sections.append(Section(
+                name=name, va=base + s.VirtualAddress, vsize=s.Misc_VirtualSize,
+                raw_off=s.PointerToRawData, raw_size=raw_size, data=body,
+                executable=executable, writable=bool(s.Characteristics & 0x80000000),
+            ))
+        if not sections:
+            return _load_pe_manual(path, blob, info, warnings,
+                                   "pefile found no sections")
+
+        image = _finish_pe(path, blob, info, sections, warnings, "pefile")
+
+        for desc in list(getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))[:4096]:
+            dll = (getattr(desc, "dll", b"") or b"").decode("utf-8", "replace")
+            for imp in list(getattr(desc, "imports", []))[:MAX_TABLE_ROWS]:
+                slot = imp.address
+                if slot < base:
+                    slot += base
                 iname = (imp.name or b"").decode("utf-8", "replace")
                 if not iname:
                     iname = f"ord_{imp.ordinal}"
-                slot = imp.address
-                if slot < base and slot >= 0x1000:
-                    slot += base
-                imports[slot] = Import(addr=slot, name=iname, dll=dll_name)
+                image.imports[slot] = Import(addr=slot, name=iname, dll=dll)
 
-    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
-        for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols:
-            if sym.address:
-                va = base + sym.address
-                name = (sym.name or b"").decode("utf-8", "replace") or f"ord_{sym.ordinal}"
-                exports[va] = name
-                symbols.setdefault(va, name)
+        export_dir = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+        for sym in list(getattr(export_dir, "symbols", []))[:MAX_TABLE_ROWS]:
+            if not sym.address:
+                continue
+            va = base + sym.address
+            name = (sym.name or b"").decode("utf-8", "replace") or f"ord_{sym.ordinal}"
+            image.exports[va] = name
+            image.symbols.setdefault(va, name)
+            if getattr(sym, "forwarder", None):
+                image.warnings.append(f"export {name} is a forwarder, not a body")
 
-    subsystem = ""
-    try:
-        subsys_map = {2: "WINDOWS_GUI", 3: "WINDOWS_CUI", 1: "NATIVE"}
-        subsystem = subsys_map.get(pe.OPTIONAL_HEADER.Subsystem, "")
-    except Exception:
-        pass
+        for entry in list(getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []))[:MAX_TABLE_ROWS]:
+            for rel in list(getattr(entry, "entries", []))[:MAX_TABLE_ROWS]:
+                if rel.type in (3, 10):
+                    image.relocs[base + rel.rva] = rel.type
+        if not image.relocs:
+            _pe_relocations(blob, image.sections, base, info["dirs"],
+                            image.relocs, image.warnings)
 
-    is_dll = bool(pe.FILE_HEADER.Characteristics & 0x2000)
-    pe.close()
+        image.symbol_sizes = {
+            va: max(0, nxt - va)
+            for va, nxt in zip(sorted(image.exports), sorted(image.exports)[1:])
+        }
+        return image
+    finally:
+        try:
+            pe.close()
+        except Exception:
+            pass
 
-    return Image(
-        path=path, fmt="PE", bits=bits, arch=arch,
-        image_base=base, entry=entry, sections=sections,
-        symbols=symbols, imports=imports, exports=exports,
-        is_dll=is_dll, subsystem=subsystem,
-    )
+
+def _elf_sections_from_shdr(blob: bytes, raw: List[tuple], bits: int,
+                            shstr: bytes, warnings: List[str]) -> List[Section]:
+    """Turn 64/32-bit section headers into allocatable Sections."""
+    sections: List[Section] = []
+    for i, rs in enumerate(raw):
+        sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = rs[0], rs[1], rs[2], rs[3], rs[4], rs[5]
+        name = _cstr(shstr, sh_name) or f"sec_{i}"
+        if not (sh_flags & SHF_ALLOC):
+            continue
+        if sh_type == SHT_NOBITS:
+            data = b""
+            raw_size = 0
+        else:
+            if sh_offset >= len(blob):
+                warnings.append(f"{name}: section offset past EOF")
+                data = b""
+                raw_size = 0
+            else:
+                avail = min(sh_size, len(blob) - sh_offset)
+                if avail < sh_size:
+                    warnings.append(f"{name}: size 0x{sh_size:x} clamped to 0x{avail:x}")
+                data = blob[sh_offset:sh_offset + avail]
+                raw_size = avail
+        sections.append(Section(
+            name=name, va=sh_addr, vsize=sh_size, raw_off=sh_offset,
+            raw_size=raw_size, data=data,
+            executable=bool(sh_flags & SHF_EXECINSTR),
+            writable=bool(sh_flags & SHF_WRITE),
+        ))
+    return sections
 
 
-SHT_SYMTAB, SHT_DYNSYM = 2, 11
-STT_FUNC = 2
-SHF_EXECINSTR = 0x4
+def _elf_sections_from_phdr(blob: bytes, endian: str, bits: int, phoff: int,
+                            phentsize: int, phnum: int,
+                            warnings: List[str]) -> List[Section]:
+    """Build sections from PT_LOAD program headers when section headers are gone."""
+    if not phoff or not phnum:
+        raise BadImage("ELF has neither section nor program headers")
+    sections: List[Section] = []
+    for i in range(min(phnum, 256)):
+        off = phoff + i * phentsize
+        if bits == 64:
+            if off + 56 > len(blob):
+                break
+            p_type, p_flags = struct.unpack_from(endian + "II", blob, off)
+            p_offset, p_vaddr = struct.unpack_from(endian + "QQ", blob, off + 8)
+            p_filesz, p_memsz = struct.unpack_from(endian + "QQ", blob, off + 32)
+        else:
+            if off + 32 > len(blob):
+                break
+            p_type = _u32(blob, off, endian)
+            p_offset, p_vaddr = struct.unpack_from(endian + "II", blob, off + 4)
+            p_filesz, p_memsz = struct.unpack_from(endian + "II", blob, off + 16)
+            p_flags = _u32(blob, off + 24, endian)
+        if p_type != PT_LOAD:
+            continue
+        avail = min(p_filesz, max(0, len(blob) - p_offset))
+        if avail < p_filesz:
+            warnings.append(f"PT_LOAD {i}: file size truncated to 0x{avail:x}")
+        sections.append(Section(
+            name=f"LOAD{i}", va=p_vaddr, vsize=p_memsz, raw_off=p_offset,
+            raw_size=avail, data=blob[p_offset:p_offset + avail],
+            executable=bool(p_flags & PF_X), writable=bool(p_flags & PF_W),
+        ))
+    if not sections:
+        raise BadImage("no PT_LOAD segments found")
+    return sections
+
+
+def _elf_symbols(blob: bytes, raw: List[tuple], bits: int, endian: str,
+                 warnings: List[str]) -> Dict[int, List[Tuple[str, int, int, int, int]]]:
+    """Parse every symbol table into rows of (name, value, size, info, shndx)."""
+    tables: Dict[int, List[Tuple[str, int, int, int, int]]] = {}
+    for idx, rs in enumerate(raw):
+        sh_type, sh_offset, sh_size, sh_link, sh_entsize = rs[1], rs[4], rs[5], rs[6], rs[8]
+        if sh_type not in (SHT_SYMTAB, SHT_DYNSYM):
+            continue
+        if not (0 <= sh_link < len(raw)):
+            warnings.append(f"symbol table {idx}: bogus string-table link")
+            continue
+        str_off, str_size = raw[sh_link][4], raw[sh_link][5]
+        strtab = blob[str_off:str_off + str_size] if str_off < len(blob) else b""
+        ent = sh_entsize or (24 if bits == 64 else 16)
+        if ent < (24 if bits == 64 else 16):
+            ent = 24 if bits == 64 else 16
+        rows: List[Tuple[str, int, int, int, int]] = []
+        count = min(sh_size // ent, MAX_TABLE_ROWS) if ent else 0
+        for j in range(count):
+            off = sh_offset + j * ent
+            if off + ent > len(blob):
+                break
+            if bits == 64:
+                st_name, st_info, _other, st_shndx, st_value, st_size = struct.unpack_from(
+                    endian + "IBBHQQ", blob, off)
+            else:
+                st_name, st_value, st_size, st_info, _other, st_shndx = struct.unpack_from(
+                    endian + "IIIBBH", blob, off)
+            rows.append((_cstr(strtab, st_name), st_value, st_size, st_info, st_shndx))
+        tables[idx] = rows
+    return tables
+
+
+def _elf_relocations(blob: bytes, raw: List[tuple],
+                     tables: Dict[int, List[Tuple[str, int, int, int, int]]],
+                     bits: int, endian: str, imports: Dict[int, Import],
+                     relocs: Dict[int, int], warnings: List[str]) -> None:
+    """Map GOT slots to imported names and record everything else."""
+    for rs in raw:
+        sh_type, sh_offset, sh_size = rs[1], rs[4], rs[5]
+        sh_link, sh_entsize = rs[6], rs[8]
+        if sh_type not in (SHT_RELA, SHT_REL):
+            continue
+        rows = tables.get(sh_link, [])
+        default = (24 if sh_type == SHT_RELA else 16) if bits == 64 else (
+            12 if sh_type == SHT_RELA else 8)
+        ent = sh_entsize or default
+        if ent < default:
+            ent = default
+        count = min(sh_size // ent, MAX_TABLE_ROWS) if ent else 0
+        for j in range(count):
+            off = sh_offset + j * ent
+            if off + ent > len(blob):
+                break
+            if bits == 64:
+                r_offset, r_info = struct.unpack_from(endian + "QQ", blob, off)
+                r_type, r_sym = r_info & 0xFFFFFFFF, r_info >> 32
+            else:
+                r_offset, r_info = struct.unpack_from(endian + "II", blob, off)
+                r_type, r_sym = r_info & 0xFF, r_info >> 8
+            name = rows[r_sym][0] if 0 <= r_sym < len(rows) else ""
+            if r_type in (6, 7) and name:
+                imports[r_offset] = Import(addr=r_offset, name=name)
+            else:
+                relocs[r_offset] = r_type
+
+
+def _elf_plt(image: Image) -> None:
+    """Name the PLT stubs by the GOT slot each one jumps through."""
+    for sec in image.sections:
+        if not sec.name.startswith(".plt"):
+            continue
+        data = sec.data
+        for base in range(0, max(0, len(data) - 6), 16):
+            start = -1
+            if data[base:base + 2] == b"\xff\x25":
+                start = base
+            elif data[base + 4:base + 6] == b"\xff\x25":
+                start = base + 4
+            elif data[base + 4:base + 6] == b"\xf2\xff" and data[base + 6:base + 7] == b"\x25":
+                start = base + 5
+            if start < 0 or start + 6 > len(data):
+                continue
+            disp = struct.unpack_from("<i", data, start + 2)[0]
+            target = sec.va + start + 6 + disp
+            imp = image.imports.get(target)
+            if imp:
+                image.symbols.setdefault(sec.va + base, imp.name)
 
 
 def _load_elf(path: str) -> Image:
-    """Parse an ELF image by hand, so this path needs no dependency."""
+    """Parse an ELF image by hand: headers, symbols, relocations, PLT stubs."""
     with open(path, "rb") as f:
         blob = f.read()
 
-    if blob[:4] != b"\x7fELF":
-        raise ValueError("not an ELF file")
-    ei_class = blob[4]
-    ei_data = blob[5]
+    if len(blob) < 0x34 or blob[:4] != b"\x7fELF":
+        raise BadImage("not an ELF file")
+    ei_class, ei_data = blob[4], blob[5]
     bits = 64 if ei_class == 2 else 32
     endian = "<" if ei_data == 1 else ">"
+    if bits == 64 and len(blob) < 0x40:
+        raise BadImage("ELF header truncated")
+
+    e_type = _u16(blob, 0x10, endian)
+    e_machine = _u16(blob, 0x12, endian)
+    arch = {0x3E: "x64", 0x03: "x86", 0xB7: "arm64", 0x28: "arm"}.get(
+        e_machine, f"m{e_machine}")
 
     if bits == 64:
-        e_entry, e_phoff, e_shoff = struct.unpack_from(endian + "QQQ", blob, 0x18)
-        (e_machine,) = struct.unpack_from(endian + "H", blob, 0x12)
-        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", blob, 0x3A)
+        e_entry = _u64(blob, 0x18, endian)
+        e_phoff = _u64(blob, 0x20, endian)
+        e_shoff = _u64(blob, 0x28, endian)
+        e_phentsize = _u16(blob, 0x36, endian)
+        e_phnum = _u16(blob, 0x38, endian)
+        e_shentsize = _u16(blob, 0x3A, endian)
+        e_shnum = _u16(blob, 0x3C, endian)
+        e_shstrndx = _u16(blob, 0x3E, endian)
     else:
-        (e_entry,) = struct.unpack_from(endian + "I", blob, 0x18)
-        e_phoff, e_shoff = struct.unpack_from(endian + "II", blob, 0x1C)
-        (e_machine,) = struct.unpack_from(endian + "H", blob, 0x12)
-        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", blob, 0x2E)
+        e_entry = _u32(blob, 0x18, endian)
+        e_phoff = _u32(blob, 0x1C, endian)
+        e_shoff = _u32(blob, 0x20, endian)
+        e_phentsize = _u16(blob, 0x2A, endian)
+        e_phnum = _u16(blob, 0x2C, endian)
+        e_shentsize = _u16(blob, 0x2E, endian)
+        e_shnum = _u16(blob, 0x30, endian)
+        e_shstrndx = _u16(blob, 0x32, endian)
 
-    arch = {0x3E: "x64", 0x03: "x86", 0xB7: "arm64", 0x28: "arm"}.get(e_machine, f"m{e_machine}")
-
-    raw_sections: List[Tuple[int, int, int, int, int, int, int]] = []
-    for i in range(e_shnum):
-        off = e_shoff + i * e_shentsize
-        if bits == 64:
-            sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(
-                endian + "IIQQQQ", blob, off
-            )
-            sh_link, sh_info = struct.unpack_from(endian + "II", blob, off + 0x28)
-        else:
-            sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size = struct.unpack_from(
-                endian + "IIIIII", blob, off
-            )
-            sh_link, sh_info = struct.unpack_from(endian + "II", blob, off + 0x18)
-        raw_sections.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link))
+    warnings: List[str] = []
+    raw: List[tuple] = []
+    if e_shoff and e_shnum and e_shoff < len(blob):
+        count = min(e_shnum, 4096)
+        entsize = e_shentsize or (64 if bits == 64 else 40)
+        for i in range(count):
+            off = e_shoff + i * entsize
+            if bits == 64:
+                if off + 64 > len(blob):
+                    warnings.append(f"section header {i} is truncated")
+                    break
+                sh_name, sh_type, sh_flags = struct.unpack_from(endian + "IIQ", blob, off)
+                sh_addr, sh_offset, sh_size = struct.unpack_from(endian + "QQQ", blob, off + 16)
+                sh_link, sh_info, sh_entsize = struct.unpack_from(endian + "IIQ", blob, off + 40)
+            else:
+                if off + 40 > len(blob):
+                    warnings.append(f"section header {i} is truncated")
+                    break
+                sh_name, sh_type, sh_flags = struct.unpack_from(endian + "III", blob, off)
+                sh_addr, sh_offset, sh_size = struct.unpack_from(endian + "III", blob, off + 12)
+                sh_link, sh_info, sh_entsize = struct.unpack_from(endian + "IIQ", blob, off + 24)
+            raw.append((sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+                        sh_link, sh_info, sh_entsize))
 
     shstr = b""
-    if 0 <= e_shstrndx < len(raw_sections):
-        off, size = raw_sections[e_shstrndx][4], raw_sections[e_shstrndx][5]
-        shstr = blob[off:off + size]
-
-    def sh_name_str(offset: int) -> str:
-        """Resolve a section-name offset through the string table."""
-        if not shstr or offset >= len(shstr):
-            return ""
-        end = shstr.find(b"\x00", offset)
-        return shstr[offset:end if end != -1 else len(shstr)].decode("utf-8", "replace")
+    if raw and 0 <= e_shstrndx < len(raw):
+        off, size = raw[e_shstrndx][4], raw[e_shstrndx][5]
+        shstr = blob[off:off + size] if off < len(blob) else b""
 
     sections: List[Section] = []
-    for i, (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link) in \
-            enumerate(raw_sections):
-        if sh_type == 8:
-            data = b""
-        else:
-            data = blob[sh_offset:sh_offset + sh_size]
-        sections.append(
-            Section(
-                name=sh_name_str(sh_name) or f"sec_{i}",
-                va=sh_addr, vsize=sh_size,
-                raw_off=sh_offset, raw_size=sh_size,
-                data=data,
-                executable=bool(sh_flags & SHF_EXECINSTR),
-                writable=bool(sh_flags & 0x1),
-            )
-        )
+    if raw:
+        sections = _elf_sections_from_shdr(blob, raw, bits, shstr, warnings)
+    if not sections:
+        if raw:
+            warnings.append("no allocatable sections, falling back to program headers")
+        sections = _elf_sections_from_phdr(blob, endian, bits, e_phoff,
+                                           e_phentsize or (56 if bits == 64 else 32),
+                                           e_phnum, warnings)
+        loader = "elf-phdr"
+    else:
+        loader = "elf-shdr"
 
+    tables = _elf_symbols(blob, raw, bits, endian, warnings)
     symbols: Dict[int, str] = {}
-    for sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link in raw_sections:
-        if sh_type not in (SHT_SYMTAB, SHT_DYNSYM):
-            continue
-        if not (0 <= sh_link < len(raw_sections)):
-            continue
-        strtab_off, strtab_size = raw_sections[sh_link][4], raw_sections[sh_link][5]
-        strtab = blob[strtab_off:strtab_off + strtab_size]
-        ent = 24 if bits == 64 else 16
-        for j in range(0, sh_size - ent + 1, ent):
-            if bits == 64:
-                st_name, st_info, _st_other, _shndx, st_value, st_size = struct.unpack_from(
-                    endian + "IBBHQQ", blob, sh_offset + j
-                )
-            else:
-                st_name, st_value, st_size, st_info = struct.unpack_from(
-                    endian + "IIIB", blob, sh_offset + j
-                )
-            stype = st_info & 0xF
-            if stype != STT_FUNC or st_value == 0:
+    exports: Dict[int, str] = {}
+    sizes: Dict[int, int] = {}
+    for rows in tables.values():
+        for name, value, size, info, shndx in rows:
+            if (info & 0xF) != STT_FUNC or not value or shndx == 0:
                 continue
-            if st_name < len(strtab):
-                nm = strtab[st_name:strtab.find(b"\x00", st_name)].decode("utf-8", "replace")
-                if nm:
-                    symbols[st_value] = nm
+            label = name or f"sub_{value:x}"
+            symbols.setdefault(value, label)
+            if size:
+                sizes.setdefault(value, size)
+            if (info >> 4) in (STB_GLOBAL, STB_WEAK):
+                exports.setdefault(value, label)
 
-    is_pie = abs(e_entry) < 0x10000
-    return Image(
-        path=path, fmt="ELF", bits=bits, arch=arch,
-        image_base=0, entry=e_entry, sections=sections,
-        symbols=symbols, imports={}, exports={},
-        is_dll=(e_entry == 0), subsystem="PIE" if is_pie else "",
+    image = Image(
+        path=path, fmt="ELF", bits=bits, arch=arch, image_base=0,
+        entry=e_entry, sections=sections, symbols=symbols, exports=exports,
+        is_dll=(e_type == ET_DYN), subsystem="PIE" if e_type == ET_DYN and e_entry else "",
+        symbol_sizes=sizes, warnings=warnings, loader=loader,
     )
+    _elf_relocations(blob, raw, tables, bits, endian, image.imports,
+                     image.relocs, warnings)
+    _elf_plt(image)
+    return image
 
 
 def _load_raw(path: str, base: int = 0x1000, bits: int = 64, arch: str = "x64") -> Image:
@@ -315,15 +813,7 @@ def _load_raw(path: str, base: int = 0x1000, bits: int = 64, arch: str = "x64") 
     sec = Section(name=".raw", va=base, vsize=len(blob), raw_off=0,
                   raw_size=len(blob), data=blob, executable=True)
     return Image(path=path, fmt="RAW", bits=bits, arch=arch,
-                 image_base=base, entry=base, sections=[sec])
-
-
-UNSUPPORTED_FORMAT = ("Error: Unsupported file format. binrestore only supports "
-                      "PE, ELF, and Raw binaries.")
-
-
-class UnsupportedFormat(ValueError):
-    """Raised when the header matches neither PE nor ELF in auto mode."""
+                 image_base=base, entry=base, sections=[sec], loader="raw")
 
 
 def load(path: str, mode: str = "auto", base: int = 0x1000,

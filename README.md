@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.2.0a1. Research code, not a product.
+> Status: preview build 0.3.0. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -126,6 +126,26 @@ Error: Unsupported file format. binrestore only supports PE, ELF, and Raw binari
 
 Raw binaries still work, but only when you say so: `--mode raw`.
 
+### Damaged images
+
+A broken header does not end the run. The loader degrades in steps and reports
+what it lost, so a salvaged image never passes for a clean one:
+
+```
+[Warning] loader: .text: raw size 0x99999 clamped to 0x200
+[Warning] loader: header fallback: pefile found no sections
+```
+
+`info` prints which loader handled the file (`pefile`, `pe-manual`, `pe-flat`,
+`elf-shdr`, `elf-phdr`, `raw`) next to the usual summary:
+
+- `pe-manual` — the section table was unreadable or empty; the 40-byte entries
+  were parsed by hand, missing files were zero-filled up to the limit.
+- `pe-flat` — the NT header itself is unusable; the whole file is mapped as one
+  executable blob at its base address.
+- `elf-phdr` — section headers were stripped, so `PT_LOAD` segments become the
+  sections and the symbol tables are gone.
+
 ### Typical session
 
 ```bash
@@ -239,6 +259,14 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   is rendered with the adjusted start pointer instead of a silent forward `memcpy`.
 - Always valid C: when a construct cannot be structured it degrades to
   `label` + `goto` rather than inventing a branch that is not there.
+- Damaged PE headers: section entries are parsed by hand when `pefile` gives up,
+  oversized `SizeOfRawData` is clamped to the file, an empty section table still
+  yields a usable image, and a header that cannot be parsed at all falls back to
+  a flat mapping instead of an exception. Every degradation is a warning.
+- ELF tables: every `SHT_SYMTAB`/`SHT_DYNSYM` is parsed, functions get their
+  real names and sizes, `SHT_RELA`/`SHT_REL` entries with type 6/7 turn GOT slots
+  into imports, and each `.plt` stub is named after the slot it jumps through.
+  A stripped `.so` decompiles with `imp_puts(...)` instead of `sub_1360`.
 
 ### Packed SSE helper names
 
@@ -465,8 +493,10 @@ checked properly, which is more than a compile gate ever says.
   predecessors — the merge keeps agreed flag state, but a `jcc` whose flags came
   from a distant block still prints as a comment.
 - `scas`/`cmps` string compares stay as comments because their flags feed the next `jcc`.
-- Model jump-table `switch` (the MSVC relative-offset table form), SEH / C++
-  exception tables.
+- Model jump-table `switch` cases whose table base cannot be proven, SEH and
+  C++ exception tables, and TLS callbacks.
+- Recover ELF symbol names when the section headers were stripped; the
+  `PT_LOAD` fallback keeps the code addressable but not the names.
 - See through packers, OLLVM obfuscation or VMProtect virtualisation — unpack first.
 - Full ARM64 semantics (ARM64 currently gets basic disassembly only).
 - MSVC cannot build the output: the register bucket is `unsigned __int128`.
@@ -487,8 +517,10 @@ return one plausible functionally-equivalent form.
 file -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
 ```
 
-1. loader — PE via `pefile`, ELF hand-parsed (zero dependency), everything
-   normalised to virtual-address addressing.
+1. loader — PE via `pefile` with two hand-written fallbacks (manual section
+   table, flat mapping), ELF hand-parsed (zero dependency) including symbols,
+   relocations and PLT stubs; everything normalised to virtual addresses and
+   every degradation recorded as a warning.
 2. funcs — function discovery, strongest evidence first.
 3. cfg — block splitting, edges, dominator sets, back edges.
 4. lift — approximate SSA over registers; only memory writes emit statements;

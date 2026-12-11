@@ -24,7 +24,7 @@ from typing import List
 
 from . import __version__
 from .lift import UnmodeledInstruction
-from .loader import UnsupportedFormat
+from .loader import BadImage, UnsupportedFormat
 from .pipeline import Decompiler
 from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
 
@@ -50,6 +50,15 @@ def _hex(v: str) -> int:
     return int(v, 16) if v.lower().startswith("0x") else int(v)
 
 
+def _loader_warnings(image, limit: int = 8) -> None:
+    """Print loader degradations once, so a salvaged image never looks clean."""
+    warnings = image.warnings
+    for w in warnings[:limit]:
+        warn(f"loader: {w}")
+    if len(warnings) > limit:
+        warn(f"loader: ... {len(warnings) - limit} more degradations")
+
+
 def cmd_info(args) -> int:
     """Print sections, entry point, imports and exports."""
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
@@ -67,6 +76,7 @@ def cmd_funcs(args) -> int:
     """List the discovered functions with address, size and kind."""
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
+    _loader_warnings(d.image)
     fns = d.analyze()
     print(f"{len(fns)} functions found in {d.analyze_time:.2f}s\n")
     print(f"{'address':>16}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
@@ -120,6 +130,7 @@ def cmd_dec(args) -> int:
             return 2
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base), max_funcs=args.max_funcs)
+    _loader_warnings(d.image)
     fns = d.analyze()
 
     if args.all:
@@ -296,6 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
                "  binrestore dec   sample.exe --func main --asm\n",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--version", action="version", version=BANNER)
 
     def common(sp):
         """Arguments every sub-command shares: file, mode, base, bits, arch."""
@@ -394,6 +406,9 @@ def main(argv: List[str] | None = None) -> int:
     except UnsupportedFormat as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except BadImage as exc:
+        print(f"Error: damaged image header: {exc}", file=sys.stderr)
+        return 3
     except UnmodeledInstruction as exc:
         print(f"Error: Strict mode enabled. {exc}. Aborting.", file=sys.stderr)
         return 4

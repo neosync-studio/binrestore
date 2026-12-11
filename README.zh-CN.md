@@ -1,13 +1,13 @@
 # binrestore
 
-> 状态：预览版 0.2.0。这是研究代码，不是成品。
+> 状态：预览版 0.3.0。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
 1. 只管 x86-64 的 C 代码。Rust、C++、Go 的运行时语义（Result 判别位、panic 路径、虚表、RTTI）在这个工具看到之前就已经丢了，别指望还原出能跑的程序。
 2. 指令模型之外的东西——AVX、AVX-512、x87、MMX、异常处理、TLS——会变成一条注释加一个未知值。输出照样能编译，也照样是错的。
 3. 优化构建比调试构建还原得好。`-O0` 里那种跳到下一条指令的短路守卫目前会丢，反编译出来的条件可能看着干净，但算错。
-4. ELF 是二等公民：SysV 浮点参数不识别，`float`、`double` 形参会变成整数。
+4. ELF 的符号表、重定位、PLT 已经补上，但 SysV 浮点参数仍不识别，`float`、`double` 形参会变成整数。
 5. 可读性还没做完：goto 多、表达式重复、没有结构体、数组、指针类型。能保证的是位精确，不是好看。
 
 不提供任何担保。要依赖某段输出，就把它编回去和原版做行为对比，`binrestore differ` 就是干这个的。
@@ -111,6 +111,21 @@ Error: Unsupported file format. binrestore only supports PE, ELF, and Raw binari
 
 裸二进制仍然能用，但必须自己说明：`--mode raw`。
 
+### 坏镜像
+
+头被改坏的镜像不会让整次运行失败。加载器按级降级，并把自己丢了什么报到 stderr，救回来的镜像不会假装干净：
+
+```
+[Warning] loader: .text: raw size 0x99999 clamped to 0x200
+[Warning] loader: header fallback: pefile found no sections
+```
+
+`info` 会打印实际处理这个文件的加载器（`pefile`、`pe-manual`、`pe-flat`、`elf-shdr`、`elf-phdr`、`raw`）：
+
+- `pe-manual` — 节表读不出来或为空，按 40 字节结构手写解析，缺失的文件内容按上限零填充。
+- `pe-flat` — NT 头本身就不可用，整个文件按基址映射成一块可执行区段。
+- `elf-phdr` — 节头被剥掉，改用 `PT_LOAD` 段建区段；此时符号表也一并丢失。
+
 典型用法：
 
 ```bash
@@ -142,6 +157,8 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   也照样认得出来；最后一次标量写落在 `xmm0` 而不是 `rax` 的函数，返回类型是
   `float`/`double`，`return *(float*)&xmm0;`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
+- 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。
+- ELF 符号链路：所有 `SHT_SYMTAB`/`SHT_DYNSYM` 都解析，函数拿到真实名字和大小；`SHT_RELA`/`SHT_REL` 里 6/7 类型把 GOT 槽映射成导入；`.plt` 桩按它跳的 GOT 槽命名。剥符号的 `.so` 也能输出 `imp_puts(...)` 而不是 `sub_1360`。
 - 密集 `switch`：走跳转表的间接跳转会被跟到每个目标（clang 的表里是相对表基址的偏移，
   MSVC 的表里是相对模块基址的偏移，表另有位移），还原成以 case 下标为值的 `switch`，
   case 的函数体会被找回来而不是丢掉。
@@ -327,7 +344,8 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
   但从远处块来的 `jcc` 仍然只能输出注释。
 - `scas`/`cmps` 字符串比较：结果标志直接喂给后面的 `jcc`，目前保留成注释而不猜。
 - 类型恢复（参数仍是 `uint64_t`）。
-- 跳转表 `switch`、SEH / C++ 异常表。
+- 跳转表 `switch` 里表基址无法证明的情况、SEH / C++ 异常表、TLS 回调。
+- 节头被剥掉的 ELF 没有符号名：`PT_LOAD` 兜底保得住地址，保不住名字。
 - 加壳、OLLVM 混淆、VMProtect 虚拟化 —— 得先脱壳。
 - ARM64 语义（目前只有基础反汇编）。
 - MSVC 编不了生成的 C：寄存器桶用的是 `unsigned __int128`，MSVC 没有这个类型；请用
@@ -345,7 +363,8 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
 文件 -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
 ```
 
-1. loader — PE 用 `pefile`，ELF 手写解析（零依赖），统一按虚拟地址寻址。
+1. loader — PE 用 `pefile`，失败时两级手写兜底（手解析节表、整文件平铺）；ELF 手写解析（零依赖），
+   含符号表、重定位、PLT 桩；统一按虚拟地址寻址，每次降级都记一条警告。
 2. funcs — 函数发现，证据强的先用。
 3. cfg — 切块、连边、算支配集、找回边。
 4. lift — 寄存器近似 SSA；只有写内存才产生语句；`cmp`/`test` 变成待定条件，由后面的 `jcc` 消费。
