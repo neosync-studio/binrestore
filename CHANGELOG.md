@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-11
+
+### Added
+- `src/binrestore/abi.py`: register tables for Win64 (`rcx, rdx, r8, r9`,
+  `xmm0-3`) and SysV (`rdi, rsi, rdx, rcx, r8, r9`, `xmm0-7`), plus
+  `--abi {auto,win64,sysv}` on `dec` for blobs the container cannot classify.
+- ELF float arguments: an `xmm` register read before any write becomes a typed
+  parameter, so `double half(double x)` recovers as `double half(double a1)`
+  instead of an uninitialised `xmm0` local. Mixed `f(int, double)` recovers both
+  slots; a float that precedes an integer argument stays the documented limit.
+- Raw blobs vote per function: `rdi`/`rsi` read before a write means SysV,
+  everything else keeps the Windows default, and `--abi` overrides the vote.
+- `scripts/verify_abi.py` plus `samples/verify/abi_probe.c`: build the same
+  source for `x86_64-linux-gnu` and `x86_64-windows-gnu`, then check all eight
+  recovered signatures.
+
+### Fixed
+- `xor r, r` and `movq rsi, xmm0` no longer count as reads of their
+  destination. The old check advertised a cleared register as argument (a
+  three-instruction raw loop claimed four parameters) and missed real
+  writes spelled with a mnemonic outside `WRITES_FIRST`.
+
+### Known limitations
+- Only register arguments are recovered; the fifth Win64 argument and the
+  seventh SysV argument, which travel on the stack, still read as a stack slot.
+
 ## [0.3.1] - 2026-12-11
 
 ### Added
@@ -71,9 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Only x86-64 C-style binaries are supported.
 - AVX, x87, MMX, SEH/C++ EH, and TLS are not modeled.
 - No structural type recovery (structs, arrays, pointers are `uint64_t`).
-- SysV floating-point arguments (ELF) are not recognized.
+- SysV floating-point arguments (ELF) are not recognized (fixed in 0.3.2).
 - Generated code requires GCC/Clang (no MSVC support due to `__int128`).
 
+[0.3.2]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.3.2
 [0.3.1]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.3.1
 [0.3.0]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.3.0
 [0.2.0-preview.1]: https://github.com/Neosync-Studio/binrestore/releases/tag/v0.2.0-preview.1

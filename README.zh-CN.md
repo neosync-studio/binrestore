@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.1。这是研究代码，不是成品。
+> 状态：预览版 0.3.2。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -103,6 +103,12 @@ Error: Strict mode enabled. Unmodeled instruction 'vmovups' encountered at 0x180
 
 `--interactive` 默认关闭，脚本里永远不会弹提示：只有显式加上这个参数、且单个函数的未知指令达到十条以上，才会在打印该函数前问一次 `[y/N]`。
 
+参数寄存器按容器决定：PE 是 Win64（`rcx, rdx, r8, r9`），ELF 是 SysV（`rdi, rsi, rdx, rcx, r8, r9`）。裸二进制没有容器，就按函数里第一个“先读后写”的参数寄存器逐函数投票；不想让它猜，直接指定：
+
+```bash
+binrestore dec dump.bin --mode raw --abi sysv --func entry
+```
+
 文件头既不是 `MZ` 也不是 ELF 时，auto 模式直接拒绝：
 
 ```
@@ -158,6 +164,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   `float`/`double`，`return *(float*)&xmm0;`。
 - 死赋值不再输出：结构树上的逆向活跃分析会删掉后面没有任何语句读取的赋值，`rcx = a1; rcx = 0;` 只留一行，写过一次却没人用的局部变量也进不了伪代码。
 - 未定义循环边界会标注：`while`/`for` 的条件读了整个函数从没赋过值的变量时，循环上方会打印 `// [WARN] r_rdi ... never assigned in this function`，让断掉的定义到达关系可见，而不是被零初始化悄悄掩盖。
+- 参数按 ABI 识别而不是靠猜：SysV 的 `rdi`/`rsi`、Win64 的 `rcx`/`rdx`/`r8`/`r9` 只要先读后写就变成 `a1..aN`；ELF 的浮点参数是有类型的形参（`double half(double a1)`）；裸二进制逐函数判定，`--abi` 可以一锤定音。
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
 - 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。
@@ -370,7 +377,7 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
    含符号表、重定位、PLT 桩；统一按虚拟地址寻址，每次降级都记一条警告。
 2. funcs — 函数发现，证据强的先用。
 3. cfg — 切块、连边、算支配集、找回边。
-4. lift — 寄存器近似 SSA；只有写内存才产生语句；`cmp`/`test` 变成待定条件，由后面的 `jcc` 消费。
+4. lift — 寄存器近似 SSA；只有写内存才产生语句；`cmp`/`test` 变成待定条件，由后面的 `jcc` 消费；参数寄存器由容器的 ABI 决定（`.abi`），裸二进制则按函数里第一个先读后写的参数寄存器投票。
 5. structurize — 重建 `if` / `else` / `while`；两臂的汇合点取「双方都能到的第一个块」，
    最多试几个候选，证明不了就写成显式跳转 —— 宁可难看，不可猜错。
 6. opt — 结构树上的死赋值活跃分析 + 同宽强转折叠；取过地址的、喂给调用的值一律保留。
@@ -418,6 +425,7 @@ binrestore/
 │   ├── structurize.py     控制流结构化
 │   ├── diffexec.py        和原二进制做差分执行
 │   ├── naming.py          命名 + 可选 LLM
+│   ├── abi.py             Win64 / SysV 参数寄存器表
 │   ├── opt.py             死赋值清理与强转折叠
 │   ├── emit.py            IR → C
 │   ├── pipeline.py        串联
@@ -432,6 +440,7 @@ binrestore/
 ├── scripts/build_corpus.py 编译 scripts/diff_corpus.c 供 differ 用
 ├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
 ├── scripts/verify_recovery.py 编译 samples/verify，反编译并比对两侧
+├── scripts/verify_abi.py 同一份探针编成 ELF 和 PE，核对两侧签名
 ├── scripts/diff_corpus.c  差分执行用的 18 个整数函数
 ├── scripts/regen_examples.py 用系统二进制重写 examples/*.c
 ├── scripts/smoke.py       把每个子命令跑一遍

@@ -207,6 +207,18 @@ Known limit: `xor eax,eax` before `ret` makes return type `uint32_t` where the
 original was `void`. Return type now degrades to `void` when no `ret` carries a
 value, but no further type recovery is attempted.
 
+### Calling conventions
+
+Argument registers belong to the container, not to the instruction stream: PE is
+Win64 (`rcx, rdx, r8, r9` and `xmm0-3`), ELF is SysV (`rdi, rsi, rdx, rcx, r8,
+r9` and `xmm0-7`). A register becomes a parameter when the function reads it
+before writing it, so a scratch register that is cleared first never inflates a
+signature. Raw blobs have no container, so `abi.detect` votes per function:
+`rdi`/`rsi` read before any write means SysV, everything else keeps Win64, and
+`--abi` overrides the vote. SysV float slots are assigned in read order after the
+integer slots -- exact for all-float and `f(int, double)` signatures, and an
+approximation when a float precedes an integer argument.
+
 ### Flags
 
 Conditions are not consumed by the first `jcc`. The comparison lives until
@@ -760,7 +772,8 @@ dropped it -- so a phantom `uint8_t rdx = 0` made the test always true and the o
 tail element was never processed. A byte/word read now falls back to the argument
 itself when the register's first write in the function lies after the current
 instruction, printing `(uint8_t)a2 & 1`. The fallback only covers the Windows
-integer argument registers; SysV float arguments are still not recognised.
+integer argument registers at the time; 0.3.2 added SysV float argument slots,
+with the mixed-order limit described above.
 
 Verification compares bit patterns, not approximations: the decompiled text is
 compiled into a DLL and run against the original on 344 inputs -- count <= 0, one

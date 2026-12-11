@@ -56,8 +56,6 @@ WIDTH_OF_REG = {
     "r12d": 32, "r13d": 32, "r14d": 32, "r15d": 32,
 }
 
-ARG_REGS_X64 = ["RCX", "RDX", "R8", "R9"]
-ARG_REGS_X64_SYSV = ["RDI", "RSI", "RDX", "RCX", "R8", "R9"]
 RET_REG_X64 = "RAX"
 STACK_REG = "RSP"
 FRAME_REG = "RBP"

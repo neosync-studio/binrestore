@@ -38,13 +38,15 @@ class DecompiledFunction:
 
 class Decompiler:
     def __init__(self, path: str, mode: str = "auto", base: int = 0x1000,
-                 bits: int = 64, arch: str = "x64", max_funcs: int = 4000):
+                 bits: int = 64, arch: str = "x64", max_funcs: int = 4000,
+                 abi: str = "auto"):
         """Load the image and build the disassembler and function finder."""
         self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch)
         self.dis = Disassembler(self.image)
         self.finder = FunctionFinder(self.image, self.dis)
         self.functions: List[Function] = []
         self.max_funcs = max_funcs
+        self.abi = abi
         self.analyze_time = 0.0
 
     def analyze(self) -> List[Function]:
@@ -78,7 +80,7 @@ class Decompiler:
         cfg = CFG(self.image, self.dis)
         cfg.build(fn)
         lifted = Lifter(self.image, self.dis, self.image.bits,
-                        strict=strict).lift_function(fn, cfg)
+                        strict=strict, abi=self.abi).lift_function(fn, cfg)
         deadline = (time.monotonic() + timeout) if timeout else None
         body = Structurer(lifted, deadline=deadline).run()
         rename_locals(lifted, body)

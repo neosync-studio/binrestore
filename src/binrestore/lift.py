@@ -23,10 +23,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
+from .abi import SYSV, WIN64, detect, resolve
 from .cfg import Block, CFG
 from .disasm import (
-    ARG_REGS_X64, ARG_REGS_X64_SYSV, JCC_MNEMS, Disassembler, Insn, MemRef,
-    Operand, canon_reg,
+    JCC_MNEMS, Disassembler, Insn, MemRef, Operand, canon_reg,
 )
 from .funcs import Function
 from .ir import (
@@ -123,20 +123,22 @@ class LiftedFunction:
 
 class Lifter:
     def __init__(self, image: Image, dis: Disassembler, bits: int = 64,
-                 strict: bool = False):
-        """Bind the image and pick the calling convention from the file format."""
+                 strict: bool = False, abi: str = "auto"):
+        """Bind the image and remember which calling convention to assume."""
         self.image = image
         self.dis = dis
         self.bits = bits
         self.strict = strict
+        self.abi_choice = abi
         self.unmodeled: List[Tuple[int, str, str]] = []
-        self.callconv_sysv = image.fmt == "ELF"
+        self.abi = resolve(abi, image.fmt) or WIN64
 
     def lift_function(self, fn: Function, cfg: CFG) -> LiftedFunction:
         """Lift a whole function: find merge registers, then walk every block."""
         self.fn = fn
-        self.callconv_sysv = self.image.fmt == "ELF"
-        self._arg_regs = ARG_REGS_X64_SYSV if self.callconv_sysv else ARG_REGS_X64
+        fixed = resolve(self.abi_choice, self.image.fmt)
+        self.abi = fixed if fixed is not None else self._detect_abi()
+        self._arg_regs = list(self.abi.int_args)
         self.stackvars: Dict[str, Var] = {}
         self.globals: Dict[int, Global] = {}
         self.regvars: Dict[str, Var] = {}
@@ -354,17 +356,38 @@ class Lifter:
                     out.add(r)
         return out
 
-    def _reads_before_write(self, reg: str) -> bool:
-        """Does the function read `reg` before any instruction writes it?"""
-        for insn in self.fn.insns:
+    def _first_read_pos(self, reg: str) -> Optional[int]:
+        """Index of the instruction that first reads `reg` before writing it.
+
+        A mnemonic outside NON_WRITE_FIRST writes its first operand, which is
+        why `movq rsi, xmm0` must not count as a read of `rsi` even though
+        `movq` is missing from WRITES_FIRST.
+        """
+        for n, insn in enumerate(self.fn.insns):
             m = (insn.mnem or "").lower()
-            for i, op in enumerate(insn.ops):
+            ops = insn.ops
+            for i, op in enumerate(ops):
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
-                if i == 0 and (m in self.WRITES_FIRST or m.startswith("set")):
-                    return m in self.READ_MODIFY
-                return True
-        return False
+                if i == 0 and m not in self.NON_WRITE_FIRST:
+                    cleared = (m in ("xor", "sub") and len(ops) > 1
+                               and ops[1].kind == "reg"
+                               and canon_reg(ops[1].reg) == reg)
+                    if m in self.READ_MODIFY and not cleared:
+                        return n
+                    return None
+                return n
+        return None
+
+    def _reads_before_write(self, reg: str) -> bool:
+        """Does the function read `reg` before any instruction writes it?"""
+        return self._first_read_pos(reg) is not None
+
+    def _detect_abi(self):
+        """Vote on the convention when the container does not carry one."""
+        first = {r: self._first_read_pos(r)
+                 for r in set(WIN64.int_args) | set(SYSV.int_args)}
+        return detect(first)
 
     def _merge_regs(self, cfg: CFG) -> Set[str]:
         """Registers a merge point reads: those need a variable, not an expression.
@@ -2029,14 +2052,25 @@ class Lifter:
         return False
 
     def _xmm_arg_index(self, name: str) -> Optional[int]:
-        """Argument slot an SSE register stands for, or None when we cannot tell."""
-        if self.callconv_sysv:
+        """Argument slot an SSE register stands for, or None when we cannot tell.
+
+        Win64 assigns slots by position, so `xmm3` is the fourth argument even
+        when the earlier ones are integer. SysV keeps integer and SSE arguments
+        in separate sequences that share the final numbering, so the best a
+        single function can do is take the next free slot: correct for
+        `f(double)`, `f(int, double)` and any all-float signature, and the
+        documented limit for a float that precedes an integer argument.
+        """
+        if name not in self.abi.float_args:
             return None
-        num = name[3:]
-        if not num.isdigit():
-            return None
-        idx = int(num)
-        return idx if idx < 4 else None
+        if self.abi.name == "win64":
+            return self.abi.float_args.index(name)
+        int_used = [r for r in self.abi.int_args if self._reads_before_write(r)]
+        idx = len(int_used) + len(self.float_params)
+        used = set(self.params_used) | set(self.float_params)
+        while idx in used:
+            idx += 1
+        return idx
 
     def _float_param(self, idx: int, width: int) -> Var:
         """Seed a float/double argument that arrives in xmm<idx>."""

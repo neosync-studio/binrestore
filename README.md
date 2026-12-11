@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.1. Research code, not a product.
+> Status: preview build 0.3.2. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -117,6 +117,15 @@ Error: Strict mode enabled. Unmodeled instruction 'vmovups' encountered at 0x180
 `--interactive` is off by default and never prompts in a script: only when the flag
 is given and one function carries ten or more unmodeled instructions does it ask
 `[y/N]` before printing that function.
+
+Argument registers follow the container: PE is Win64 (`rcx, rdx, r8, r9`), ELF
+is SysV (`rdi, rsi, rdx, rcx, r8, r9`). A raw blob has no container, so each
+function votes from the first argument register it reads, and `--abi` settles
+the question outright:
+
+```bash
+binrestore dec dump.bin --mode raw --abi sysv --func entry
+```
 
 A header that is neither `MZ` nor ELF is refused in auto mode:
 
@@ -264,6 +273,10 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   variable the function never assigns, the line above the loop reads
   `// [WARN] r_rdi ... never assigned in this function`, so a broken reaching
   definition is visible instead of being masked by the zero initialiser.
+- Arguments follow the ABI, not a guess: SysV `rdi`/`rsi` and Win64
+  `rcx`/`rdx`/`r8`/`r9` become `a1..aN` when read before written, ELF float
+  arguments arrive as typed parameters (`double half(double a1)`), and raw
+  blobs are classified per function unless `--abi` says otherwise.
 - Import thunks carry the import's name: a stub whose body is
   `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
   import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.
@@ -534,7 +547,9 @@ file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> emit -
 2. funcs — function discovery, strongest evidence first.
 3. cfg — block splitting, edges, dominator sets, back edges.
 4. lift — approximate SSA over registers; only memory writes emit statements;
-   `cmp`/`test` become pending conditions consumed by the next `jcc`.
+   `cmp`/`test` become pending conditions consumed by the next `jcc`; argument
+   registers come from the container's ABI (`.abi`) or, for raw blobs, from a
+   per-function vote on which argument register is read first.
 5. structurize — rebuild `if` / `else` / `while`; the join of two arms is the
    first block both can reach, tried a few candidates deep before falling back to
    an explicit jump, because a shape it cannot prove is kept as `goto` rather
@@ -583,6 +598,7 @@ binrestore/
 │   ├── loader.py          PE / ELF / raw image loading
 │   ├── disasm.py          capstone wrapper, register canonicalisation
 │   ├── funcs.py           function discovery
+│   ├── abi.py             Win64 / SysV argument registers
 │   ├── cfg.py             basic blocks, dominators, loops
 │   ├── ir.py              expression / statement IR
 │   ├── lift.py            instruction -> IR (the core)
@@ -603,6 +619,7 @@ binrestore/
 ├── scripts/build_corpus.py  compile scripts/diff_corpus.c for `differ`
 ├── scripts/compile_gate.py  decompile + compile every function, report failures
 ├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
+├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

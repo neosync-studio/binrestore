@@ -130,7 +130,8 @@ def cmd_dec(args) -> int:
                   "(or OPENAI_API_KEY) and try again.", file=sys.stderr)
             return 2
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
-                   base=_hex(args.base), max_funcs=args.max_funcs)
+                   base=_hex(args.base), max_funcs=args.max_funcs,
+                   abi=getattr(args, "abi", "auto"))
     _loader_warnings(d.image)
     fns = d.analyze()
 
@@ -361,6 +362,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="ask before printing a function with many unmodeled instructions")
     sp.add_argument("--timeout", type=float, default=0.0,
                     help="seconds per function before structuring gives up (0 = no limit)")
+    sp.add_argument("--abi", default="auto", choices=["auto", "win64", "sysv"],
+                    help="calling convention for argument registers "
+                         "(auto: PE=win64, ELF=sysv, raw=detected)")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")
