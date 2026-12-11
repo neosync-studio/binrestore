@@ -161,6 +161,8 @@ class Lifter:
         self._stack_arg_offsets: Set[int] = set()
         self._stack_param_widths: Dict[int, int] = {}
         self._stack_note = ""
+        self._rsp_valid = True
+        self._insn_pos = 0
 
         lifted = self._pass(cfg)
         carried = self._loop_carried(cfg, lifted) | self._merge_regs(cfg)
@@ -264,6 +266,8 @@ class Lifter:
         self._stack_arg_offsets = set()
         self._stack_param_widths = {}
         self._stack_note = ""
+        self._rsp_valid = True
+        self._insn_pos = 0
         self.stackvars = {}
         self.xmm_params: Dict[str, Var] = {}
         self.fp_ret_width: Optional[int] = None
@@ -299,6 +303,8 @@ class Lifter:
             if prev is not None:
                 single = (blk.pred == [prev.id])
                 fallthrough = (prev.end == blk.start)
+                if not single or not fallthrough:
+                    self._rsp_valid = False
                 if not single:
                     keep = set(self._arg_regs) | set(self.materialize)
                     self.regs = {
@@ -398,6 +404,11 @@ class Lifter:
             m = (insn.mnem or "").lower()
             ops = insn.ops
             for i, op in enumerate(ops):
+                if op.kind == "mem" and op.mem is not None:
+                    mem = op.mem
+                    if ((mem.base and canon_reg(mem.base) == reg)
+                            or (mem.index and canon_reg(mem.index) == reg)):
+                        return n
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
                 if i == 0 and m not in self.NON_WRITE_FIRST:
@@ -646,6 +657,7 @@ class Lifter:
         subject: Optional[Expr] = None
         for idx, insn in enumerate(blk.insns):
             self._cur_addr = insn.addr
+            self._insn_pos += 1
             self._record_regs(insn, lb)
             m = self._mnem(insn)
             if table is not None and insn.addr == table.load_addr:
@@ -2223,6 +2235,8 @@ class Lifter:
         if mem is None:
             return None
         base = mem.base
+        if base in ("RBP", "EBP") and not self.uses_fp and mem.disp > 0:
+            self.uses_fp = True
 
         if base in ("RSP", "ESP") or (base in ("RBP", "EBP") and self.uses_fp):
             m = (insn.mnem or "").lower()
@@ -2266,13 +2280,13 @@ class Lifter:
                        is_read: Optional[bool] = None) -> Var:
         """Variable for a stack slot, promoted to an argument on first read.
 
-        Only a frame-pointer function is handled here: its incoming stack
-        arguments live at fixed positive offsets from `rbp`, above the saved
-        frame pointer and return address. A slot is promoted when the first
-        access is a read, matching the register rule; a slot written first is
-        a local or a parameter spill and stays a local. `rsp`-only leaf
-        functions are left for a later pass, where the frame base is less
-        certain.
+        An rbp frame has fixed positive offsets above the saved frame pointer
+        and return address. A leaf function without rbp instead uses the
+        entry-relative `rsp_rel` to recover the same slots, but only while the
+        instruction stream is linear and still inside the argument window. In
+        both cases a slot is promoted when the first access is a read, matching
+        the register rule; a slot written first is a local or a parameter spill
+        and stays a local.
         """
         disp = mem.disp
         if mem.base in ("RBP", "EBP"):
@@ -2286,23 +2300,36 @@ class Lifter:
             self.stackvars[key] = var
         if is_read is not None:
             self._stack_access.setdefault(off, is_read)
-        if self._stack_access.get(off) is True and self._is_rbp_stack_arg(mem, off):
+        start = self._stack_arg_start(mem)
+        if (self._stack_access.get(off) is True and start is not None
+                and off >= start
+                and (off - start) % self.abi.stack_slot_size == 0):
             if self.abi.name == "win64":
-                slot = 4 + (off - self.abi.stack_arg_start_rbp) // self.abi.stack_slot_size
+                slot = 4 + (off - start) // self.abi.stack_slot_size
                 self._mark_stack_param(var, slot, width_bits)
             else:
                 self._stack_arg_offsets.add(off)
                 var.is_param = True
         return var
 
-    def _is_rbp_stack_arg(self, mem: MemRef, off: int) -> bool:
-        """Does `off` address an incoming stack argument in an rbp frame?"""
-        if mem.base not in ("RBP", "EBP") or not self.uses_fp:
-            return False
-        start = self.abi.stack_arg_start_rbp
-        if off < start:
-            return False
-        return (off - start) % self.abi.stack_slot_size == 0
+    def _stack_arg_start(self, mem: MemRef) -> Optional[int]:
+        """Offset of the first incoming stack slot for this memory base.
+
+        An rbp frame uses the fixed after-frame offset. An rsp-only leaf uses
+        the entry-relative `rsp_rel` and is accepted only in the first 16
+        instructions, where incoming arguments are actually read; a block
+        reached across a control-flow edge has no trustworthy rsp delta and is
+        rejected rather than guessed.
+        """
+        if mem.base in ("RBP", "EBP"):
+            if not self.uses_fp:
+                return None
+            return self.abi.stack_arg_start_rbp
+        if mem.base in ("RSP", "ESP"):
+            if self.uses_fp or not self._rsp_valid or self._insn_pos > 16:
+                return None
+            return self.abi.stack_arg_start_rsp
+        return None
 
     def _mark_stack_param(self, var: Var, slot: int, width_bits: int) -> None:
         """Name and register one incoming stack argument slot."""
@@ -2331,6 +2358,7 @@ class Lifter:
             self._mark_stack_param(var, base + k, var.width)
         self._stack_note = ("note: stack argument numbering is heuristic; "
                             "some register args may be unused")
+
     def _global(self, addr: int) -> Global:
         """Global expression for an address, created on first use."""
         g = self.globals.get(addr)

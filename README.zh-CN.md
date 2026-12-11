@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.4。这是研究代码，不是成品。
+> 状态：预览版 0.3.5。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -168,7 +168,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 死赋值不再输出：结构树上的逆向活跃分析会删掉后面没有任何语句读取的赋值，`rcx = a1; rcx = 0;` 只留一行，写过一次却没人用的局部变量也进不了伪代码。
 - 未定义循环边界会标注：`while`/`for` 的条件读了循环之前没有赋过值的变量时，循环上方会打印 `// [WARN] r_rdi ... never assigned before the loop`，让断掉的定义到达关系可见，而不是被零初始化悄悄掩盖；`do`/`while` 的条件在循环体之后才判断，循环体里的赋值算有效。
 - 参数按 ABI 识别而不是靠猜：SysV 的 `rdi`/`rsi`、Win64 的 `rcx`/`rdx`/`r8`/`r9` 只要先读后写就变成 `a1..aN`；ELF 的浮点参数是有类型的形参（`double half(double a1)`）；裸二进制按加权证据逐函数判定（参数寄存器读取 + Win64 的 home space、shadow space、栈实参偏移），`--abi` 可以一锤定音。SysV 混合签名按被调函数首次读取参数寄存器的顺序决定 `xmm0` 是 `a1` 还是 `a2`，所以 `f(int, double)` 和 `f(double, int)` 都不会错位；`--abi-debug` 会打印裸函数的投票明细。
-- 帧指针函数的栈传参会还原：Win64 从 `[rbp+0x30]` 起依次是 `a5`、`a6`…，SysV 从 `[rbp+0x10]` 起接在寄存器参数之后；只有首次访问是读取的槽位才会升级为参数，局部变量不会被误判，类型按访问宽度给 `uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`。SysV 会带一行启发式提示，`rsp` 叶子帧留到后续迭代。
+- 帧指针函数和无帧指针的叶子函数都会还原栈传参：Win64 从 `[rbp+0x30]` 起依次是 `a5`、`a6`…，SysV 从 `[rbp+0x10]` 起接在寄存器参数之后。`rsp` 叶子帧只在函数前 16 条指令、且入口/顺序执行链未被分支打断时参与判定；跨基本块读到的槽位宁可保留为局部变量，也不猜成参数。只有首次访问是读取的槽位才会升级为参数，局部变量不会被误判，类型按访问宽度给 `uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`。SysV 会带一行启发式提示。
 - 只接受 x86-64 容器：32 位 PE/ELF、ARM ELF 在加载阶段直接报 `only x86-64 binaries are supported`，不会拖到 x86-64 提升器里才出现无意义错误。
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
@@ -446,7 +446,8 @@ binrestore/
 ├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
 ├── scripts/verify_recovery.py 编译 samples/verify，反编译并比对两侧
 ├── scripts/verify_abi.py 同一份探针编成 ELF 和 PE，核对两侧签名
-├── scripts/verify_stack.py 核对 Win64/SysV 栈槽、宽度和局部变量
+├── scripts/verify_stack.py 核对 Win64/SysV 在 -O0/-O2 下的栈槽、宽度、
+│                            局部变量和叶子分支边界
 ├── scripts/diff_corpus.c  差分执行用的 18 个整数函数
 ├── scripts/regen_examples.py 用系统二进制重写 examples/*.c
 ├── scripts/smoke.py       把每个子命令跑一遍

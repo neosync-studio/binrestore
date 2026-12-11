@@ -1,7 +1,7 @@
 """
 Compile stack_probe.c for SysV and Win64 and check the recovered signatures.
 
-The checks separate three cases:
+The checks separate four cases:
 
     register-only   a function with four or fewer Win64 / six or fewer SysV
                     integer arguments must not grow a stack parameter
@@ -9,6 +9,10 @@ The checks separate three cases:
                     appear as a typed parameter at the right slot
     locals          a local frame must not be mistaken for an incoming
                     stack argument
+    leaf frames     the same source is compiled at -O0 (rbp frame) and at
+                    -O2 -fomit-frame-pointer (rsp-only leaf); signatures must
+                    agree, including a leaf with locals and a leaf with a
+                    branch
 
 Usage:
 
@@ -48,6 +52,8 @@ EXPECT = {
                       "uint64_t a4, uint64_t a5) {", False),
         "five_short": ("uint32_t five_short(uint64_t a1, uint64_t a2, uint64_t a3, "
                        "uint64_t a4, uint64_t a5) {", False),
+        "leaf_local": ("uint32_t leaf_local(uint64_t a1) {", False),
+        "leaf_branch": ("uint32_t leaf_branch(uint64_t a1) {", False),
     },
     "win64": {
         "five": ("uint32_t five(uint64_t a1, uint64_t a2, uint64_t a3, "
@@ -61,15 +67,17 @@ EXPECT = {
                       "uint64_t a4, uint8_t a5) {", False),
         "five_short": ("uint32_t five_short(uint64_t a1, uint64_t a2, uint64_t a3, "
                        "uint64_t a4, uint16_t a5) {", False),
+        "leaf_local": ("uint32_t leaf_local(uint64_t a1) {", False),
+        "leaf_branch": ("uint32_t leaf_branch(uint64_t a1) {", False),
     },
 }
 
 
-def build(triple: str, dest: Path) -> None:
-    """Compile the probe with zig cc, sanitizers off."""
+def build(triple: str, dest: Path, flags: list[str]) -> None:
+    """Compile the probe with zig cc and the requested optimisation flags."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "ziglang", "cc", "-target", triple,
-           "-O0", "-shared", "-fPIC", "-fno-sanitize=all",
+           *flags, "-shared", "-fPIC", "-fno-sanitize=all",
            "-o", str(dest), str(SRC)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
@@ -95,30 +103,35 @@ def main() -> int:
 
     rows = []
     fails = 0
+    builds = (
+        ("O0", ["-O0"]),
+        ("O2", ["-O2", "-fomit-frame-pointer", "-fno-inline"]),
+    )
     for abi, (triple, name) in TARGETS.items():
-        dest = work / "stack" / name
-        build(triple, dest)
-        dec = Decompiler(str(dest))
-        dec.analyze()
-        for func, (want, want_note) in EXPECT[abi].items():
-            hits = dec.find(func)
-            if not hits:
-                rows.append((abi, func, "<missing>", "FAIL"))
-                fails += 1
-                continue
-            code = dec.decompile(hits[0]).code
-            got = signature(code)
-            has_note = "stack argument numbering" in code
-            ok = got == want and has_note == want_note and "WARN" not in code
-            rows.append((abi, func, got, "PASS" if ok else "FAIL"))
-            if not ok:
-                fails += 1
-                if has_note != want_note:
-                    print(f"  note mismatch in {abi}/{func}: {has_note}")
+        for label, flags in builds:
+            dest = work / "stack" / f"{label}_{name}"
+            build(triple, dest, flags)
+            dec = Decompiler(str(dest))
+            dec.analyze()
+            for func, (want, want_note) in EXPECT[abi].items():
+                hits = dec.find(func)
+                if not hits:
+                    rows.append((f"{abi}-{label}", func, "<missing>", "FAIL"))
+                    fails += 1
+                    continue
+                code = dec.decompile(hits[0]).code
+                got = signature(code)
+                has_note = "stack argument numbering" in code
+                ok = got == want and has_note == want_note and "WARN" not in code
+                rows.append((f"{abi}-{label}", func, got, "PASS" if ok else "FAIL"))
+                if not ok:
+                    fails += 1
+                    if has_note != want_note:
+                        print(f"  note mismatch in {abi}-{label}/{func}: {has_note}")
 
-    print(f"{'abi':<7}{'function':<12}{'signature':<72}verdict")
+    print(f"{'abi':<11}{'function':<16}{'signature':<100}verdict")
     for abi, func, got, verdict in rows:
-        print(f"{abi:<7}{func:<12}{got:<72}{verdict}")
+        print(f"{abi:<11}{func:<16}{got:<100}{verdict}")
     print()
     if fails:
         print(f"{fails} of {len(rows)} stack-argument checks failed")

@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.4. Research code, not a product.
+> Status: preview build 0.3.5. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -288,13 +288,15 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   decides whether `xmm0` is `a1` or `a2`, so both `f(int, double)` and
   `f(double, int)` keep their parameter order; `--abi-debug` prints the vote
   breakdown when a raw function is classified wrongly.
-- Stack arguments are recovered for frame-pointer functions: Win64 reads
-  `[rbp+0x30]` and later slots as `a5`, `a6`, ...; SysV reads `[rbp+0x10]`
-  after the register arguments. A slot is promoted only when its first access
-  is a read, so locals stay locals, and the type follows the access width
-  (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`). SysV numbering is marked with a
-  one-line heuristic note, and `rsp`-only leaf frames are deliberately left for
-  a later pass.
+- Stack arguments are recovered for frame-pointer functions and for leaf
+  functions without a frame pointer: Win64 reads `[rbp+0x30]` and later slots
+  as `a5`, `a6`, ...; SysV reads `[rbp+0x10]` after the register arguments.
+  An `rsp`-only leaf is accepted only in its first 16 instructions and only
+  while the entry/fallthrough instruction stream is linear; a slot reached
+  across a branch is left as a local rather than guessed. A slot is promoted
+  only when its first access is a read, so locals stay locals, and the type
+  follows the access width (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`). SysV
+  numbering is marked with a one-line heuristic note.
 - Only x86-64 containers are accepted: a 32-bit PE/ELF, or an ARM ELF, is
   rejected at load time with `only x86-64 binaries are supported` instead of
   failing later inside the x86-64 lifter.
@@ -641,7 +643,8 @@ binrestore/
 ├── scripts/compile_gate.py  decompile + compile every function, report failures
 ├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
 ├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
-├── scripts/verify_stack.py  check Win64/SysV stack slots, widths and locals
+├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,
+│                            widths, locals and leaf branch boundaries
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

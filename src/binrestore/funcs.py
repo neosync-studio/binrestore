@@ -57,9 +57,18 @@ class FunctionFinder:
         self.claimed: Set[int] = set()
         self.functions: Dict[int, Function] = {}
         self._call_targets: Set[int] = set()
+        self._symbol_starts: Set[int] = set()
 
     def discover(self, max_funcs: int = 4000, heuristics: bool = True) -> List[Function]:
         """Run every discovery pass and return the functions in address order."""
+        self._symbol_starts = {
+            addr for addr in self.image.symbols
+            if self.image.is_executable(addr)
+        }
+        self._symbol_starts.update(
+            addr for addr in self.image.exports
+            if self.image.is_executable(addr)
+        )
         seeds = self._collect_seeds()
         for addr, name, kind in seeds:
             if len(self.functions) >= max_funcs:
@@ -115,6 +124,8 @@ class FunctionFinder:
         while worklist:
             addr = worklist.pop()
             while True:
+                if addr != start and addr in self._symbol_starts:
+                    break
                 if addr in self.claimed:
                     break
                 insn = self.dis.decode_one(addr)

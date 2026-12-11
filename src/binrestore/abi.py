@@ -28,6 +28,7 @@ class Abi:
     stack_arg_offset: int
     shadow_space: int
     stack_arg_start_rbp: int
+    stack_arg_start_rsp: int
     stack_slot_size: int = 8
 
     @property
@@ -41,14 +42,16 @@ WIN64 = Abi(name="win64",
             float_args=XMM_ARGS[:4],
             stack_arg_offset=0x28,
             shadow_space=0x20,
-            stack_arg_start_rbp=0x30)
+            stack_arg_start_rbp=0x30,
+            stack_arg_start_rsp=0x28)
 
 SYSV = Abi(name="sysv",
            int_args=("RDI", "RSI", "RDX", "RCX", "R8", "R9"),
            float_args=XMM_ARGS[:8],
            stack_arg_offset=0x08,
            shadow_space=0x00,
-           stack_arg_start_rbp=0x10)
+           stack_arg_start_rbp=0x10,
+           stack_arg_start_rsp=0x08)
 
 CHOICES = ("auto", "win64", "sysv")
 

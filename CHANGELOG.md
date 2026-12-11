@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.5] - 2026-12-11
+
+### Added
+- Stack arguments in `rsp`-only leaf functions. A function without an `rbp`
+  frame now uses the entry-relative `rsp_rel` plus the memory displacement to
+  recover incoming slots: Win64 starts at `0x28` (return address plus 32-byte
+  shadow space), SysV at `0x08` (return address only). The existing
+  first-read promotion, `stk:N` namespace and width-based types are reused.
+- `Abi.stack_arg_start_rsp` keeps the `rsp` layout next to the `rbp` constants.
+- The `rsp` path only trusts the first 16 instructions and only while the
+  instruction stream is entry/fallthrough linear. A block reached across a
+  branch, a non-zero unknown frame delta, or a missing `rsp_rel` leaves the
+  slot as a local instead of guessing.
+- `scripts/verify_stack.py` now compiles the probe twice per ABI: `-O0`
+  (rbp frame) and `-O2 -fomit-frame-pointer -fno-inline` (rsp-only leaf), and
+  requires identical signatures. New `leaf_local` and `leaf_branch` cases pin
+  the local-variable and multi-block false-positive boundaries; 32 checks.
+
+### Fixed
+- Parameter detection now counts a register used only as a memory base or
+  index as a read. An optimized leaf such as `lea rax, [rdi*2+2]` previously
+  lost its `rdi` argument because the register never appeared as a standalone
+  operand.
+- Function discovery stops at a known symbol start instead of decoding a cold
+  block into the next function. A stack-protector `call __stack_chk_fail`
+  after `ret` could make the preceding symbol own its neighbour and hide the
+  neighbour from `funcs`/`dec`.
+
+### Known limitations
+- `rsp` stack arguments are recovered only for linear entry blocks and only in
+  the first 16 instructions. A leaf that reads a stack argument after a branch
+  deliberately keeps it as a local slot.
+- Stack `double`, structure-by-value and arguments wider than eight bytes are
+  still left as raw stack slots.
+- SysV numbering starts after the recovered register arguments; unused
+  argument registers can shift the visible `aN` names, as the note says.
+
 ## [0.3.4] - 2026-12-11
 
 ### Added

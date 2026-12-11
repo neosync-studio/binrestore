@@ -66,6 +66,8 @@ Two guards keep a single function from swallowing the whole image:
 
 - a `jmp` further than a threshold is treated as a tail call, not a fall-through
   jump, so it does not extend the body;
+- walking stops when it reaches another known symbol start, so a cold block
+  placed after `ret` cannot decode into and hide the next function;
 - a hard cap of 3000 instructions per function.
 
 Known limit: indirect calls (`call rax`) and jump-table targets are not followed,
@@ -233,9 +235,20 @@ positive `rbp` offsets. Win64 starts at `rbp+0x30` (saved `rbp`, return address,
 32-byte shadow space), so the first stack slot is always `a5`; SysV starts at
 `rbp+0x10` and continues after the recovered register arguments. A slot is
 promoted only when its first access reads it, which keeps locals and spills
-out, and the emitted type follows the access width. `rsp`-only leaf frames are
-left alone for now: their incoming offset depends on the frame delta, and a
-wrong promotion would be worse than a missed one.
+out, and the emitted type follows the access width.
+
+A leaf function built with `-fomit-frame-pointer` has no `rbp` base, so the
+lifter uses the same entry-relative rule as the ABI vote: `rsp_rel + disp` is
+the slot's offset from the stack pointer on entry. Win64 starts at `0x28`
+(return address plus 32-byte shadow space), SysV at `0x08` (return address
+only); the first-read promotion, `stk:N` namespace and width-based typing are
+shared with the `rbp` path. The path is deliberately narrow: it only trusts the first 16
+instructions and only while the instruction stream is entry/fallthrough
+linear. A block reached across a branch, a missing `rsp_rel`, or a non-zero
+unknown frame delta leaves the slot as a local. A wrong promotion is worse
+than a missed one. `lea rax, [rdi*2+2]` also counts as a read of `rdi` for
+parameter detection, so optimized leaves do not lose an argument that is only
+used as a memory index.
 
 ### Flags
 
