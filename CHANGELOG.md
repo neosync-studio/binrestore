@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0mt11] - 2026-12-12
+
+Measurement-times build 11. The public tag is `v0.3.0mt11`; the Python
+distribution uses the PEP 440 local version `0.3.0+mt11`.
+
+### Fixed
+- Switch case inlining now keeps the jump to the join block. A case body can no
+  longer fall through into the default block when the join label is not directly
+  after the switch.
+- Unsigned range guards lowered from `sub` followed by `ja/jae/jb/jbe` are
+  reconstructed from the value before the subtraction. Inputs below a non-zero
+  case base no longer take the default branch by accident.
+- Dead-store pruning is conservative in functions containing goto labels. A
+  value written on one branch and read after a merge is no longer removed just
+  because another predecessor looked like a kill.
+- Floating-point loads from global constants are emitted as bit
+  reinterpretation (`*(float*)&g_...`) instead of integer-to-float conversion.
+
+### Added
+- `samples/stress/switch_stress.c` contains 20 adversarial case bodies:
+  shadowed locals, fall-through chains, mixed return/goto, and floating-point or
+  SSE statements.
+- Regression coverage was extended through the existing verifiers: ABI 10,
+  data-xref 8, demangle 11, display-globals 9, language 5, recovery 12, stack
+  48, switch 12; selftest 37 and portable smoke 10.
+
+### Compatibility
+- Fall-through, multi-block case bodies, nested switches, and cases referenced
+  by external gotos still fall back to `goto`/`Switch` output.
+- `sse_case_1` still reports 36 unmodeled instructions. The five floating/SSE
+  functions passed 35 sampled inputs each; that is not proof of full SSE
+  coverage.
+- The notepad baseline was refreshed after the fixes: 117 of 293 hashes changed,
+  and the changes restore previously dropped stores or correct unsigned guards.
+
 ## [0.3.12] - 2026-12-12
 
 ### Added
@@ -19,7 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The existing `-O0` dense sample still keeps `goto` case bodies: each case
   spans several basic blocks, so the single-block rule deliberately declines
   the whole switch. `dense_switch` continues to exercise the un-inlined path.
-- notepad's 293-file C baseline is unchanged; no baseline refresh needed.
+- notepad's 293-file C baseline was unchanged in this build; the later
+  0.3.0mt11 fixes required a refresh.
 
 ## [0.3.11] - 2026-12-12
 

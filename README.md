@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.12. Research code, not a product.
+> Status: preview build v0.3.0mt11 (measurement times 11). Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -62,7 +62,7 @@ both mistakes.
 Requires Python 3.10+.
 
 ```powershell
-git clone https://github.com/<you>/binrestore.git
+git clone https://github.com/Neosync-Studio/binrestore.git
 cd binrestore
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```

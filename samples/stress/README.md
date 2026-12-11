@@ -9,6 +9,8 @@
 
 Build with sanitizers off so the decompiler sees the source operations rather than UBSan calls:
 
-    python -m ziglang cc -shared -O0 -g0 -fno-sanitize=all -fno-stack-protector -mno-avx -mno-avx2 -msse2 switch_stress.c -o switch_stress.dll
+```powershell
+python -m ziglang cc -shared -O0 -g0 -fno-sanitize=all -fno-stack-protector -mno-avx -mno-avx2 -msse2 switch_stress.c -o switch_stress.dll
+```
 
 The integer cases are intended for `binrestore differ`; the five floating/SSE cases need a ctypes harness because the differential screener rejects vector registers.
