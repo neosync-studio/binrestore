@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.12] - 2026-12-12
+
+### Added
+- The structurer now inlines a switch case when every case target is one basic
+  block, all non-return targets converge on one join block, no case falls
+  through, and the target is not referenced by another goto. The existing
+  `Switch` node and its case values are reused; no CFG or lift change.
+- `samples/verify/single_block_switch.c` covers dense single-block stores,
+  non-zero case bases and calls. `verify_switch` is now 12 checks.
+
+### Compatibility
+- The existing `-O0` dense sample still keeps `goto` case bodies: each case
+  spans several basic blocks, so the single-block rule deliberately declines
+  the whole switch. `dense_switch` continues to exercise the un-inlined path.
+- notepad's 293-file C baseline is unchanged; no baseline refresh needed.
+
 ## [0.3.11] - 2026-12-12
 
 ### Added

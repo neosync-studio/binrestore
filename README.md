@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.11. Research code, not a product.
+> Status: preview build 0.3.12. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -675,7 +675,8 @@ binrestore/
 │                            widths, locals, leaf branches and float slots
 ├── scripts/verify_switch.py compile dense switches at -O0 and require
 │                            structured Switch nodes with cases 0 through 9;
-│                            sparse cases and read-only data tables stay if/load
+│                            sparse cases and read-only data tables stay if/load;
+│                            single-block cases are inlined with break
 ├── scripts/verify_display_globals.py  check read-only string names and
 │                            globals-file declaration consistency
 ├── scripts/verify_data_xref.py  check direct global reads/writes, CLI

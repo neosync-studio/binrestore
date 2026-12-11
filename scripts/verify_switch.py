@@ -21,10 +21,12 @@ from binrestore.pipeline import Decompiler
 SOURCE = ROOT / "samples" / "verify" / "dense_switch.c"
 OFFSET_SOURCE = ROOT / "samples" / "verify" / "dense_switch_offset.c"
 NEGATIVE_SOURCE = ROOT / "samples" / "verify" / "switch_negatives.c"
+SINGLE_SOURCE = ROOT / "samples" / "verify" / "single_block_switch.c"
 OUT = ROOT / "out" / "verify" / "switch"
 TARGET = OUT / "dense_switch_o0.dll"
 OFFSET_TARGET = OUT / "dense_switch_offset_o0.dll"
 NEGATIVE_TARGET = OUT / "switch_negatives_o0.dll"
+SINGLE_TARGET = OUT / "single_block_switch_o0.dll"
 
 
 def build(source: Path, target: Path) -> None:
@@ -55,10 +57,14 @@ def main() -> int:
     build(SOURCE, TARGET)
     build(OFFSET_SOURCE, OFFSET_TARGET)
     build(NEGATIVE_SOURCE, NEGATIVE_TARGET)
+    build(SINGLE_SOURCE, SINGLE_TARGET)
     code = cases(TARGET, "dense_pick")
     offset_code = cases(OFFSET_TARGET, "offset_pick")
     sparse_code = cases(NEGATIVE_TARGET, "sparse_pick")
     data_code = cases(NEGATIVE_TARGET, "data_pick")
+    single_code = cases(SINGLE_TARGET, "single_block_pick")
+    offset_single = cases(SINGLE_TARGET, "offset_single_block_pick")
+    call_single = cases(SINGLE_TARGET, "call_single_block_pick")
     checks = [
         ("switch present", "switch (" in code),
         ("case 0", "case 0x0:" in code),
@@ -68,6 +74,13 @@ def main() -> int:
         ("non-zero base case 9", "case 0x9:" in offset_code),
         ("sparse cases stay if chain", "switch (" not in sparse_code),
         ("data table stays a load", "switch (" not in data_code),
+        ("single block switch", "switch (" in single_code),
+        ("single block case body", "case 0x0:" in single_code
+         and "= 0xb;" in single_code and "goto loc_" not in single_code),
+        ("single block offset", "switch (" in offset_single
+         and "case 0x9:" in offset_single and "goto loc_" not in offset_single),
+        ("single block call", "switch (" in call_single
+         and "sub_" in call_single and "goto loc_" not in call_single),
     ]
     failures = 0
     for label, ok in checks:

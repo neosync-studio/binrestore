@@ -23,9 +23,8 @@ from collections import deque
 
 from typing import Dict, List, Optional, Set, Tuple
 
-from .ir import (AsmHint, Binary, Break, Comment, Const, Continue, Expr, Goto, If, Label,
-                 Return,
-                 Stmt, Unary, While)
+from .ir import (AsmHint, Binary, Break, Comment, Const, Continue, Expr, For, Goto, If,
+                 Label, Return, Switch, Stmt, Unary, While)
 from .lift import LiftedBlock, LiftedFunction
 
 
@@ -114,7 +113,8 @@ class Structurer:
         stmts, _ = self._chain(entry, set(), None, 0)
         self._append_leftovers(stmts)
         merged = self._merge_label_branches(stmts)
-        return self._collect_gotos(self._drop_fallthrough_jumps(merged))
+        dropped = self._drop_fallthrough_jumps(merged)
+        return self._collect_gotos(self._inline_switch_cases(dropped))
 
     def _mark(self) -> Tuple[int, Optional[Expr]]:
         """Snapshot the journal length and the current latch condition."""
@@ -766,6 +766,126 @@ class Structurer:
                 continue
             dedup.append(st)
         return dedup
+
+    def _inline_switch_cases(self, stmts: List[Stmt]) -> List[Stmt]:
+        """Replace case-target gotos with single-block case bodies when safe.
+
+        The switch node is built by the lifter, not by this module: its cases
+        carry `goto loc_<target>` and the targets are emitted later as leftovers.
+        This pass only rearranges that existing tree. A switch is left untouched
+        unless every case target is a single basic block, all non-return cases
+        converge on one join block, and no case falls through to another case.
+        """
+        out = list(stmts)
+        replacements = 0
+        for node in out:
+            if not isinstance(node, Switch):
+                continue
+            if not self._inline_one_switch(node, out):
+                continue
+            replacements += 1
+        if replacements and not any(isinstance(s, Label) for s in out):
+            out = [s for s in out if not (
+                isinstance(s, Comment)
+                and s.text.endswith("remaining blocks reached only via cross jumps"))]
+        return out
+
+    def _inline_one_switch(self, node: Switch, stmts: List[Stmt]) -> bool:
+        """Inline one Switch in place, returning whether anything changed."""
+        targets: List[str] = []
+        for _values, body in node.cases:
+            if len(body) != 1 or not isinstance(body[0], Goto):
+                return False
+            label = body[0].label
+            if label not in targets:
+                targets.append(label)
+        if len(targets) < 2:
+            return False
+
+        slices: Dict[str, Tuple[int, int, List[Stmt]]] = {}
+        join_label: Optional[str] = None
+        for label in targets:
+            found = self._label_slice(stmts, label)
+            if found is None:
+                return False
+            start, end, body = found
+            raw = self._block_for_label(label)
+            if raw is None:
+                return False
+            if raw.term == "jmp":
+                if raw.target is None:
+                    return False
+                next_label = self._label_for_va(raw.target)
+                if next_label is None:
+                    return False
+                if join_label is None:
+                    join_label = next_label
+                elif join_label != next_label:
+                    return False
+            elif raw.term not in ("ret", "noreturn"):
+                return False
+
+            if any(isinstance(s, (If, While, Switch, For, Break, Continue))
+                   for s in body):
+                return False
+            if any(isinstance(s, Label) for s in body):
+                return False
+            jumps = [s for s in body if isinstance(s, Goto)]
+            if any(s.label != join_label for s in jumps):
+                return False
+            if raw.term == "jmp":
+                if any(isinstance(s, Return) for s in body):
+                    return False
+                body = [s for s in body if not isinstance(s, Goto)]
+            slices[label] = (start, end, body)
+
+        if join_label is None:
+            return False
+        for label in targets:
+            bid = self._block_for_label(label)
+            if bid is None or bid.id in self.labels_used:
+                return False
+        join_bid = self._block_for_label(join_label)
+        if join_bid is None or join_bid.id in {self._block_for_label(t).id for t in targets}:
+            return False
+
+        for values, body in node.cases:
+            label = body[0].label
+            if label not in slices:
+                return False
+            body[:] = slices[label][2]
+
+        ranges = sorted(((s[0], s[1]) for s in slices.values()), reverse=True)
+        for start, end in ranges:
+            del stmts[start:end]
+        for label in targets:
+            bid = self._block_for_label(label)
+            if bid is not None:
+                self.labels_used.discard(bid.id)
+        return True
+
+    def _label_slice(self, stmts: List[Stmt],
+                     label: str) -> Optional[Tuple[int, int, List[Stmt]]]:
+        """Top-level label and the statements up to the next top-level label."""
+        for i, stmt in enumerate(stmts):
+            if isinstance(stmt, Label) and stmt.name == label:
+                j = i + 1
+                while j < len(stmts) and not isinstance(stmts[j], Label):
+                    j += 1
+                return i, j, list(stmts[i + 1:j])
+        return None
+
+    def _block_for_label(self, label: str):
+        """Raw CFG block for a generated loc_ label."""
+        for bid, raw in self.cfg.id_map.items():
+            if self._label(bid) == label:
+                return raw
+        return None
+
+    def _label_for_va(self, va: int) -> Optional[str]:
+        """Generated label for a block start address."""
+        raw = self.cfg.blocks.get(va)
+        return self._label(raw.id) if raw is not None else None
 
     def _collect_gotos(self, stmts: List[Stmt]) -> List[Stmt]:
         """Make sure every goto target has a matching label."""
