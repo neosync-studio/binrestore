@@ -190,6 +190,6 @@ def llm_enhance(code: str, timeout: int = 60) -> str:
 
 
 def extract_code(text: str) -> str:
-    """Strip the ```c fence from a model reply."""
+    """Strip a fenced C block from a model reply."""
     m = re.search(r"```(?:c|cpp|cs)?\s*\n(.*?)```", text, re.S)
     return m.group(1).strip() if m else text.strip()
