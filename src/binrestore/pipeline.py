@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .cfg import CFG
 from .disasm import Disassembler
-from .emit import render
+from .lang import render
 from .funcs import Function, FunctionFinder
 from .ir import Assign, Call, CallStmt, Comment, If, Return, Stmt, While, walk_expr
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
@@ -41,7 +41,7 @@ class DecompiledFunction:
 class Decompiler:
     def __init__(self, path: str, mode: str = "auto", base: int = 0x1000,
                  bits: int = 64, arch: str = "x64", max_funcs: int = 4000,
-                 abi: str = "auto"):
+                 abi: str = "auto", lang: str = "c"):
         """Load the image and build the disassembler and function finder."""
         self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch)
         self.dis = Disassembler(self.image)
@@ -49,6 +49,7 @@ class Decompiler:
         self.functions: List[Function] = []
         self.max_funcs = max_funcs
         self.abi = abi
+        self.lang = lang
         self.analyze_time = 0.0
 
     def analyze(self) -> List[Function]:
@@ -93,7 +94,8 @@ class Decompiler:
         annotate_undefined_reads(body)
 
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
-        code = render(lifted, body, params=params, annotate_asm=annotate_asm)
+        code = render(lifted, body, params=params, annotate_asm=annotate_asm,
+                      lang=self.lang)
         calls = sorted({c.target for c in self._calls(body) if c.target})
         return DecompiledFunction(
             fn=fn, cfg=cfg, lifted=lifted, body=body, code=code,

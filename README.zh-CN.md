@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.6。这是研究代码，不是成品。
+> 状态：预览版 0.3.7。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -142,6 +142,8 @@ binrestore info notepad.exe
 binrestore funcs notepad.exe -n 30 --min-size 32
 binrestore dec notepad.exe --func sub_140001cb4 --asm
 binrestore dec notepad.exe --all -n 20 --out out/notepad
+binrestore dec notepad.exe --func sub_140001cb4 --lang rust
+binrestore dec notepad.exe --func sub_140001cb4 --lang py
 binrestore xref notepad.exe --addr 0x1400270f0
 binrestore graph notepad.exe --func sub_140001cb4
 ```
@@ -171,6 +173,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 帧指针函数和无帧指针的叶子函数都会还原栈传参：Win64 从 `[rbp+0x30]` 起依次是 `a5`、`a6`…，SysV 从 `[rbp+0x10]` 起接在寄存器参数之后。`rsp` 叶子帧只在函数前 16 条指令、且入口/顺序执行链未被分支打断时参与判定；跨基本块读到的槽位宁可保留为局部变量，也不猜成参数。只有首次访问是读取的槽位才会升级为参数，局部变量不会被误判，类型按访问宽度给 `uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`，标量浮点加载则给 `float`/`double`。SysV 会带一行启发式提示。
 - 只接受 x86-64 容器：32 位 PE/ELF、ARM ELF 在加载阶段直接报 `only x86-64 binaries are supported`，不会拖到 x86-64 提升器里才出现无意义错误。
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
+- 符号修饰只影响显示：`Image.symbols` 保留原始名字并继续作为内部键，新增的 `Image.display_symbols` 只为展示解码常见 Itanium、MSVC 和 Rust 前缀；解码失败原样返回，不会猜出一个不存在的符号。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
 - 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。
 - ELF 符号链路：所有 `SHT_SYMTAB`/`SHT_DYNSYM` 都解析，函数拿到真实名字和大小；`SHT_RELA`/`SHT_REL` 里 6/7 类型把 GOT 槽映射成导入；`.plt` 桩按它跳的 GOT 槽命名。剥符号的 `.so` 也能输出 `imp_puts(...)` 而不是 `sub_1360`。
@@ -224,6 +227,9 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   | `advapi32.dll` | 600 | 601 | 0 | 149 s |
   | ELF64 `.so`（zig + musl） | 6 | 7 | 0 | 2 s |
   | ELF32 `.so`（zig + musl） | 9 | 10 | 0 | 3 s |
+
+- `--lang rust` 或 `--lang py` 时，`--out` 改写 `.rs`/`.py`。这些是结构化伪代码：
+  指针运算和强制转换保留 C 表达式，也不生成 prelude/globals 文件。
 
   两个 ELF 是用跑门的同一个编译器现编的，PE 和 ELF 两条链路都有真实端到端验证：
 
@@ -375,7 +381,7 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
 ## 流水线
 
 ```
-文件 -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
+文件 -> loader -> funcs -> cfg -> lift -> structurize -> naming -> render -> C / Rust / Python
 ```
 
 1. loader — PE 用 `pefile`，失败时两级手写兜底（手解析节表、整文件平铺）；ELF 手写解析（零依赖），
@@ -386,7 +392,9 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
 5. structurize — 重建 `if` / `else` / `while`；两臂的汇合点取「双方都能到的第一个块」，
    最多试几个候选，证明不了就写成显式跳转 —— 宁可难看，不可猜错。
 6. opt — 结构树上的死赋值活跃分析 + 同宽强转折叠；取过地址的、喂给调用的值一律保留。
-7. naming + emit — 编栈槽号、命名函数、按优先级打印 C。
+7. naming + render — 编栈槽号、命名函数，再交给 `lang.BaseEmitter`。
+   `CEmitter` 保持冻结的 C 输出；`RustEmitter` 和 `PythonEmitter` 只改类型名、
+   关键字和函数声明。`--lang` 只选择渲染器，IR 和所有分析阶段不变。
 
 `binrestore differ` 复用同一条流水线跑导出表，然后把结果和原二进制放进子进程逐个比对。
 
@@ -432,7 +440,9 @@ binrestore/
 │   ├── naming.py          命名 + 可选 LLM
 │   ├── abi.py             Win64 / SysV 参数寄存器表
 │   ├── opt.py             死赋值清理与强转折叠
-│   ├── emit.py            IR → C
+│   ├── demangle.py        仅显示用的 Itanium / MSVC / Rust 名字解码
+│   ├── emit.py            冻结的 IR → C 打印器
+│   ├── lang.py            BaseEmitter + C / Rust / Python 适配器
 │   ├── pipeline.py        串联
 │   ├── cli.py             命令行
 │   └── selftest.py        内置回归样本
@@ -461,7 +471,7 @@ binrestore/
 | 支持更多 x86 指令 | `lift.py` → `_handle_compute` |
 | 改进 `switch` 还原 | `structurize.py` → 加 cmp/je 链识别 |
 | ARM64 语义 | `lift.py` → 加架构专用 handler |
-| 换输出语言 | 只改 `emit.py`，IR 不变 |
+| 换输出语言 | `lang.py`；新增 `BaseEmitter` 子类，`emit.py` 保持冻结 |
 
 `ir.py` 是稳定接缝：只要 `Insn`、`Expr`、`Stmt` 形状不变，各阶段可独立替换。
 

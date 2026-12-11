@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.7] - 2026-12-11
+
+### Added
+- Display-only symbol demangling in `demangle.py`. `_Z` Itanium, `??`/`?name@Class`
+  MSVC and `_R` Rust prefixes are decoded with a deliberately small heuristic;
+  malformed or unknown input is returned unchanged. Loader fills
+  `Image.display_symbols` without touching the raw `symbols` keys.
+- `lang.py` with `BaseEmitter`, `CEmitter`, `RustEmitter` and `PythonEmitter`.
+  The base owns traversal and expression precedence; subclasses only change
+  type names, keywords and function syntax.
+- `dec --lang {c,rust,py}`. The default remains `c`; `--out` writes `.rs` or
+  `.py` files for the other two modes.
+
+### Compatibility
+- C output is unchanged. A full `notepad.exe --all --min-size 0` run produced
+  293 files in both the v0.3.6 worktree and this tree; every SHA-256 matched.
+- No IR, lifting, structuring, optimisation or naming code was changed for
+  language selection. Rust and Python output is readable pseudo-code: pointer
+  arithmetic, memory accesses and casts deliberately keep their C-shaped
+  expressions instead of being rewritten into target-language idioms.
+
+### Tests
+- `scripts/verify_demangle.py`: five primary cases plus malformed/`__imp_`
+  guards, 11 checks.
+- `scripts/verify_lang.py`: C equals the frozen renderer, and both new
+  adapters accept the same lifted sample, 5 checks.
+- Existing `selftest` 37/37, `verify_abi` 10/10, `verify_stack` 48/48,
+  `verify_recovery` 6/6 and `smoke --portable` 10/10 remain green.
+
 ## [0.3.6] - 2026-12-11
 
 ### Added

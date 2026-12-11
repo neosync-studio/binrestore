@@ -751,3 +751,14 @@ auto 模式下，文件头既不是 `MZ` 也不是 `\x7fELF` 就直接拒绝；�
 
 AVX 样本最后出来的是一个带三个窟窿、连参数都没有的函数——参数只被未建模的 `vmovups`
 读过，模型从头到尾没见过它们。警告就是为这种情况存在的。
+
+## 29. 显示层语言适配（2026-12）
+
+`lang.py` 把渲染器拆成 `BaseEmitter` 和三个语法适配器。`CEmitter` 直接调用
+`emit.render()`，因此 v0.3.6 的 C 输出是冻结基线；Rust/Python 只覆盖类型名、
+关键字和函数声明，表达式里的指针、内存访问和强制转换仍保持 C 形状。这样
+`--lang` 不会进入 lift、structurize 或 opt，任何语言选择都不改变分析结果。
+
+`demangle.py` 只在显示层解码 `_Z`、`??`、`_R` 前缀。`Image.symbols` 仍是原始
+符号名和内部键，新增的 `Image.display_symbols` 只供 `display_name_at()` 与
+Rust/Python 签名使用；解码失败原样返回。

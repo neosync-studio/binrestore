@@ -118,6 +118,7 @@ def _confirm_unmodeled(r) -> bool:
 
 def cmd_dec(args) -> int:
     """Decompile one function, or every function into a folder."""
+    lang = getattr(args, "lang", "c")
     if args.llm:
         from .naming import llm_available, remote_allowed
         if not remote_allowed():
@@ -131,7 +132,7 @@ def cmd_dec(args) -> int:
             return 2
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base), max_funcs=args.max_funcs,
-                   abi=getattr(args, "abi", "auto"))
+                   abi=getattr(args, "abi", "auto"), lang=lang)
     _loader_warnings(d.image)
     fns = d.analyze()
 
@@ -168,6 +169,26 @@ def cmd_dec(args) -> int:
         warn(f"{total} unmodeled instructions found (e.g., at 0x{first:x}). "
              "Semantic accuracy may be degraded. Use --strict to abort on "
              "unknown instructions.")
+
+    if args.out and lang != "c":
+        os.makedirs(args.out, exist_ok=True)
+        suffix = ".rs" if lang == "rust" else ".py"
+        comment = "//" if lang == "rust" else "#"
+        for r in results:
+            label = r.fn.display_name or r.fn.name
+            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in label)
+            if f"{r.fn.start:x}" in safe:
+                path = os.path.join(args.out, f"{safe}{suffix}")
+            else:
+                path = os.path.join(args.out, f"{safe}_{r.fn.start:x}{suffix}")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"{comment} {os.path.basename(args.file)}  {label}  "
+                        f"@ 0x{r.fn.start:x}\n")
+                f.write(f"{comment} recovered by binrestore; {len(r.fn.insns)} "
+                        f"instructions -> {len(r.code.splitlines())} lines\n\n")
+                f.write(r.code + "\n")
+        print(f"wrote {len(results)} {lang} file(s) to {args.out}")
+        return 0
 
     if args.out:
         os.makedirs(args.out, exist_ok=True)
@@ -368,6 +389,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--abi", default="auto", choices=["auto", "win64", "sysv"],
                     help="calling convention for argument registers "
                          "(auto: PE=win64, ELF=sysv, raw=detected)")
+    sp.add_argument("--lang", default="c", choices=["c", "rust", "py"],
+                    help="output syntax: c (default), rust, or py")
     sp.add_argument("--abi-debug", action="store_true",
                     help="print the raw-mode ABI vote breakdown for each function")
     sp.set_defaults(handler=cmd_dec)

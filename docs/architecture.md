@@ -399,12 +399,20 @@ already performs.
 
 ---
 
-## 7. Emit (`emit.py`)
+## 7. Emit (`emit.py` + `lang.py`)
 
-Precedence-aware printer, so `a + b * c` never becomes `(a + b) * c`.
-Comparison chains are folded with their semantic inverse (`jg` `x>y` becomes
-`!(x <= y)` at the false branch), and calls are de-duplicated by their call-site
-address so the same `Call` object printed twice does not produce two lines.
+`emit.py` remains the frozen C printer. `lang.py` adds the language-neutral
+`BaseEmitter` and three syntax adapters: `CEmitter` delegates to the frozen
+printer, while `RustEmitter` and `PythonEmitter` change types, keywords and
+function syntax only. The IR, lifting, structuring and optimisation are not
+language-aware. See `docs/lang-emitters.md` for the integration points and the
+three compatibility checks.
+
+The C printer is still precedence-aware, so `a + b * c` never becomes
+`(a + b) * c`. Comparison chains are folded with their semantic inverse
+(`jg` `x>y` becomes `!(x <= y)` at the false branch), and calls are
+de-duplicated by their call-site address so the same `Call` object printed
+twice does not produce two lines.
 
 ---
 

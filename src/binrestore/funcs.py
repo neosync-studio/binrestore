@@ -29,6 +29,7 @@ MAX_INSNS = 20000
 class Function:
     start: int
     name: str
+    display_name: str = ""
     insns: List[Insn] = field(default_factory=list)
     calls: List[Tuple[int, int]] = field(default_factory=list)
     kind: str = "func"
@@ -118,6 +119,7 @@ class FunctionFinder:
             return None
 
         fn = Function(start=start, name=c_ident(name or "", f"sub_{start:x}"),
+                      display_name=self.image.display_name_at(start) or name or f"sub_{start:x}",
                       kind=kind, guess=guess)
         worklist: List[int] = [start]
 

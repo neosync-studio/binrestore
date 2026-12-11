@@ -19,6 +19,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from .demangle import demangle
+
 MAX_SECTION_BYTES = 0x1000000
 MAX_TABLE_ROWS = 1 << 16
 
@@ -69,6 +71,7 @@ class Image:
     entry: int
     sections: List[Section] = field(default_factory=list)
     symbols: Dict[int, str] = field(default_factory=dict)
+    display_symbols: Dict[int, str] = field(default_factory=dict)
     imports: Dict[int, Import] = field(default_factory=dict)
     exports: Dict[int, str] = field(default_factory=dict)
     is_dll: bool = False
@@ -110,6 +113,13 @@ class Image:
         if va in self.imports:
             return self.imports[va].name
         return None
+
+    def display_name_at(self, va: int) -> Optional[str]:
+        """Demangled name for presentation; the raw name remains the key."""
+        if va in self.display_symbols:
+            return self.display_symbols[va]
+        raw = self.name_at(va)
+        return demangle(raw) if raw else None
 
     def va_to_offset(self, va: int) -> Optional[int]:
         """File offset backing a VA, or None when the VA has no file data."""
@@ -518,6 +528,9 @@ def _load_pe(path: str) -> Image:
             va = base + sym.address
             image.exports[va] = name
             image.symbols.setdefault(va, name)
+        image.display_symbols = {
+            va: demangle(name) for va, name in image.symbols.items()
+        }
         if forwarded:
             image.warnings.append(
                 f"{forwarded} forwarded exports point into other modules and were skipped")
@@ -804,6 +817,9 @@ def _load_elf(path: str) -> Image:
     _elf_relocations(blob, raw, tables, bits, endian, image.imports,
                      image.relocs, warnings)
     _elf_plt(image)
+    image.display_symbols = {
+        va: demangle(name) for va, name in image.symbols.items()
+    }
     return image
 
 

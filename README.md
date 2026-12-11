@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.6. Research code, not a product.
+> Status: preview build 0.3.7. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -176,6 +176,10 @@ binrestore dec notepad.exe --func sub_140001cb4 --asm
 # batch decompile into a folder
 binrestore dec notepad.exe --all -n 20 --out out/notepad
 
+# same function, Rust or Python syntax (C remains the default)
+binrestore dec notepad.exe --func sub_140001cb4 --lang rust
+binrestore dec notepad.exe --func sub_140001cb4 --lang py
+
 # cap the structuring time per function (seconds, 0 = unlimited)
 binrestore dec notepad.exe --all --timeout 2
 
@@ -305,6 +309,10 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - Import thunks carry the import's name: a stub whose body is
   `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
   import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.
+- Mangling is a display concern: `Image.symbols` keeps the raw name and stays
+  the internal key, while `Image.display_symbols` decodes common Itanium,
+  MSVC and Rust prefixes for presentation. A failed decode returns the raw
+  name, so an unknown ABI never invents a symbol.
 - Always valid C: when a construct cannot be structured it degrades to
   `label` + `goto` rather than inventing a branch that is not there.
 - Damaged PE headers: section entries are parsed by hand when `pefile` gives up,
@@ -348,6 +356,10 @@ module touches). The files need C11 and the compiler's `__int128`, nothing else:
 binrestore dec module.dll --all --out out
 gcc -std=gnu11 -I out -c out/fn_0001.c            # add -lm when linking
 ```
+
+With `--lang rust` or `--lang py`, `--out` writes `.rs`/`.py` files instead.
+Those are structured pseudo-code: pointer arithmetic and casts keep the C
+expressions, and no prelude/globals file is emitted.
 
 A compile gate decompiles a binary and compiles every emitted file with
 `-Wall -Wextra -Werror`; a warning counts as a failure on purpose. Four Windows
@@ -562,7 +574,7 @@ return one plausible functionally-equivalent form.
 ## Pipeline
 
 ```
-file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> emit -> C
+file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> render -> C / Rust / Python
 ```
 
 1. loader — PE via `pefile` with two hand-written fallbacks (manual section
@@ -581,7 +593,10 @@ file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> emit -
    than guessed away.
 6. opt — dead-store liveness over the structured tree, plus cast collapsing;
    anything whose address escaped, or whose value feeds a call, is kept.
-7. naming + emit — number stack slots, name functions, print precedence-correct C.
+7. naming + render — number stack slots, name functions, then print through
+   `lang.BaseEmitter`. `CEmitter` keeps the frozen C output; `RustEmitter` and
+   `PythonEmitter` change only type names, keywords and function syntax.
+   `--lang` selects the printer; the IR and every analysis pass are unchanged.
 
 `binrestore differ` reuses that same pipeline for the export list, then compares
 the result against the binary in a subprocess per function.
@@ -631,7 +646,9 @@ binrestore/
 │   ├── diffexec.py        differential execution against the original binary
 │   ├── naming.py          naming + optional LLM pass
 │   ├── opt.py             dead-store pruning and cast collapsing
-│   ├── emit.py            IR -> C
+│   ├── demangle.py        display-only Itanium / MSVC / Rust names
+│   ├── emit.py            frozen IR -> C printer
+│   ├── lang.py            BaseEmitter + C / Rust / Python adapters
 │   ├── pipeline.py        wiring
 │   ├── cli.py             command line
 │   └── selftest.py        built-in regression samples
@@ -660,7 +677,7 @@ binrestore/
 | support more x86 instructions | `lift.py` → `_handle_compute` |
 | better `switch` recovery | `structurize.py` → add cmp/je chain detection |
 | ARM64 semantics | `lift.py` → architecture-specific handlers |
-| different output language | `emit.py` only; the IR stays the same |
+| different output language | `lang.py`; add a `BaseEmitter` subclass and keep `emit.py` frozen |
 
 `ir.py` is the stable seam: as long as `Insn` and `Expr`/`Stmt` keep their shape,
 the stages can be replaced independently.
