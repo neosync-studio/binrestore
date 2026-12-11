@@ -208,8 +208,20 @@ SAMPLE_FP_LEA = bytes([
     0xC3,
 ])
 
+SAMPLE_DEAD_STORE = bytes([
+    0x31, 0xC0,
+    0x31, 0xC9,
+    0x39, 0xF9,
+    0x7D, 0x06,
+    0x01, 0xC8,
+    0xFF, 0xC1,
+    0xEB, 0xF6,
+    0xC3,
+])
+
 CASES = [
     ("loop", SAMPLE_LOOP, ["while", "return"]),
+    ("dead_store", SAMPLE_DEAD_STORE, ["while"], ["= a1;"]),
     ("if", SAMPLE_IF, ["if", "return"]),
     ("stack", SAMPLE_STACK, ["return"]),
     ("call", SAMPLE_CALL, ["("]),

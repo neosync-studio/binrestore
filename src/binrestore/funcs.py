@@ -176,14 +176,21 @@ class FunctionFinder:
             return None
 
         fn.insns.sort(key=lambda i: i.addr)
+        symbol_name = self.image.name_at(start) or ""
         if not fn.name:
-            fn.name = c_ident(self.image.name_at(start) or "", f"sub_{start:x}")
-        if len(fn.insns) == 1 and fn.insns[0].mnem == "jmp":
+            fn.name = c_ident(symbol_name, f"sub_{start:x}")
+        if fn.insns and fn.insns[-1].mnem == "jmp" and all(
+                i.mnem in ("endbr64", "nop") for i in fn.insns[:-1]):
             fn.kind = "thunk"
-            target = self.dis.branch_target(fn.insns[0])
-            if target is not None and target in self.image.imports:
-                fn.name = fn.name or c_ident(
-                    f"thunk_{self.image.imports[target].name}", f"sub_{start:x}")
+            last = fn.insns[-1]
+            target = self.dis.branch_target(last)
+            if target is None and last.ops and last.ops[0].kind == "mem":
+                mem = last.ops[0].mem
+                if getattr(mem, "rip_relative", False):
+                    target = last.end + mem.disp
+            if target is not None and target in self.image.imports and not symbol_name:
+                fn.name = c_ident(self.image.imports[target].name, fn.name)
+                self.image.symbols.setdefault(start, fn.name)
         self.functions[start] = fn
         return fn
 

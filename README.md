@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.0. Research code, not a product.
+> Status: preview build 0.3.1. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -257,6 +257,12 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   later code cannot read the previous contents by accident.
 - Direction flag: `rep movs`/`stos` honour `std`/`cld`, so a descending copy
   is rendered with the adjusted start pointer instead of a silent forward `memcpy`.
+- Dead stores stay dead: a backward liveness walk drops an assignment no later
+  statement can read, so `rcx = a1; rcx = 0;` prints as one line instead of two,
+  and a local written once and never consumed never reaches the output.
+- Import thunks carry the import's name: a stub whose body is
+  `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
+  import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.
 - Always valid C: when a construct cannot be structured it degrades to
   `label` + `goto` rather than inventing a branch that is not there.
 - Damaged PE headers: section entries are parsed by hand when `pefile` gives up,
@@ -514,7 +520,7 @@ return one plausible functionally-equivalent form.
 ## Pipeline
 
 ```
-file -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
+file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> emit -> C
 ```
 
 1. loader — PE via `pefile` with two hand-written fallbacks (manual section
@@ -529,7 +535,9 @@ file -> loader -> funcs -> cfg -> lift -> structurize -> naming -> emit -> C
    first block both can reach, tried a few candidates deep before falling back to
    an explicit jump, because a shape it cannot prove is kept as `goto` rather
    than guessed away.
-6. naming + emit — number stack slots, name functions, print precedence-correct C.
+6. opt — dead-store liveness over the structured tree, plus cast collapsing;
+   anything whose address escaped, or whose value feeds a call, is kept.
+7. naming + emit — number stack slots, name functions, print precedence-correct C.
 
 `binrestore differ` reuses that same pipeline for the export list, then compares
 the result against the binary in a subprocess per function.
@@ -577,6 +585,7 @@ binrestore/
 │   ├── structurize.py     control flow structuring
 │   ├── diffexec.py        differential execution against the original binary
 │   ├── naming.py          naming + optional LLM pass
+│   ├── opt.py             dead-store pruning and cast collapsing
 │   ├── emit.py            IR -> C
 │   ├── pipeline.py        wiring
 │   ├── cli.py             command line
@@ -584,10 +593,12 @@ binrestore/
 ├── docs/                  architecture notes (EN + ZH)
 ├── examples/              reference output, diffed before every release
 ├── samples/               hand assembled test binaries
+├── samples/verify/        C sources rebuilt and compared by verify_recovery.py
 ├── scripts/audit.py       quality metrics over a whole binary
 ├── scripts/audit_calls.py find functions whose emitted text lost a call
 ├── scripts/build_corpus.py  compile scripts/diff_corpus.c for `differ`
 ├── scripts/compile_gate.py  decompile + compile every function, report failures
+├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

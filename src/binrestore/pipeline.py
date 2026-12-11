@@ -19,6 +19,7 @@ from .ir import Assign, Call, CallStmt, If, Return, Stmt, While, walk_expr
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
 from .naming import rename_locals
+from .opt import prune_dead_stores, simplify_casts
 from .structurize import Structurer
 
 
@@ -81,6 +82,8 @@ class Decompiler:
         deadline = (time.monotonic() + timeout) if timeout else None
         body = Structurer(lifted, deadline=deadline).run()
         rename_locals(lifted, body)
+        prune_dead_stores(body)
+        simplify_casts(body)
 
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
         code = render(lifted, body, params=params, annotate_asm=annotate_asm)

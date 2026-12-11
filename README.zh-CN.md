@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.0。这是研究代码，不是成品。
+> 状态：预览版 0.3.1。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -156,6 +156,8 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   （`xmmK` 是第 K+1 个参数），签名叫 `float a3`；调试构建里参数在序言被溢出到栈上
   也照样认得出来；最后一次标量写落在 `xmm0` 而不是 `rax` 的函数，返回类型是
   `float`/`double`，`return *(float*)&xmm0;`。
+- 死赋值不再输出：结构树上的逆向活跃分析会删掉后面没有任何语句读取的赋值，`rcx = a1; rcx = 0;` 只留一行，写过一次却没人用的局部变量也进不了伪代码。
+- 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
 - 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。
 - ELF 符号链路：所有 `SHT_SYMTAB`/`SHT_DYNSYM` 都解析，函数拿到真实名字和大小；`SHT_RELA`/`SHT_REL` 里 6/7 类型把 GOT 槽映射成导入；`.plt` 桩按它跳的 GOT 槽命名。剥符号的 `.so` 也能输出 `imp_puts(...)` 而不是 `sub_1360`。
@@ -370,7 +372,8 @@ OK: 11 function(s), 11 exact, 0 mismatch(es)
 4. lift — 寄存器近似 SSA；只有写内存才产生语句；`cmp`/`test` 变成待定条件，由后面的 `jcc` 消费。
 5. structurize — 重建 `if` / `else` / `while`；两臂的汇合点取「双方都能到的第一个块」，
    最多试几个候选，证明不了就写成显式跳转 —— 宁可难看，不可猜错。
-6. naming + emit — 编栈槽号、命名函数、按优先级打印 C。
+6. opt — 结构树上的死赋值活跃分析 + 同宽强转折叠；取过地址的、喂给调用的值一律保留。
+7. naming + emit — 编栈槽号、命名函数、按优先级打印 C。
 
 `binrestore differ` 复用同一条流水线跑导出表，然后把结果和原二进制放进子进程逐个比对。
 
@@ -414,6 +417,7 @@ binrestore/
 │   ├── structurize.py     控制流结构化
 │   ├── diffexec.py        和原二进制做差分执行
 │   ├── naming.py          命名 + 可选 LLM
+│   ├── opt.py             死赋值清理与强转折叠
 │   ├── emit.py            IR → C
 │   ├── pipeline.py        串联
 │   ├── cli.py             命令行
@@ -421,10 +425,12 @@ binrestore/
 ├── docs/                  原理文档（中英双语）
 ├── examples/              参考输出，每次发版前重新生成并对比
 ├── samples/               手写汇编测试样本
+├── samples/verify/        对比验证用的 C 源码
 ├── scripts/audit.py       整个二进制的质量指标
 ├── scripts/audit_calls.py 找出输出里丢了调用的函数
 ├── scripts/build_corpus.py 编译 scripts/diff_corpus.c 供 differ 用
 ├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
+├── scripts/verify_recovery.py 编译 samples/verify，反编译并比对两侧
 ├── scripts/diff_corpus.c  差分执行用的 18 个整数函数
 ├── scripts/regen_examples.py 用系统二进制重写 examples/*.c
 ├── scripts/smoke.py       把每个子命令跑一遍
