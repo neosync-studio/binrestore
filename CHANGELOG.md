@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.9] - 2026-12-12
+
+### Added
+- Display names for read-only strings. `Image.display_globals` maps the raw
+  `g_<address>` key to `str_<last-4-hex>` for zero-terminated printable ASCII
+  and `wstr_...` for UTF-16LE. Only `.rdata` / `.rodata` are scanned; writable
+  sections are never renamed.
+- `emit.Emitter`, `BaseEmitter`, `CEmitter`, `RustEmitter` and
+  `PythonEmitter` accept the display map. The raw global name remains the IR
+  key, the optimiser key and the cross-reference key; only emitted identifiers
+  change.
+- Generated `binrestore_globals.c` declarations use the same display names as
+  the function bodies.
+
+### Compatibility
+- The only intended C output difference is `g_<address>` becoming
+  `str_<last-4-hex>` or `wstr_<last-4-hex>` for read-only strings. The
+  declaration order is kept in raw-name order, so the diff is a pure name
+  substitution.
+- Rust and Python output use the same display names; their C-shaped memory
+  expressions are unchanged.
+
+### Tests
+- `scripts/verify_display_globals.py` compiles `samples/verify/display_strings.c`
+  and checks the internal raw key, ASCII and UTF-16 rendering, the writable
+  global boundary, and globals-file declaration consistency, 8 checks.
+
 ## [0.3.8] - 2026-12-12
 
 ### Fixed

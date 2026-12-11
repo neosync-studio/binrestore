@@ -101,10 +101,12 @@ def type_of(width: int, signed: bool = False, fp: bool = False) -> str:
 
 
 class Emitter:
-    def __init__(self, lf: LiftedFunction, annotate_asm: bool = False):
+    def __init__(self, lf: LiftedFunction, annotate_asm: bool = False,
+                 display_globals: Optional[Dict[str, str]] = None):
         """Start an emitter for one lifted function."""
         self.lf = lf
         self.annotate_asm = annotate_asm
+        self.display_globals = display_globals or {}
         self.used_vars: Dict[str, Var] = {}
         self.var_width: Dict[str, int] = {}
         self.used_funcs: set = set()
@@ -117,6 +119,10 @@ class Emitter:
         """Identifier for a Var, registering it so it gets declared."""
         self.used_vars.setdefault(v.key, v)
         return v.name or v.key.replace(":", "_")
+
+    def global_name(self, name: str) -> str:
+        """Display name for a global; the raw name remains the internal key."""
+        return self.display_globals.get(name, name)
 
     def _static_width(self, e: Expr) -> int:
         """Width the C compiler will give this expression, when it is knowable.
@@ -221,7 +227,7 @@ class Emitter:
             if e.is_code:
                 return f"(uint64_t)(uintptr_t)&{c_name(name)}"
             self.used_globals.add(name)
-            return name
+            return self.global_name(name)
 
         if isinstance(e, Load):
             inner = e.addr
@@ -535,7 +541,8 @@ class Emitter:
         """
         own = self.lf.fn.name
         names = sorted(n for n in self.used_funcs if not is_library(n))
-        globs = sorted(g for g in self.used_globals if g not in self.used_funcs)
+        globs = sorted(g for g in self.used_globals
+                       if g not in self.used_funcs)
         if not names and not globs:
             return []
         out = ["/* referenced but not defined in this file */"]
@@ -543,7 +550,7 @@ class Emitter:
             ret = self.ret_type if n == own else "uint64_t"
             out.append(f"extern {ret} {c_name(n)}();")
         for g in globs:
-            out.append(f"extern uint64_t {c_name(g)};")
+            out.append(f"extern uint64_t {c_name(self.global_name(g))};")
         return out
 
     def function_text(self, body: List[Stmt], params: int,
@@ -591,9 +598,11 @@ class Emitter:
 
 
 def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
-           annotate_asm: bool = False) -> str:
+           annotate_asm: bool = False,
+           display_globals: Optional[Dict[str, str]] = None) -> str:
     """Render a lifted function to C source."""
-    em = Emitter(lf, annotate_asm=annotate_asm)
+    em = Emitter(lf, annotate_asm=annotate_asm,
+                 display_globals=display_globals)
     has_ret = (any(isinstance(s, Return) and s.value is not None for s in _flat(body))
                or lf.ret_expr is not None)
     for e in Emitter._iter_exprs(body):

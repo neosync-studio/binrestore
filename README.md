@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.8. Research code, not a product.
+> Status: preview build 0.3.9. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -594,9 +594,10 @@ file -> loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> render
 6. opt — dead-store liveness over the structured tree, plus cast collapsing;
    anything whose address escaped, or whose value feeds a call, is kept.
 7. naming + render — number stack slots, name functions, then print through
-   `lang.BaseEmitter`. `CEmitter` keeps the frozen C output; `RustEmitter` and
-   `PythonEmitter` change only type names, keywords and function syntax.
-   `--lang` selects the printer; the IR and every analysis pass are unchanged.
+   `lang.BaseEmitter`. `CEmitter` keeps the frozen C output apart from read-only
+   string display names; `RustEmitter` and `PythonEmitter` change only type names,
+   keywords and function syntax. `--lang` selects the printer; the IR and every
+   analysis pass are unchanged.
 
 `binrestore differ` reuses that same pipeline for the export list, then compares
 the result against the binary in a subprocess per function.
@@ -666,6 +667,8 @@ binrestore/
 │                            widths, locals, leaf branches and float slots
 ├── scripts/verify_switch.py compile dense switches at -O0 and require
 │                            structured Switch nodes with cases 0 through 9
+├── scripts/verify_display_globals.py  check read-only string names and
+│                            globals-file declaration consistency
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

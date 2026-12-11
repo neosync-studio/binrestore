@@ -72,6 +72,7 @@ class Image:
     sections: List[Section] = field(default_factory=list)
     symbols: Dict[int, str] = field(default_factory=dict)
     display_symbols: Dict[int, str] = field(default_factory=dict)
+    display_globals: Dict[str, str] = field(default_factory=dict)
     imports: Dict[int, Import] = field(default_factory=dict)
     exports: Dict[int, str] = field(default_factory=dict)
     is_dll: bool = False

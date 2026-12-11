@@ -758,6 +758,8 @@ AVX 样本最后出来的是一个带三个窟窿、连参数都没有的函数�
 `emit.render()`，因此 v0.3.6 的 C 输出是冻结基线；Rust/Python 只覆盖类型名、
 关键字和函数声明，表达式里的指针、内存访问和强制转换仍保持 C 形状。这样
 `--lang` 不会进入 lift、structurize 或 opt，任何语言选择都不改变分析结果。
+`Image.display_globals` 由加载后的只读字符串扫描构建，渲染器只替换
+`g_<address>` 的显示名；内部 IR、优化器和交叉引用仍使用原始键。
 
 `demangle.py` 只在显示层解码 `_Z`、`??`、`_R` 前缀。`Image.symbols` 仍是原始
 符号名和内部键，新增的 `Image.display_symbols` 只供 `display_name_at()` 与

@@ -14,17 +14,21 @@ loader -> funcs -> cfg -> lift -> structurize -> opt -> naming -> render
 - `BaseEmitter`：持有 `LiftedFunction`，负责表达式优先级、局部变量遍历、
   参数类型决策、函数体拼装和返回收尾。它不关心目标语言关键字。
 - `CEmitter`：C 语法。为避免任何回归，`render()` 直接调用冻结的
-  `emit.render()`；v0.3.6 的 C 输出就是兼容基线。
+  `emit.render()`；`display_globals` 非空时，C 路径也只替换只读字符串的
+  显示名，v0.3.6 的其余 C 输出仍是兼容基线。
 - `RustEmitter`：覆盖 `type_name`、`signature`、`declare_locals`、
   `stmt` 和 `epilogue`，把类型换成 `u8/u16/u32/u64/f32/f64`，函数改成
   `fn name(args) -> ret {}`。
 - `PythonEmitter`：覆盖同样的钩子，使用缩进、`def`、`if/while` 和
   `#` 注释。
 
-`BaseEmitter.expr()` 保留原有的 C 表达式形状。Rust/Python 里的
-`*(u32*)(addr)`、`(u64)(uintptr_t)&x` 不是目标语言惯用写法，但这是有意的：
-本层不把指针、内存访问和强制转换改写成目标语言特性，只换类型名和语句关键字。
-因此 Rust/Python 输出是“可读的结构化伪代码”，不承诺直接编译。
+`Image.display_globals` 由 `Decompiler` 在加载后构建，只收录 `.rdata` /
+`.rodata` 中零结尾的可打印 ASCII 或 UTF-16LE 字符串。键始终是原始的
+`g_<address>`，值只是 `str_<末四位>` 或 `wstr_<末四位>`。`Emitter` 和
+`BaseEmitter` 的 `global_name()` 是唯一替换点；`used_globals`、优化器、
+交叉引用和 `Global.name` 都不变。可写段、非字符串常量和未命中字符串表的
+全局变量保持原名。生成的 `binrestore_globals.c` 从同一份显示名输出，因此
+声明和使用不会出现 `str_...` / `g_...` 混用。
 
 ## 2. 关键接口
 
@@ -53,7 +57,8 @@ class PythonEmitter(BaseEmitter):
 ```python
 from binrestore.lang import render
 
-code = render(lifted, body, params=n, annotate_asm=args.asm, lang=args.lang)
+code = render(lifted, body, params=n, annotate_asm=args.asm,
+              lang=args.lang, display_globals=image.display_globals)
 ```
 
 `lang` 只允许 `c`、`rust`、`py`；其他值抛 `ValueError`。
@@ -76,7 +81,8 @@ class Decompiler:
         simplify_casts(body)
         annotate_undefined_reads(body)
         code = render(lifted, body, params=params,
-                      annotate_asm=annotate_asm, lang=self.lang)
+                      annotate_asm=annotate_asm, lang=self.lang,
+                      display_globals=self.image.display_globals)
 ```
 
 CLI 的 `dec` 子命令只新增一个参数：
@@ -86,8 +92,9 @@ sp.add_argument("--lang", default="c", choices=["c", "rust", "py"],
                 help="output syntax: c (default), rust, or py")
 ```
 
-C 路径的 `render()` 仍然调用 `emit.render()`，`cmd_dec` 的 `.c` 批量输出分支
-没有改动，所以默认调用与旧版逐字节一致。
+C 路径的 `render()` 仍然调用 `emit.render()`；不传 `display_globals` 时与旧版
+逐字节一致。传入映射后，唯一的 C 差异是只读字符串的 `g_<address>` 显示名，
+其余语句、类型和声明顺序不变。
 
 ## 4. 显示名 demangle
 
@@ -125,14 +132,16 @@ display = image.display_name_at(va)
 
 `image.symbols`、`exports`、`imports`、`symbol_sizes` 的键和值都不变；
 `Function.name` 也保持原始符号名，只有 `Function.display_name` 和
-Rust/Python 的签名使用解码后的名字。因此 C 输出、内部索引和交叉引用不受影响。
+Rust/Python 的签名使用解码后的名字。因此内部索引和交叉引用不受影响；
+C 输出除只读字符串显示名外也不受影响。
 
 ## 5. 三个关键回归检查点
 
-1. C 输出逐字节一致。
+1. C 输出除字符串显示名外逐字节一致。
    在 v0.3.6 worktree 和当前树各跑一次
-   `dec notepad.exe --all --min-size 0 --out DIR`，对 293 个文件做
-   SHA-256 比较；任何差异都视为回归。当前结果：`diff=0`。
+   `dec notepad.exe --all --min-size 0 --out DIR`，对 292 个 `.c` 文件做
+   SHA-256 比较；把 `str_`/`wstr_` 还原为原始 `g_<address>` 后应完全一致。
+   当前结果：48 个文件发生预期名称替换，归一化差异 `0`。
 2. 语言选择不触碰分析层。
    `git diff` 中不应出现 `lift.py`、`structurize.py`、`opt.py`、
    `naming.py` 的语义改动；`Decompiler.decompile()` 在 `render()` 之前

@@ -217,7 +217,8 @@ def cmd_dec(args) -> int:
             f.write("// compile together with the function .c files; without this "
                     "file the link fails\n")
             f.write('#include "' + PRELUDE_NAME + '"\n\n')
-            for name in sorted(externs):
+            raw_order = {shown: raw for raw, shown in d.image.display_globals.items()}
+            for name in sorted(externs, key=lambda n: raw_order.get(n, n)):
                 f.write(f"uint64_t {name};\n")
         print(f"wrote {len(results)} file(s) + {os.path.basename(prelude_path)} "
               f"+ {os.path.basename(globals_c)} to {args.out}")

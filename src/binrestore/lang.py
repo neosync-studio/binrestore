@@ -51,10 +51,12 @@ class BaseEmitter:
 
     lang = "base"
 
-    def __init__(self, lf: LiftedFunction, annotate_asm: bool = False):
+    def __init__(self, lf: LiftedFunction, annotate_asm: bool = False,
+                 display_globals: Optional[Dict[str, str]] = None):
         """Start an emitter for one lifted function."""
         self.lf = lf
         self.annotate_asm = annotate_asm
+        self.display_globals = display_globals or {}
         self.used_vars: Dict[str, Var] = {}
         self.var_width: Dict[str, int] = {}
         self.used_funcs: set = set()
@@ -84,6 +86,10 @@ class BaseEmitter:
         """Identifier for a Var, registering it so it gets declared."""
         self.used_vars.setdefault(v.key, v)
         return v.name or v.key.replace(":", "_")
+
+    def global_name(self, name: str) -> str:
+        """Display name for a global; raw keys remain unchanged."""
+        return self.display_globals.get(name, name)
 
     def _static_width(self, e: Expr) -> int:
         """Width the C type system gives an expression, when knowable."""
@@ -178,7 +184,7 @@ class BaseEmitter:
             if e.is_code:
                 return f"(uint64_t)(uintptr_t)&{self.function_name(name)}"
             self.used_globals.add(name)
-            return name
+            return self.global_name(name)
 
         if isinstance(e, Load):
             inner = e.addr
@@ -441,7 +447,8 @@ class CEmitter(BaseEmitter):
     def render(self, body: List[Stmt], params: int = 0,
                annotate_asm: bool = False) -> str:
         """Render through the legacy C path, which is the compatibility baseline."""
-        return _render_c(self.lf, body, params=params, annotate_asm=annotate_asm)
+        return _render_c(self.lf, body, params=params, annotate_asm=annotate_asm,
+                         display_globals=self.display_globals)
 
 
 class RustEmitter(BaseEmitter):
@@ -733,16 +740,19 @@ def _flat(sts: List[Stmt]):
 
 
 def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
-           annotate_asm: bool = False, lang: str = "c") -> str:
+           annotate_asm: bool = False, lang: str = "c",
+           display_globals: Optional[Dict[str, str]] = None) -> str:
     """Render a lifted function in the requested display language."""
     key = (lang or "c").lower()
     if key == "c":
-        return CEmitter(lf, annotate_asm=annotate_asm).render(body, params=params,
-                                                              annotate_asm=annotate_asm)
+        return CEmitter(lf, annotate_asm=annotate_asm,
+                        display_globals=display_globals).render(
+                            body, params=params, annotate_asm=annotate_asm)
     emitter_cls = EMITTERS.get(key)
     if emitter_cls is None:
         raise ValueError(f"unsupported language: {lang}")
-    em = emitter_cls(lf, annotate_asm=annotate_asm)
+    em = emitter_cls(lf, annotate_asm=annotate_asm,
+                     display_globals=display_globals)
     has_ret = (any(isinstance(s, Return) and s.value is not None for s in _flat(body))
                or lf.ret_expr is not None)
     for e in BaseEmitter._iter_exprs(body):

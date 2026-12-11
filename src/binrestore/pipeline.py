@@ -44,6 +44,7 @@ class Decompiler:
                  abi: str = "auto", lang: str = "c"):
         """Load the image and build the disassembler and function finder."""
         self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch)
+        self.image.display_globals = self._build_display_globals()
         self.dis = Disassembler(self.image)
         self.finder = FunctionFinder(self.image, self.dis)
         self.functions: List[Function] = []
@@ -51,6 +52,61 @@ class Decompiler:
         self.abi = abi
         self.lang = lang
         self.analyze_time = 0.0
+
+    def _build_display_globals(self) -> Dict[str, str]:
+        """Map raw global names to read-only string labels for rendering."""
+        out: Dict[str, str] = {}
+        used: set = set()
+        for sec in self.image.sections:
+            if sec.executable or sec.writable or not sec.data:
+                continue
+            name = sec.name.lower()
+            if name not in (".rdata", ".rodata") and not name.startswith(
+                    (".rdata$", ".rodata$")):
+                continue
+            for addr, _text, wide in self._string_runs(sec.va, sec.data):
+                prefix = "wstr_" if wide else "str_"
+                label = f"{prefix}{addr & 0xffff:04x}"
+                if label in used:
+                    label = f"{prefix}{addr:x}"
+                used.add(label)
+                out[f"g_{addr:x}"] = label
+        return out
+
+    @staticmethod
+    def _string_runs(va: int, data: bytes,
+                     min_len: int = 4) -> List[Tuple[int, str, bool]]:
+        """Zero-terminated printable ASCII and UTF-16LE runs in read-only data."""
+        out: List[Tuple[int, str, bool]] = []
+        cur = bytearray()
+        start = 0
+        for i, byte in enumerate(data):
+            if 0x20 <= byte < 0x7F:
+                if not cur:
+                    start = i
+                cur.append(byte)
+            else:
+                if byte == 0 and len(cur) >= min_len:
+                    out.append((va + start, cur.decode("ascii", "replace"), False))
+                cur = bytearray()
+
+        chars: List[str] = []
+        start = 0
+        i = 0
+        n = len(data)
+        while i + 1 < n:
+            lo, hi = data[i], data[i + 1]
+            if 0x20 <= lo < 0x7F and hi == 0:
+                if not chars:
+                    start = i
+                chars.append(chr(lo))
+                i += 2
+                continue
+            if (len(chars) >= min_len and lo == 0 and hi == 0):
+                out.append((va + start, "".join(chars), True))
+            chars = []
+            i += 1
+        return out
 
     def analyze(self) -> List[Function]:
         """Run function discovery and remember how long it took."""
@@ -95,7 +151,7 @@ class Decompiler:
 
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
         code = render(lifted, body, params=params, annotate_asm=annotate_asm,
-                      lang=self.lang)
+                      lang=self.lang, display_globals=self.image.display_globals)
         calls = sorted({c.target for c in self._calls(body) if c.target})
         return DecompiledFunction(
             fn=fn, cfg=cfg, lifted=lifted, body=body, code=code,

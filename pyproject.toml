@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "binrestore"
-version = "0.3.8"
+version = "0.3.9"
 description = "Binary to pseudo-C decompiler: turn PE/ELF files into compilable C"
 readme = "README.md"
 requires-python = ">=3.10"
