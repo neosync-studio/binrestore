@@ -615,7 +615,7 @@ msvcrt 138 360 → 138 633；`goto` 一条没变，结构完整度一位没掉�
 寄存器在函数里第一次写都排在当前指令之后，就回退成参数本身，输出 `(uint8_t)a2 & 1`。
 这个回退当时只对 Windows 的整数参数寄存器生效；0.3.2 补上了 SysV 的浮点实参槽位，混合顺序的限制见 `abi.py` 的说明。
 
-参数寄存器现在集中在 `abi.py`：PE 用 Win64（`rcx, rdx, r8, r9` 和 `xmm0-3`），ELF 用 SysV（`rdi, rsi, rdx, rcx, r8, r9` 和 `xmm0-7`），寄存器先读后写才算参数，被清零过的临时寄存器不会把签名撑大。裸二进制没有容器，`abi.detect` 逐函数投票：`rdi`/`rsi` 先读后写判 SysV，其余保持 Win64，`--abi` 可以强制。SysV 的浮点槽位按读到的顺序排在整数槽位之后：`f(double)`、`f(int, double)` 是精确的，浮点排在整数前面的混合签名仍是近似。
+参数寄存器现在集中在 `abi.py`：PE 用 Win64（`rcx, rdx, r8, r9` 和 `xmm0-3`），ELF 用 SysV（`rdi, rsi, rdx, rcx, r8, r9` 和 `xmm0-7`），寄存器先读后写才算参数，被清零过的临时寄存器不会把签名撑大。裸二进制没有容器，`abi.detect` 按加权证据逐函数打分：`rdi`/`rsi` 的读取计给 SysV；`rcx`/`r8`/`r9` 的读取、Win64 的 home space 存储（`[rsp+8..0x20]`）、一条 `sub rsp, 0x20..0x80` 的 shadow space、`[rbp+0x30]` 的栈实参计给 Win64；平票保持 Win64，`--abi` 可以强制。SysV 的浮点槽位按读到的顺序排在整数槽位之后：`f(double)`、`f(int, double)` 是精确的，浮点排在整数前面的混合签名仍是近似。
 
 对拍不看近似：把反编译文本编成 DLL，用 ctypes 和原 DLL 在 344 组输入上比 float 的位模式
 （`struct.pack` 逐字节比），覆盖 count ≤ 0、1 个元素、奇偶长度、score 正好 100/101、

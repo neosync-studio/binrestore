@@ -275,8 +275,10 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   definition is visible instead of being masked by the zero initialiser.
 - Arguments follow the ABI, not a guess: SysV `rdi`/`rsi` and Win64
   `rcx`/`rdx`/`r8`/`r9` become `a1..aN` when read before written, ELF float
-  arguments arrive as typed parameters (`double half(double a1)`), and raw
-  blobs are classified per function unless `--abi` says otherwise.
+  arguments arrive as typed parameters (`double half(double a1)`), and a raw
+  blob is classified per function from weighted evidence -- argument reads plus
+  Win64 home space, shadow space and stack-argument offsets -- with `--abi` as
+  the manual override.
 - Import thunks carry the import's name: a stub whose body is
   `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
   import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.

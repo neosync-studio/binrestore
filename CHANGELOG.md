@@ -15,11 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parameter, so `double half(double x)` recovers as `double half(double a1)`
   instead of an uninitialised `xmm0` local. Mixed `f(int, double)` recovers both
   slots; a float that precedes an integer argument stays the documented limit.
-- Raw blobs vote per function: `rdi`/`rsi` read before a write means SysV,
-  everything else keeps the Windows default, and `--abi` overrides the vote.
+- Raw blobs vote per function instead of trusting one register: `rdi`/`rsi`
+  reads weigh toward SysV, `rcx`/`r8`/`r9` reads, Win64 home-space stores
+  (`[rsp+8..0x20]`), `sub rsp, 0x20..0x80` shadow space and `[rbp+0x30]` stack
+  arguments weigh toward Win64. A tie stays Win64, and `--abi` overrides both.
 - `scripts/verify_abi.py` plus `samples/verify/abi_probe.c`: build the same
   source for `x86_64-linux-gnu` and `x86_64-windows-gnu`, then check all eight
   recovered signatures.
+- The `dec` header now names the convention it used (`8 insn  [sysv]  -> 14
+  lines`), so a wrong `--abi` is visible without reading the signature.
 
 ### Fixed
 - `xor r, r` and `movq rsi, xmm0` no longer count as reads of their
@@ -27,9 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   three-instruction raw loop claimed four parameters) and missed real
   writes spelled with a mnemonic outside `WRITES_FIRST`.
 
+### Changed
+- The selftest now covers a Win64-shaped raw prologue and an argument register
+  that is written before it is read (35 checks total).
+
 ### Known limitations
 - Only register arguments are recovered; the fifth Win64 argument and the
   seventh SysV argument, which travel on the stack, still read as a stack slot.
+- Raw voting is a heuristic: a Win64 function that reads `rdi` without writing
+  it and leaves no home-space or shadow-space trace can still be classified
+  SysV. `--abi win64` is the escape hatch.
 
 ## [0.3.1] - 2026-12-11
 

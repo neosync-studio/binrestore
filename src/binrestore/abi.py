@@ -58,17 +58,29 @@ def resolve(override: str, fmt: str) -> Optional[Abi]:
     return None
 
 
-def detect(first_read: Dict[str, Optional[int]]) -> Abi:
+def detect(first_read: Dict[str, Optional[int]],
+           evidence: Optional[Dict[str, int]] = None) -> Abi:
     """Pick the convention a raw blob most likely follows.
 
-    `rdi`/`rsi` are the only registers that mean "argument" under SysV and
-    nothing under Win64, so a read before any write is the one hint that can
-    outvote the Windows default. Every other argument register exists in both
-    conventions (`rdx` is the third argument in both, `rcx` the first in Win64
-    and the fourth in SysV), so reading one proves nothing.
+    Two families of hints, weighted because none is conclusive alone:
+
+    * argument registers read before any write. `rdi`/`rsi` only mean an
+      argument under SysV; `rcx`/`r8`/`r9` lean Win64, though SysV also uses
+      them (`rcx` is the fourth argument, `r8`/`r9` the fifth and sixth).
+    * stack furniture. A store into `[rsp+8..0x20]` is Win64 home space, a
+      `sub rsp, 0x20..0x60` is its shadow space, `[rbp+0x30]` is the first
+      Win64 stack argument, and `[rbp+0x10]` is the first SysV one.
+
+    A tie stays with Win64: raw dumps come from Windows more often than not.
     """
-    sysv_only = tuple(r for r in SYSV.int_args if r not in WIN64.int_args)
-    for reg in sysv_only:
-        if first_read.get(reg) is not None:
-            return SYSV
-    return WIN64
+    ev = evidence or {}
+    sysv = 3 * (first_read.get("RDI") is not None)
+    sysv += 2 * (first_read.get("RSI") is not None)
+    sysv += 2 * ev.get("sysv_stack", 0)
+    win = 2 * (first_read.get("RCX") is not None)
+    win += first_read.get("R8") is not None
+    win += first_read.get("R9") is not None
+    win += 3 * ev.get("home", 0)
+    win += min(ev.get("shadow", 0), 1)
+    win += 2 * ev.get("win_stack", 0)
+    return SYSV if sysv > win else WIN64

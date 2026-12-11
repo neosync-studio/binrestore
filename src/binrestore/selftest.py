@@ -206,6 +206,20 @@ SAMPLE_LOOP_BOUND = bytes([
     0xC3,
 ])
 
+SAMPLE_ABI_WIN64 = bytes([
+    0x48, 0x89, 0x4C, 0x24, 0x08,
+    0x48, 0x83, 0xEC, 0x28,
+    0x8B, 0xC7,
+    0x48, 0x83, 0xC4, 0x28,
+    0xC3,
+])
+
+SAMPLE_ARG_WRITTEN = bytes([
+    0xB9, 0x05, 0x00, 0x00, 0x00,
+    0x8D, 0x41, 0x01,
+    0xC3,
+])
+
 SAMPLE_PEXTRW = bytes([
     0x66, 0x0F, 0xC5, 0xC0, 0x01,
     0xC3,
@@ -235,6 +249,8 @@ CASES = [
     ("loop", SAMPLE_LOOP, ["while", "return"]),
     ("dead_store", SAMPLE_DEAD_STORE, ["while", "never assigned in this function"], ["= a1;"]),
     ("loop_bound", SAMPLE_LOOP_BOUND, ["while"], ["never assigned in this function"]),
+    ("abi_win64", SAMPLE_ABI_WIN64, ["uint64_t a1"], ["a2"]),
+    ("arg_written", SAMPLE_ARG_WRITTEN, ["entry()"], ["a1"]),
     ("if", SAMPLE_IF, ["if", "return"]),
     ("stack", SAMPLE_STACK, ["return"]),
     ("call", SAMPLE_CALL, ["("]),

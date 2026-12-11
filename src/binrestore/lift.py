@@ -119,6 +119,7 @@ class LiftedFunction:
     float_params: Dict[int, int] = field(default_factory=dict)
     ret_fp: Optional[int] = None
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
+    abi_name: str = ""
 
 
 class Lifter:
@@ -163,6 +164,7 @@ class Lifter:
             float_params=dict(self.float_params),
             ret_fp=self.fp_ret_width,
             unmodeled=list(self.unmodeled),
+            abi_name=self.abi.name,
         )
 
     def _dedup_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
@@ -383,11 +385,50 @@ class Lifter:
         """Does the function read `reg` before any instruction writes it?"""
         return self._first_read_pos(reg) is not None
 
+    def _abi_evidence(self) -> Dict[str, int]:
+        """Stack furniture that hints at a convention, beyond argument reads.
+
+        Win64 stores incoming arguments to `[rsp+8..0x20]` (home space),
+        reserves shadow space with one `sub rsp, 0x20..0x80`, and reads its
+        first stack argument at `[rbp+0x30]`; SysV reads it at `[rbp+0x10]`.
+        Only the prologue is considered: later frames move the same offsets.
+        """
+        ev = {"home": 0, "shadow": 0, "sysv_stack": 0, "win_stack": 0}
+        win_args = {"RCX", "RDX", "R8", "R9"}
+        for insn in self.fn.insns[:16]:
+            m = (insn.mnem or "").lower()
+            ops = insn.ops
+            if (m == "sub" and len(ops) == 2 and ops[0].kind == "reg"
+                    and canon_reg(ops[0].reg) == "RSP" and ops[1].kind == "imm"):
+                if 0x20 <= ops[1].imm <= 0x80:
+                    ev["shadow"] += 1
+            if m not in ("mov", "movaps", "movups") or len(ops) != 2:
+                continue
+            dst, src = ops
+            if dst.kind == "mem" and src.kind == "reg" and canon_reg(src.reg) in win_args:
+                mem = dst.mem
+                disp = mem.disp if mem else 0
+                if (mem and mem.base in ("RSP", "ESP") and not mem.index
+                        and 8 <= disp < 0x28):
+                    ev["home"] += 1
+            if dst.kind == "reg" and src.kind == "mem":
+                mem = src.mem
+                disp = mem.disp if mem else 0
+                if mem and not mem.index and mem.base in ("RBP", "EBP"):
+                    if disp == 0x10:
+                        ev["sysv_stack"] += 1
+                    elif disp == 0x30:
+                        ev["win_stack"] += 1
+                elif (mem and not mem.index and mem.base in ("RSP", "ESP")
+                        and disp == 0x28):
+                    ev["win_stack"] += 1
+        return ev
+
     def _detect_abi(self):
         """Vote on the convention when the container does not carry one."""
         first = {r: self._first_read_pos(r)
                  for r in set(WIN64.int_args) | set(SYSV.int_args)}
-        return detect(first)
+        return detect(first, self._abi_evidence())
 
     def _merge_regs(self, cfg: CFG) -> Set[str]:
         """Registers a merge point reads: those need a variable, not an expression.

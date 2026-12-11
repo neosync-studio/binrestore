@@ -213,9 +213,11 @@ Argument registers belong to the container, not to the instruction stream: PE is
 Win64 (`rcx, rdx, r8, r9` and `xmm0-3`), ELF is SysV (`rdi, rsi, rdx, rcx, r8,
 r9` and `xmm0-7`). A register becomes a parameter when the function reads it
 before writing it, so a scratch register that is cleared first never inflates a
-signature. Raw blobs have no container, so `abi.detect` votes per function:
-`rdi`/`rsi` read before any write means SysV, everything else keeps Win64, and
-`--abi` overrides the vote. SysV float slots are assigned in read order after the
+signature. Raw blobs have no container, so `abi.detect` scores evidence per
+function: `rdi`/`rsi` reads count toward SysV; `rcx`/`r8`/`r9` reads, Win64
+home-space stores into `[rsp+8..0x20]`, one `sub rsp, 0x20..0x80` and a
+`[rbp+0x30]` stack argument count toward Win64. A tie stays Win64, and `--abi`
+overrides the vote. SysV float slots are assigned in read order after the
 integer slots -- exact for all-float and `f(int, double)` signatures, and an
 approximation when a float precedes an integer argument.
 

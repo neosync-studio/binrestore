@@ -204,7 +204,8 @@ def cmd_dec(args) -> int:
 
     for r in results:
         print("=" * 78)
-        print(f"// {r.fn.name}  @ 0x{r.fn.start:x}   {len(r.fn.insns)} insn  "
+        abi = f"  [{r.abi}]" if r.abi else ""
+        print(f"// {r.fn.name}  @ 0x{r.fn.start:x}   {len(r.fn.insns)} insn{abi}  "
               f"-> {len(r.code.splitlines())} lines  ({r.elapsed * 1000:.1f} ms)")
         print("=" * 78)
         code = r.code
