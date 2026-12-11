@@ -45,6 +45,8 @@ uint64_t c_absdiff(uint64_t a1, uint64_t a2) {
 需要 Python 3.10 以上。
 
 ```powershell
+git clone https://github.com/Neosync-Studio/binrestore.git
+cd binrestore
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
