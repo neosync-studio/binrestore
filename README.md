@@ -566,6 +566,7 @@ recovered code of your binary to someone else's endpoint.
 ```
 binrestore/
 ├── install.ps1            one-shot setup (Windows)
+├── test_run.py            run one binary through the CLI, full transcript
 ├── src/binrestore/
 │   ├── loader.py          PE / ELF / raw image loading
 │   ├── disasm.py          capstone wrapper, register canonicalisation

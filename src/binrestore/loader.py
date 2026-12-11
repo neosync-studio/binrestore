@@ -147,10 +147,6 @@ class Image:
                 f"{s.name:<12}{f'0x{s.va:x}':>18}{f'0x{s.vsize:x}':>14}"
                 f"{f'0x{s.raw_off:x}':>14}  {perm}"
             )
-        for w in self.warnings[:12]:
-            lines.append(f"warn: {w}")
-        if len(self.warnings) > 12:
-            lines.append(f"warn: ... {len(self.warnings) - 12} more")
         return "\n".join(lines)
 
 
@@ -511,15 +507,20 @@ def _load_pe(path: str) -> Image:
                 image.imports[slot] = Import(addr=slot, name=iname, dll=dll)
 
         export_dir = getattr(pe, "DIRECTORY_ENTRY_EXPORT", None)
+        forwarded = 0
         for sym in list(getattr(export_dir, "symbols", []))[:MAX_TABLE_ROWS]:
             if not sym.address:
                 continue
-            va = base + sym.address
             name = (sym.name or b"").decode("utf-8", "replace") or f"ord_{sym.ordinal}"
+            if getattr(sym, "forwarder", None):
+                forwarded += 1
+                continue
+            va = base + sym.address
             image.exports[va] = name
             image.symbols.setdefault(va, name)
-            if getattr(sym, "forwarder", None):
-                image.warnings.append(f"export {name} is a forwarder, not a body")
+        if forwarded:
+            image.warnings.append(
+                f"{forwarded} forwarded exports point into other modules and were skipped")
 
         for entry in list(getattr(pe, "DIRECTORY_ENTRY_BASERELOC", []))[:MAX_TABLE_ROWS]:
             for rel in list(getattr(entry, "entries", []))[:MAX_TABLE_ROWS]:

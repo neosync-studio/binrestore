@@ -63,6 +63,7 @@ def cmd_info(args) -> int:
     """Print sections, entry point, imports and exports."""
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
+    _loader_warnings(d.image)
     print(d.image.summary())
     if args.max_funcs:
         fns = d.analyze()
@@ -79,12 +80,12 @@ def cmd_funcs(args) -> int:
     _loader_warnings(d.image)
     fns = d.analyze()
     print(f"{len(fns)} functions found in {d.analyze_time:.2f}s\n")
-    print(f"{'address':>16}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
+    print(f"{'address':>18}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
     shown = 0
     for f in fns:
         if args.min_size and f.size < args.min_size:
             continue
-        print(f"0x{f.start:>14x}  {f.size:>6}  {len(f.insns):>5}  {f.kind:<6}  {f.name}")
+        print(f"0x{f.start:016x}  {f.size:>6}  {len(f.insns):>5}  {f.kind:<6}  {f.name}")
         shown += 1
         if args.limit and shown >= args.limit:
             break
@@ -169,7 +170,10 @@ def cmd_dec(args) -> int:
         externs = []
         for r in results:
             safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in r.fn.name)
-            path = os.path.join(args.out, f"{safe}_{r.fn.start:x}.c")
+            if f"{r.fn.start:x}" in safe:
+                path = os.path.join(args.out, f"{safe}.c")
+            else:
+                path = os.path.join(args.out, f"{safe}_{r.fn.start:x}.c")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"// {os.path.basename(args.file)}  {r.fn.name}  @ 0x{r.fn.start:x}\n")
                 f.write(f"// recovered by binrestore; {len(r.fn.insns)} instructions "

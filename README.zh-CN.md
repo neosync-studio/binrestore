@@ -403,6 +403,7 @@ binrestore dec target.exe --func sub_140001cb4 --llm
 ```
 binrestore/
 ├── install.ps1            Windows 一键安装
+├── test_run.py            跑单个文件并打印完整记录
 ├── src/binrestore/
 │   ├── loader.py          PE / ELF / raw 加载
 │   ├── disasm.py          capstone 封装、寄存器归一化
