@@ -666,6 +666,7 @@ class Lifter:
             self._insn_pos += 1
             self._record_regs(insn, lb)
             m = self._mnem(insn)
+            self._unsigned_cmp = None
             if table is not None and insn.addr == table.load_addr:
                 subject = self.regs.get(table.index_reg)
             if table is not None and table.load_addr <= insn.addr < table.jmp_addr:
@@ -674,6 +675,12 @@ class Lifter:
                 (idx < last_idx and self._mnem(blk.insns[idx + 1]) in JCC_MNEMS)
                 or (idx == last_idx and blk.term == "jcc")
             )
+            nxt_cc = ""
+            if nxt_is_jcc:
+                if idx < last_idx and self._mnem(blk.insns[idx + 1]) in JCC_MNEMS:
+                    nxt_cc = self._mnem(blk.insns[idx + 1])
+                elif blk.term == "jcc":
+                    nxt_cc = self._mnem(insn)
 
             if self._handle_frame(insn):
                 continue
@@ -722,6 +729,13 @@ class Lifter:
                 continue
 
             before = {r: id(v) for r, v in self.regs.items()}
+            if (m == "sub" and len(insn.ops) >= 2
+                    and (nxt_cc[1:] if nxt_cc.startswith("j") else nxt_cc)
+                    in ("a", "ae", "b", "be")):
+                self._unsigned_cmp = (
+                    self._read_operand(insn.ops[0], insn),
+                    self._read_operand(insn.ops[1], insn),
+                )
             out = self._handle_compute(insn)
             changed = [r for r, v in self.regs.items() if before.get(r) != id(v)]
             out.extend(self._spill_registers(changed, []))
@@ -730,7 +744,7 @@ class Lifter:
                 if m in ZF_MNEMS and insn.ops and insn.ops[0].kind == "reg":
                     dst = insn.ops[0]
                     if nxt_is_jcc:
-                        self._writeback_flags_result(dst, out)
+                        self._writeback_flags_result(dst, out, nxt_cc)
                     elif m != "sub":
                         val = self.regs.get(dst.reg)
                         self.cmp = (val, Const(0, dst.width or 64)) if val is not None else None
@@ -747,15 +761,43 @@ class Lifter:
         lb.stmts = self._cleanup(lb.stmts)
         return lb
 
-    def _writeback_flags_result(self, dst: Operand, out: List[Stmt]) -> None:
+    def _writeback_flags_result(self, dst: Operand, out: List[Stmt], cc: str = "") -> None:
         """
         Materialise the result of an arithmetic instruction that is immediately
         consumed by a jcc, e.g. `sub r10, 1; je`. Without this the decrement
         only exists inside the folded predicate and the printed condition
         refers to a value that was never updated.
+
+        Unsigned relational branches are the exception. `sub eax, 5; ja` tests
+        the borrow as well as the zero flag, so rewriting it as
+        `(x - 5) > 0` is wrong for every `x < 5`; keep the original operands
+        and render `x > 5` instead.
         """
         width = dst.width or 64
         new = self.regs.get(dst.reg)
+        inner = new
+        while isinstance(inner, Cast):
+            inner = inner.arg
+        cc = cc[1:] if cc.startswith("j") else cc
+        if cc in ("a", "ae", "b", "be"):
+            if self._unsigned_cmp is not None:
+                left, right = self._unsigned_cmp
+                plain = left
+                while isinstance(plain, Cast):
+                    plain = plain.arg
+                if isinstance(plain, Var) and plain == new:
+                    self.cmp = (new, right)
+                    return
+            original = inner if isinstance(inner, Binary) else None
+            if original is None and isinstance(new, Var):
+                for prior in reversed(out):
+                    if (isinstance(prior, Assign) and prior.dst == new
+                            and isinstance(prior.src, Binary) and prior.src.op == "-"):
+                        original = prior.src
+                        break
+            if original is not None and original.op == "-":
+                self.cmp = (original.left, original.right)
+                return
         if isinstance(new, Binary) and new.op in ("+", "-") and isinstance(new.left, Var):
             var = new.left
             if var.is_param:

@@ -22,7 +22,9 @@ from .ir import (
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
 from .naming import rename_locals
-from .opt import annotate_undefined_reads, prune_dead_stores, simplify_casts
+from .opt import (
+    annotate_undefined_reads, fix_unsigned_guards, prune_dead_stores, simplify_casts,
+)
 from .structurize import Structurer
 
 
@@ -161,6 +163,7 @@ class Decompiler:
             body.insert(0, Comment(lifted.stack_note))
         rename_locals(lifted, body)
         prune_dead_stores(body)
+        fix_unsigned_guards(body)
         simplify_casts(body)
         annotate_undefined_reads(body)
 

@@ -802,6 +802,7 @@ class Structurer:
         if len(targets) < 2:
             return False
 
+        index = next(i for i, stmt in enumerate(stmts) if stmt is node)
         slices: Dict[str, Tuple[int, int, List[Stmt]]] = {}
         join_label: Optional[str] = None
         for label in targets:
@@ -809,6 +810,8 @@ class Structurer:
             if found is None:
                 return False
             start, end, body = found
+            if start <= index:
+                return False
             raw = self._block_for_label(label)
             if raw is None:
                 return False
@@ -848,6 +851,18 @@ class Structurer:
         join_bid = self._block_for_label(join_label)
         if join_bid is None or join_bid.id in {self._block_for_label(t).id for t in targets}:
             return False
+        nxt = index + 1
+        while nxt < len(stmts) and isinstance(stmts[nxt], Comment):
+            nxt += 1
+        after = stmts[nxt] if nxt < len(stmts) else None
+        falls_into_join = (
+            (isinstance(after, Label) and after.name == join_label)
+            or (isinstance(after, Goto) and after.label == join_label)
+            or (isinstance(after, Return)
+                and not self._label_exists(stmts, join_label))
+        )
+        if not falls_into_join and not self._label_exists(stmts, join_label):
+            return False
 
         for values, body in node.cases:
             label = body[0].label
@@ -858,6 +873,8 @@ class Structurer:
         ranges = sorted(((s[0], s[1]) for s in slices.values()), reverse=True)
         for start, end in ranges:
             del stmts[start:end]
+        if not falls_into_join:
+            stmts.insert(index + 1, Goto(label=join_label))
         for label in targets:
             bid = self._block_for_label(label)
             if bid is not None:
@@ -874,6 +891,28 @@ class Structurer:
                     j += 1
                 return i, j, list(stmts[i + 1:j])
         return None
+
+    def _label_exists(self, stmts: List[Stmt], label: str) -> bool:
+        """Whether a label is defined anywhere in the statement tree."""
+        def has(target: List[Stmt]) -> bool:
+            for stmt in target:
+                if isinstance(stmt, Label) and stmt.name == label:
+                    return True
+                if isinstance(stmt, If):
+                    if has(stmt.then_body) or has(stmt.else_body):
+                        return True
+                elif isinstance(stmt, While):
+                    if has(stmt.body):
+                        return True
+                elif isinstance(stmt, Switch):
+                    for _values, body in stmt.cases:
+                        if has(body):
+                            return True
+                    if has(stmt.default):
+                        return True
+            return False
+
+        return has(stmts)
 
     def _block_for_label(self, label: str):
         """Raw CFG block for a generated loc_ label."""

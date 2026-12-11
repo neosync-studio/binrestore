@@ -115,7 +115,7 @@ def _global_value(image: Image, node: Global) -> Optional[int]:
     return value
 
 
-def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
+def _screen_insns(fn, image: Image, allow_indirect_jump: bool = False) -> Tuple[Set[str], bool]:
     """Reject a function whose machine code touches anything we cannot supply.
 
     This runs on the instruction stream rather than on the emitted body on
@@ -125,6 +125,11 @@ def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
 
     The second return value says whether the arguments must avoid zero: a
     hardware divide traps on a zero divisor, and INT64_MIN / -1 traps as well.
+
+    `allow_indirect_jump` is set for functions whose structured body contains a
+    switch. A jump-table dispatch is an indirect jump whose targets the switch
+    recognizer has already proved to be inside the function; treating it like a
+    tail call would exclude every switch from differential testing.
     """
     reasons: Set[str] = set()
     avoid_zero = False
@@ -135,7 +140,11 @@ def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
             op = insn.ops[0] if insn.ops else None
             if not (op is not None and op.kind == "imm" and op.imm != 0):
                 avoid_zero = True
-        if m.startswith(("movs", "stos", "lods", "cmps", "scas")):
+        if m in {
+            "movsb", "movsw", "movsd", "movsq", "stosb", "stosw", "stosd", "stosq",
+            "lodsb", "lodsw", "lodsd", "lodsq", "cmpsb", "cmpsw", "cmpsd", "cmpsq",
+            "scasb", "scasw", "scasd", "scasq",
+        } and not insn.ops:
             reasons.add("string op")
             continue
         if m in ("call", "ljmp"):
@@ -143,6 +152,8 @@ def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
             continue
         if m == "jmp":
             op = insn.ops[0] if insn.ops else None
+            if allow_indirect_jump and op is not None and op.kind in ("reg", "mem"):
+                continue
             if op is not None and op.kind == "reg":
                 reasons.add("indirect call")
             elif op is not None and op.kind == "imm" and not (fn.start <= op.imm < fn.end):
@@ -156,6 +167,8 @@ def _screen_insns(fn, image: Image) -> Tuple[Set[str], bool]:
             elif op.kind == "mem":
                 mem = op.mem
                 if mem is None:
+                    continue
+                if allow_indirect_jump and mem.index and mem.scale in (4, 8):
                     continue
                 base = (mem.base or "").upper()
                 if m == "lea":
@@ -193,7 +206,8 @@ def screen(body: Sequence[Stmt], image: Image, fn=None) -> dict:
     avoid_zero = False
 
     if fn is not None:
-        insn_reasons, insn_avoid_zero = _screen_insns(fn, image)
+        has_switch = any(isinstance(s, Switch) for s in _walk_stmts(body))
+        insn_reasons, insn_avoid_zero = _screen_insns(fn, image, has_switch)
         reasons |= insn_reasons
         avoid_zero = avoid_zero or insn_avoid_zero
 

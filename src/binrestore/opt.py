@@ -28,7 +28,8 @@ from typing import List, Optional, Set
 
 from .ir import (
     AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, Expr, For, Global,
-    If, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While, walk_expr,
+    Goto, If, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While,
+    walk_expr,
 )
 
 
@@ -209,10 +210,137 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
     return out
 
 
+def _goto_labels(body: List[Stmt]) -> Set[str]:
+    """Every label named by a goto anywhere in the tree."""
+    labels: Set[str] = set()
+
+    def scan(sts: List[Stmt]) -> None:
+        for s in sts:
+            if isinstance(s, Goto):
+                labels.add(s.label)
+            elif isinstance(s, If):
+                scan(s.then_body)
+                scan(s.else_body)
+            elif isinstance(s, While):
+                scan(s.body)
+            elif isinstance(s, For):
+                if s.init is not None:
+                    scan([s.init])
+                scan(s.body)
+                if s.step is not None:
+                    scan([s.step])
+            elif isinstance(s, Switch):
+                for _values, case in s.cases:
+                    scan(case)
+                scan(s.default)
+
+    scan(body)
+    return labels
+
+
+def _prune_goto_list(body: List[Stmt], keep: Set[str], escaped: Set[str]) -> List[Stmt]:
+    """Drop only stores whose destination is never read anywhere.
+
+    A backward linear liveness walk is unsound once a label joins several
+    predecessor blocks: the last store on one path kills the live set for the
+    stores on every other path. Until the optimizer has a real CFG, functions
+    that contain goto keep every store to a variable read anywhere in the
+    function and discard only destinations that are never read at all.
+    """
+    out: List[Stmt] = []
+    for s in body:
+        if isinstance(s, Assign) and isinstance(s.dst, Var):
+            key = s.dst.key
+            if key not in keep and key not in escaped and not _has_call(s.src):
+                continue
+        elif isinstance(s, If):
+            s.then_body = _prune_goto_list(s.then_body, keep, escaped)
+            s.else_body = _prune_goto_list(s.else_body, keep, escaped)
+        elif isinstance(s, While):
+            s.body = _prune_goto_list(s.body, keep, escaped)
+        elif isinstance(s, For):
+            if s.init is not None:
+                init = _prune_goto_list([s.init], keep, escaped)
+                s.init = init[0] if init else None
+            s.body = _prune_goto_list(s.body, keep, escaped)
+            if s.step is not None:
+                step = _prune_goto_list([s.step], keep, escaped)
+                s.step = step[0] if step else None
+        elif isinstance(s, Switch):
+            s.cases = [(values, _prune_goto_list(case, keep, escaped))
+                       for values, case in s.cases]
+            s.default = _prune_goto_list(s.default, keep, escaped)
+        out.append(s)
+    return out
+
+
+def fix_unsigned_guards(body: List[Stmt]) -> int:
+    """Recover `x > k` from `t = x - k; if (t > 0)`.
+
+    `sub` updates the destination before the following `ja` is rendered, so a
+    guard that tests the borrow can survive as a comparison against the
+    wrapped difference. The subtraction and the comparison are adjacent at
+    -O0; rewriting the comparison to the pre-subtraction value is exact for
+    unsigned ranges and avoids reporting a default arm for small inputs.
+    """
+    changed = 0
+
+    def scan(sts: List[Stmt]) -> None:
+        nonlocal changed
+        for i, s in enumerate(sts):
+            if isinstance(s, If):
+                cond = s.cond
+                if (isinstance(cond, Binary) and cond.op == ">"
+                        and isinstance(cond.left, Var)
+                        and isinstance(cond.right, Const)
+                        and isinstance(cond.right.value, int)
+                        and cond.right.value >= 0):
+                    key = cond.left.key
+                    for j in range(i - 1, max(i - 5, -1), -1):
+                        prev = sts[j]
+                        if not (isinstance(prev, Assign) and isinstance(prev.dst, Var)
+                                and prev.dst.key == key
+                                and isinstance(prev.src, Binary) and prev.src.op == "-"
+                                and isinstance(prev.src.left, Var)
+                                and prev.src.left.key == key
+                                and isinstance(prev.src.right, Const)
+                                and isinstance(prev.src.right.value, int)):
+                            continue
+                        for k in range(j - 1, max(j - 5, -1), -1):
+                            earlier = sts[k]
+                            if (isinstance(earlier, Assign) and isinstance(earlier.dst, Var)
+                                    and earlier.dst.key == key):
+                                s.cond = Binary(">", earlier.src, prev.src.right,
+                                                cond.width)
+                                changed += 1
+                                break
+                        break
+                scan(s.then_body)
+                scan(s.else_body)
+            elif isinstance(s, While):
+                scan(s.body)
+            elif isinstance(s, For):
+                if s.init is not None:
+                    scan([s.init])
+                scan(s.body)
+                if s.step is not None:
+                    scan([s.step])
+            elif isinstance(s, Switch):
+                for _values, case in s.cases:
+                    scan(case)
+                scan(s.default)
+
+    scan(body)
+    return changed
+
+
 def prune_dead_stores(body: List[Stmt]) -> int:
     """Drop assignments no later statement can observe; return how many went."""
     before = _count(body)
     escaped = _escaped_keys(body)
+    if _goto_labels(body):
+        body[:] = _prune_goto_list(body, _all_reads(body), escaped)
+        return before - _count(body)
     live: Set[str] = set()
     pruned = _prune_list(body, live, escaped)
     body[:] = pruned

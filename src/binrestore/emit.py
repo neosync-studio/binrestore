@@ -233,6 +233,8 @@ class Emitter:
             inner = e.addr
             t = type_of(e.width, fp=e.fp)
             if isinstance(inner, Global):
+                if e.fp:
+                    return f"*({t}*)&{self.expr(inner)}"
                 return self.expr(inner)
             if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
                 return f"*({t}*)&{self.var_name(inner.target)}"
