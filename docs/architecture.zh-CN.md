@@ -781,3 +781,21 @@ Rust/Python 签名使用；解码失败原样返回。
 读写方向和字符串内容；`dec --func` 在伪代码末尾打印这份列表，批量模式和 `--out`
 文件不附加，避免改变既有 C 基线。只读字符串的内容由 `Image.display_strings` 提供，
 与 `display_globals` 来自同一次只读段扫描。
+
+## 31. switch case 内联：只吃单块、单汇合、无穿透（2026-12）
+
+`lift._handle_switch` 已经产出带 case 值和目标标签的 `Switch` 节点，目标块随后由
+structurer 的 `_append_leftovers` 以 `Label + goto loc_<addr>` 的形式落到函数末尾。
+`_inline_switch_cases` 只在这个语句树上做重排，不重新识别跳转表，也不改 CFG 或
+lift 结果。
+
+内联条件全部满足才执行，否则整个 switch 保持原样：每个 case 目标都存在且属于当前
+函数；每个目标都是单个基本块，块内只有赋值、调用、注释或 return；没有嵌套 if、
+while、switch、for、break、continue；没有块内标签；所有非 return 分支都跳到同一个
+汇合块；没有 case 穿透；目标标签没有被其他 goto 引用。满足后把 case 目标切片从
+顶层移入 `Switch.cases`，去掉尾部的 `goto 汇合块`，并清掉空的 leftover 注释。
+
+第一版对 `-O0` 的 dense_pick 不生效是预期行为：它的 case 0 从 `loc_...038` 经过
+`loc_...04d` 到 `loc_...066`，跨了三个基本块，还带条件分支。严格单块规则宁可保留
+`goto`，也不把多块 case 拼成看似漂亮的错误结构。`single_block_switch` 里的
+单块 store、非零 case 起点和 call 三种形态会真正内联，生成的 C 已通过编译检查。
