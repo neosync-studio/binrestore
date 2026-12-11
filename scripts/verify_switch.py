@@ -20,9 +20,11 @@ from binrestore.pipeline import Decompiler
 
 SOURCE = ROOT / "samples" / "verify" / "dense_switch.c"
 OFFSET_SOURCE = ROOT / "samples" / "verify" / "dense_switch_offset.c"
+NEGATIVE_SOURCE = ROOT / "samples" / "verify" / "switch_negatives.c"
 OUT = ROOT / "out" / "verify" / "switch"
 TARGET = OUT / "dense_switch_o0.dll"
 OFFSET_TARGET = OUT / "dense_switch_offset_o0.dll"
+NEGATIVE_TARGET = OUT / "switch_negatives_o0.dll"
 
 
 def build(source: Path, target: Path) -> None:
@@ -52,8 +54,11 @@ def main() -> int:
     """Decompile dense switches and require structured Switch nodes."""
     build(SOURCE, TARGET)
     build(OFFSET_SOURCE, OFFSET_TARGET)
+    build(NEGATIVE_SOURCE, NEGATIVE_TARGET)
     code = cases(TARGET, "dense_pick")
     offset_code = cases(OFFSET_TARGET, "offset_pick")
+    sparse_code = cases(NEGATIVE_TARGET, "sparse_pick")
+    data_code = cases(NEGATIVE_TARGET, "data_pick")
     checks = [
         ("switch present", "switch (" in code),
         ("case 0", "case 0x0:" in code),
@@ -61,6 +66,8 @@ def main() -> int:
         ("no raw indirect dispatch", "(*(br_fn)" not in code),
         ("non-zero base switch", "switch (" in offset_code),
         ("non-zero base case 9", "case 0x9:" in offset_code),
+        ("sparse cases stay if chain", "switch (" not in sparse_code),
+        ("data table stays a load", "switch (" not in data_code),
     ]
     failures = 0
     for label, ok in checks:

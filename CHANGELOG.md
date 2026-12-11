@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A data scan decompiles every discovered function once and is therefore only
   triggered for non-executable targets unless `--data` is explicit.
 
+### Tests
+- `switch_negatives.c` adds a sparse case switch and a read-only data table;
+  `verify_switch` now requires neither to become a `Switch` node, 8 checks.
+
 ## [0.3.9] - 2026-12-12
 
 ### Added

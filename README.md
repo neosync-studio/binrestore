@@ -670,7 +670,8 @@ binrestore/
 ├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,
 │                            widths, locals, leaf branches and float slots
 ├── scripts/verify_switch.py compile dense switches at -O0 and require
-│                            structured Switch nodes with cases 0 through 9
+│                            structured Switch nodes with cases 0 through 9;
+│                            sparse cases and read-only data tables stay if/load
 ├── scripts/verify_display_globals.py  check read-only string names and
 │                            globals-file declaration consistency
 ├── scripts/verify_data_xref.py  check direct global reads/writes and CLI
