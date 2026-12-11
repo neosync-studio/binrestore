@@ -245,9 +245,22 @@ SAMPLE_DEAD_STORE = bytes([
     0xC3,
 ])
 
+SAMPLE_LATE_ASSIGN = bytes([
+    0x31, 0xC0,
+    0x31, 0xC9,
+    0x41, 0x83, 0xFA, 0x0A,
+    0x7D, 0x06,
+    0x01, 0xC8,
+    0xFF, 0xC1,
+    0xEB, 0xF4,
+    0xBA, 0x05, 0x00, 0x00, 0x00,
+    0xC3,
+])
+
 CASES = [
     ("loop", SAMPLE_LOOP, ["while", "return"]),
-    ("dead_store", SAMPLE_DEAD_STORE, ["while", "never assigned in this function"], ["= a1;"]),
+    ("dead_store", SAMPLE_DEAD_STORE, ["while", "never assigned before the loop"], ["= a1;"]),
+    ("late_assign", SAMPLE_LATE_ASSIGN, ["while", "never assigned before the loop"], ["= a1;"]),
     ("loop_bound", SAMPLE_LOOP_BOUND, ["while"], ["never assigned in this function"]),
     ("abi_win64", SAMPLE_ABI_WIN64, ["uint64_t a1"], ["a2"]),
     ("arg_written", SAMPLE_ARG_WRITTEN, ["entry()"], ["a1"]),

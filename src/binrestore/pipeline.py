@@ -33,6 +33,7 @@ class DecompiledFunction:
     params: int = 0
     elapsed: float = 0.0
     abi: str = ""
+    abi_debug: str = ""
     calls: List[str] = field(default_factory=list)
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
 
@@ -95,6 +96,7 @@ class Decompiler:
         return DecompiledFunction(
             fn=fn, cfg=cfg, lifted=lifted, body=body, code=code,
             params=params, elapsed=time.time() - t0, abi=lifted.abi_name,
+            abi_debug=lifted.abi_debug,
             calls=calls, unmodeled=list(lifted.unmodeled),
         )
 

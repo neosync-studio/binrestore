@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.2. Research code, not a product.
+> Status: preview build 0.3.3. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -125,7 +125,12 @@ the question outright:
 
 ```bash
 binrestore dec dump.bin --mode raw --abi sysv --func entry
+binrestore dec dump.bin --mode raw --abi-debug --func entry
 ```
+
+The second form prints the vote totals and the stack evidence behind them, so a
+misclassified function can be diagnosed without editing the detector. PE and
+ELF signatures do not vote: their convention comes from the container.
 
 A header that is neither `MZ` nor ELF is refused in auto mode:
 
@@ -270,15 +275,22 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   statement can read, so `rcx = a1; rcx = 0;` prints as one line instead of two,
   and a local written once and never consumed never reaches the output.
 - Undefined loop bounds are called out: when a `while`/`for` condition reads a
-  variable the function never assigns, the line above the loop reads
-  `// [WARN] r_rdi ... never assigned in this function`, so a broken reaching
-  definition is visible instead of being masked by the zero initialiser.
+  variable that has no assignment before the loop, the line above the loop reads
+  `// [WARN] r_rdi ... never assigned before the loop`, so a broken reaching
+  definition is visible instead of being masked by the zero initialiser. A
+  `do`/`while` is tested after its body, so assignments in that body do count.
 - Arguments follow the ABI, not a guess: SysV `rdi`/`rsi` and Win64
   `rcx`/`rdx`/`r8`/`r9` become `a1..aN` when read before written, ELF float
   arguments arrive as typed parameters (`double half(double a1)`), and a raw
   blob is classified per function from weighted evidence -- argument reads plus
   Win64 home space, shadow space and stack-argument offsets -- with `--abi` as
-  the manual override.
+  the manual override. For mixed SysV signatures the callee's first read order
+  decides whether `xmm0` is `a1` or `a2`, so both `f(int, double)` and
+  `f(double, int)` keep their parameter order; `--abi-debug` prints the vote
+  breakdown when a raw function is classified wrongly.
+- Only x86-64 containers are accepted: a 32-bit PE/ELF, or an ARM ELF, is
+  rejected at load time with `only x86-64 binaries are supported` instead of
+  failing later inside the x86-64 lifter.
 - Import thunks carry the import's name: a stub whose body is
   `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
   import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.

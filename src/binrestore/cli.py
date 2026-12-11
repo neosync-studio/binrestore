@@ -207,6 +207,8 @@ def cmd_dec(args) -> int:
         abi = f"  [{r.abi}]" if r.abi else ""
         print(f"// {r.fn.name}  @ 0x{r.fn.start:x}   {len(r.fn.insns)} insn{abi}  "
               f"-> {len(r.code.splitlines())} lines  ({r.elapsed * 1000:.1f} ms)")
+        if getattr(args, "abi_debug", False) and r.abi_debug:
+            print(f"// [abi] {r.abi_debug}")
         print("=" * 78)
         code = r.code
         if args.llm:
@@ -366,6 +368,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--abi", default="auto", choices=["auto", "win64", "sysv"],
                     help="calling convention for argument registers "
                          "(auto: PE=win64, ELF=sysv, raw=detected)")
+    sp.add_argument("--abi-debug", action="store_true",
+                    help="print the raw-mode ABI vote breakdown for each function")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")

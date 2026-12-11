@@ -27,7 +27,7 @@ from dataclasses import fields, is_dataclass
 from typing import List, Optional, Set
 
 from .ir import (
-    AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, For, Global,
+    AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, Expr, For, Global,
     If, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While, walk_expr,
 )
 
@@ -151,11 +151,13 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
             continue
         if isinstance(s, If):
             cond_reads = _reads(s.cond)
-            branch_reads = _all_reads(s.then_body) | _all_reads(s.else_body)
-            s.then_body = _prune_list(s.then_body, live | branch_reads, escaped)
-            s.else_body = _prune_list(s.else_body, live | branch_reads, escaped)
+            then_live = set(live)
+            s.then_body = _prune_list(s.then_body, then_live, escaped)
+            else_live = set(live)
+            s.else_body = _prune_list(s.else_body, else_live, escaped)
             live.update(cond_reads)
-            live.update(branch_reads)
+            live.update(then_live)
+            live.update(else_live)
             out.append(s)
             continue
         if isinstance(s, While):
@@ -175,13 +177,18 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
             out.append(s)
             continue
         if isinstance(s, Switch):
-            case_reads = _reads(s.value) | _all_reads(s.default)
-            for _, case in s.cases:
-                case_reads |= _all_reads(case)
-            for idx, (values, case) in enumerate(s.cases):
-                s.cases[idx] = (values, _prune_list(case, live | case_reads, escaped))
-            s.default = _prune_list(s.default, live | case_reads, escaped)
-            live.update(case_reads)
+            merged: Set[str] = set()
+            cases = []
+            for values, case in s.cases:
+                case_live = set(live)
+                cases.append((values, _prune_list(case, case_live, escaped)))
+                merged |= case_live
+            default_live = set(live)
+            s.default = _prune_list(s.default, default_live, escaped)
+            s.cases = cases
+            live.update(_reads(s.value))
+            live.update(merged)
+            live.update(default_live)
             out.append(s)
             continue
         if isinstance(s, CallStmt):
@@ -336,18 +343,19 @@ def _cond_vars(cond) -> List[Var]:
 
 
 def annotate_undefined_reads(body: List[Stmt]) -> int:
-    """Flag loop conditions that read a variable the function never assigns.
+    """Flag loop conditions that read a variable before any assignment reaches them.
 
-    A register read before any write means the lift could not find a reaching
+    A register read before a write means the lift could not find a reaching
     definition: either the original code is undefined there, or the data flow
-    broke. Either way the condition cannot be trusted, so say so in the output
-    instead of letting a zero initialiser pretend it is known.
+    broke. The scan keeps a set of variables assigned so far while walking the
+    statement tree, so a loop that is tested before the only assignment is
+    still reported; a whole-function pre-scan would hide exactly that case.
+    Branch joins use the union of both exits, which is conservative: it may
+    miss a path where one arm skipped the assignment, but it never invents a
+    warning for a value that is defined on every path reaching the loop.
     """
-    assigned: Set[str] = set()
     params: Set[str] = set()
     for s in _walk_stmts(body):
-        if isinstance(s, Assign) and isinstance(s.dst, Var):
-            assigned.add(s.dst.key)
         for expr in _stmt_exprs(s):
             for node in walk_expr(expr):
                 if isinstance(node, Var) and node.is_param:
@@ -355,34 +363,60 @@ def annotate_undefined_reads(body: List[Stmt]) -> int:
 
     warned: Set[str] = set()
 
-    def annotate_list(stmts: List[Stmt]) -> List[Stmt]:
-        """Insert a warning comment above loops with undefined conditions."""
-        out: List[Stmt] = []
-        for s in stmts:
-            if isinstance(s, (While, For)):
-                for var in _cond_vars(s.cond):
-                    if var.key in assigned or var.key in params or var.key in warned:
-                        continue
-                    warned.add(var.key)
-                    out.append(Comment(
-                        f"[WARN] {var.name or var.key} is read by the loop condition "
-                        "but never assigned in this function; the value is undefined"))
-                if isinstance(s, While):
-                    s.body = annotate_list(s.body)
-                else:
-                    if s.init is not None:
-                        s.init = annotate_list([s.init])[0]
-                    if s.step is not None:
-                        s.step = annotate_list([s.step])[0]
-                    s.body = annotate_list(s.body)
-            elif isinstance(s, If):
-                s.then_body = annotate_list(s.then_body)
-                s.else_body = annotate_list(s.else_body)
-            elif isinstance(s, Switch):
-                s.cases = [(vals, annotate_list(case)) for vals, case in s.cases]
-                s.default = annotate_list(s.default)
-            out.append(s)
-        return out
+    def warn_cond(cond: Optional[Expr], known: Set[str], out: List[Stmt]) -> None:
+        """Append one warning per undefined variable in a loop condition."""
+        for var in _cond_vars(cond):
+            if var.key in known or var.key in params or var.key in warned:
+                continue
+            warned.add(var.key)
+            out.append(Comment(
+                f"[WARN] {var.name or var.key} is read by the loop condition "
+                "but never assigned before the loop; the value is undefined"))
 
-    body[:] = annotate_list(body)
+    def process(stmts: List[Stmt], assigned_in: Set[str]) -> tuple[List[Stmt], Set[str]]:
+        """Walk one statement list in order, returning its output and assigned set."""
+        out: List[Stmt] = []
+        assigned = set(assigned_in)
+        for s in stmts:
+            if isinstance(s, While):
+                if s.do_while:
+                    s.body, body_out = process(s.body, set(assigned))
+                    check_set = assigned | body_out
+                    warn_cond(s.cond, check_set, out)
+                    assigned |= body_out
+                else:
+                    warn_cond(s.cond, assigned, out)
+                    s.body, body_out = process(s.body, set(assigned))
+                    assigned |= body_out
+            elif isinstance(s, For):
+                if s.init is not None:
+                    init, assigned = process([s.init], assigned)
+                    s.init = init[0]
+                warn_cond(s.cond, assigned, out)
+                s.body, body_out = process(s.body, set(assigned))
+                assigned |= body_out
+                if s.step is not None:
+                    step, step_out = process([s.step], set(assigned))
+                    s.step = step[0]
+                    assigned |= step_out
+            elif isinstance(s, If):
+                s.then_body, then_out = process(s.then_body, set(assigned))
+                s.else_body, else_out = process(s.else_body, set(assigned))
+                assigned |= then_out | else_out
+            elif isinstance(s, Switch):
+                cases = []
+                merged: Set[str] = set()
+                for vals, case in s.cases:
+                    new_case, case_out = process(case, set(assigned))
+                    cases.append((vals, new_case))
+                    merged |= case_out
+                s.cases = cases
+                s.default, default_out = process(s.default, set(assigned))
+                assigned |= merged | default_out
+            elif isinstance(s, Assign) and isinstance(s.dst, Var):
+                assigned.add(s.dst.key)
+            out.append(s)
+        return out, assigned
+
+    body[:], _ = process(body, set())
     return len(warned)

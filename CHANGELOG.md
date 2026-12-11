@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-11
+
+### Fixed
+- SysV mixed signatures no longer swap types. Parameter slots are assigned by
+  the order the callee first reads the incoming registers, so `f(int, double)`
+  recovers `(uint64_t a1, double a2)` and `f(double, int)` recovers
+  `(double a1, uint64_t a2)`. Starting the SysV float index at zero would have
+  fixed the second case but broken the first; the old
+  `len(int_used) + len(float_params)` formula only handled integer-first order.
+- ABI voting now looks at the first 16 instructions when deciding whether a
+  register is an incoming argument. A read in the middle of a function is a
+  temporary, not prologue evidence, and no longer adds points.
+- Stack-argument evidence follows `sub rsp, N`: `rsp`-relative reads are
+  compared against the entry stack pointer, and every `rbp` slot above the
+  return address counts, instead of only `rbp+0x10` / `rbp+0x30` / `rsp+0x28`.
+- Undefined-read warnings walk the statement tree in order instead of
+  pre-scanning the whole function, so a loop tested before the only assignment
+  is reported. `do`/`while` checks its body first, so an assignment there is
+  not a false positive.
+- Dead-store liveness processes each `if`/`switch` branch from its own exit
+  set and merges the branch entry sets, instead of seeding every branch with
+  the union of all reads in all branches. More dead stores are removed without
+  dropping a store that a branch actually observes.
+- A 32-bit PE/ELF, or a non-x86-64 ELF, is rejected at load time with
+  `only x86-64 binaries are supported` instead of failing inside the x86-64
+  lifter.
+
+### Added
+- `--abi-debug` prints the raw-mode vote breakdown per function: SysV/Win64
+  totals, the first-read positions, and the stack evidence counts.
+- `abi.DetectWeights` centralises the vote weights; `abi.score` exposes the
+  totals that `detect` uses.
+- `Abi.capacity` and bounds-checked SSE slot lookup keep invented `a7`/`a15`
+  parameters out of the signature.
+- `samples/verify/abi_probe.c` gains `flip(double, int)`; `verify_abi.py` now
+  checks ten signatures (five per ABI), and the selftest covers a loop whose
+  assignment appears after the condition (36 checks total).
+
 ## [0.3.2] - 2026-12-11
 
 ### Added

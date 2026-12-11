@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.2。这是研究代码，不是成品。
+> 状态：预览版 0.3.3。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -107,7 +107,10 @@ Error: Strict mode enabled. Unmodeled instruction 'vmovups' encountered at 0x180
 
 ```bash
 binrestore dec dump.bin --mode raw --abi sysv --func entry
+binrestore dec dump.bin --mode raw --abi-debug --func entry
 ```
+
+第二条命令会打印投票总分和栈证据，识别错了不用改代码就能看到原因。PE/ELF 不投票，约定直接来自容器。
 
 文件头既不是 `MZ` 也不是 ELF 时，auto 模式直接拒绝：
 
@@ -163,8 +166,9 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   也照样认得出来；最后一次标量写落在 `xmm0` 而不是 `rax` 的函数，返回类型是
   `float`/`double`，`return *(float*)&xmm0;`。
 - 死赋值不再输出：结构树上的逆向活跃分析会删掉后面没有任何语句读取的赋值，`rcx = a1; rcx = 0;` 只留一行，写过一次却没人用的局部变量也进不了伪代码。
-- 未定义循环边界会标注：`while`/`for` 的条件读了整个函数从没赋过值的变量时，循环上方会打印 `// [WARN] r_rdi ... never assigned in this function`，让断掉的定义到达关系可见，而不是被零初始化悄悄掩盖。
-- 参数按 ABI 识别而不是靠猜：SysV 的 `rdi`/`rsi`、Win64 的 `rcx`/`rdx`/`r8`/`r9` 只要先读后写就变成 `a1..aN`；ELF 的浮点参数是有类型的形参（`double half(double a1)`）；裸二进制按加权证据逐函数判定（参数寄存器读取 + Win64 的 home space、shadow space、栈实参偏移），`--abi` 可以一锤定音。
+- 未定义循环边界会标注：`while`/`for` 的条件读了循环之前没有赋过值的变量时，循环上方会打印 `// [WARN] r_rdi ... never assigned before the loop`，让断掉的定义到达关系可见，而不是被零初始化悄悄掩盖；`do`/`while` 的条件在循环体之后才判断，循环体里的赋值算有效。
+- 参数按 ABI 识别而不是靠猜：SysV 的 `rdi`/`rsi`、Win64 的 `rcx`/`rdx`/`r8`/`r9` 只要先读后写就变成 `a1..aN`；ELF 的浮点参数是有类型的形参（`double half(double a1)`）；裸二进制按加权证据逐函数判定（参数寄存器读取 + Win64 的 home space、shadow space、栈实参偏移），`--abi` 可以一锤定音。SysV 混合签名按被调函数首次读取参数寄存器的顺序决定 `xmm0` 是 `a1` 还是 `a2`，所以 `f(int, double)` 和 `f(double, int)` 都不会错位；`--abi-debug` 会打印裸函数的投票明细。
+- 只接受 x86-64 容器：32 位 PE/ELF、ARM ELF 在加载阶段直接报 `only x86-64 binaries are supported`，不会拖到 x86-64 提升器里才出现无意义错误。
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
 - 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。

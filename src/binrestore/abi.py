@@ -28,6 +28,11 @@ class Abi:
     stack_arg_offset: int
     shadow_space: int
 
+    @property
+    def capacity(self) -> int:
+        """Upper bound on distinct register argument slots."""
+        return len(self.int_args) + len(self.float_args)
+
 
 WIN64 = Abi(name="win64",
             int_args=("RCX", "RDX", "R8", "R9"),
@@ -44,6 +49,24 @@ SYSV = Abi(name="sysv",
 CHOICES = ("auto", "win64", "sysv")
 
 
+@dataclass(frozen=True)
+class DetectWeights:
+    """Point values used by `detect`; one place to tune raw-blob voting."""
+
+    rdi: int = 3
+    rsi: int = 2
+    sysv_stack: int = 2
+    rcx: int = 2
+    r8: int = 1
+    r9: int = 1
+    home: int = 3
+    shadow: int = 1
+    win_stack: int = 2
+
+
+WEIGHTS = DetectWeights()
+
+
 def resolve(override: str, fmt: str) -> Optional[Abi]:
     """Abi implied by the format, or None when the caller must detect one."""
     choice = (override or "auto").strip().lower()
@@ -58,8 +81,26 @@ def resolve(override: str, fmt: str) -> Optional[Abi]:
     return None
 
 
+def score(first_read: Dict[str, Optional[int]],
+          evidence: Optional[Dict[str, int]] = None,
+          weights: DetectWeights = WEIGHTS) -> Tuple[int, int]:
+    """Return `(sysv, win64)` point totals for one function."""
+    ev = evidence or {}
+    sysv = weights.rdi * (first_read.get("RDI") is not None)
+    sysv += weights.rsi * (first_read.get("RSI") is not None)
+    sysv += weights.sysv_stack * ev.get("sysv_stack", 0)
+    win = weights.rcx * (first_read.get("RCX") is not None)
+    win += weights.r8 * (first_read.get("R8") is not None)
+    win += weights.r9 * (first_read.get("R9") is not None)
+    win += weights.home * ev.get("home", 0)
+    win += min(ev.get("shadow", 0), 1) * weights.shadow
+    win += weights.win_stack * ev.get("win_stack", 0)
+    return sysv, win
+
+
 def detect(first_read: Dict[str, Optional[int]],
-           evidence: Optional[Dict[str, int]] = None) -> Abi:
+           evidence: Optional[Dict[str, int]] = None,
+           weights: DetectWeights = WEIGHTS) -> Abi:
     """Pick the convention a raw blob most likely follows.
 
     Two families of hints, weighted because none is conclusive alone:
@@ -68,19 +109,10 @@ def detect(first_read: Dict[str, Optional[int]],
       argument under SysV; `rcx`/`r8`/`r9` lean Win64, though SysV also uses
       them (`rcx` is the fourth argument, `r8`/`r9` the fifth and sixth).
     * stack furniture. A store into `[rsp+8..0x20]` is Win64 home space, a
-      `sub rsp, 0x20..0x60` is its shadow space, `[rbp+0x30]` is the first
+      `sub rsp, 0x20..0x80` is its shadow space, `[rbp+0x30]` is the first
       Win64 stack argument, and `[rbp+0x10]` is the first SysV one.
 
     A tie stays with Win64: raw dumps come from Windows more often than not.
     """
-    ev = evidence or {}
-    sysv = 3 * (first_read.get("RDI") is not None)
-    sysv += 2 * (first_read.get("RSI") is not None)
-    sysv += 2 * ev.get("sysv_stack", 0)
-    win = 2 * (first_read.get("RCX") is not None)
-    win += first_read.get("R8") is not None
-    win += first_read.get("R9") is not None
-    win += 3 * ev.get("home", 0)
-    win += min(ev.get("shadow", 0), 1)
-    win += 2 * ev.get("win_stack", 0)
+    sysv, win = score(first_read, evidence, weights)
     return SYSV if sysv > win else WIN64

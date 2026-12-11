@@ -217,9 +217,16 @@ signature. Raw blobs have no container, so `abi.detect` scores evidence per
 function: `rdi`/`rsi` reads count toward SysV; `rcx`/`r8`/`r9` reads, Win64
 home-space stores into `[rsp+8..0x20]`, one `sub rsp, 0x20..0x80` and a
 `[rbp+0x30]` stack argument count toward Win64. A tie stays Win64, and `--abi`
-overrides the vote. SysV float slots are assigned in read order after the
-integer slots -- exact for all-float and `f(int, double)` signatures, and an
-approximation when a float precedes an integer argument.
+overrides the vote. The vote only looks at the first 16 instructions, so a
+register reused in the middle of a function does not masquerade as an argument.
+SysV keeps integer and SSE arguments in separate sequences; parameter slots are
+assigned by the order the callee first reads the incoming registers, which is
+source order at `-O0`. `f(int, double)` and `f(double, int)` therefore both
+recover the right type on the right slot; the heuristic can still invert a
+mixed signature when an optimiser reorders the first uses. `--abi-debug` prints
+the per-function vote (`--abi` is still the hard override), and `Abi.capacity`
+plus bounds-checked SSE lookups keep a slot beyond the register table from
+printing as `a7`/`a15`.
 
 ### Flags
 
@@ -775,7 +782,7 @@ tail element was never processed. A byte/word read now falls back to the argumen
 itself when the register's first write in the function lies after the current
 instruction, printing `(uint8_t)a2 & 1`. The fallback only covers the Windows
 integer argument registers at the time; 0.3.2 added SysV float argument slots,
-with the mixed-order limit described above.
+and 0.3.3 assigns mixed slots by the callee's first-read order.
 
 Verification compares bit patterns, not approximations: the decompiled text is
 compiled into a DLL and run against the original on 344 inputs -- count <= 0, one

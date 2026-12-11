@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-from .abi import SYSV, WIN64, detect, resolve
+from .abi import SYSV, WIN64, resolve, score
 from .cfg import Block, CFG
 from .disasm import (
     JCC_MNEMS, Disassembler, Insn, MemRef, Operand, canon_reg,
@@ -120,6 +120,7 @@ class LiftedFunction:
     ret_fp: Optional[int] = None
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
     abi_name: str = ""
+    abi_debug: str = ""
 
 
 class Lifter:
@@ -138,8 +139,17 @@ class Lifter:
         """Lift a whole function: find merge registers, then walk every block."""
         self.fn = fn
         fixed = resolve(self.abi_choice, self.image.fmt)
-        self.abi = fixed if fixed is not None else self._detect_abi()
+        self._abi_debug = ""
+        if fixed is not None:
+            self.abi = fixed
+            if self.abi_choice in ("win64", "sysv"):
+                self._abi_debug = f"forced {fixed.name} (--abi)"
+            else:
+                self._abi_debug = f"container {self.image.fmt} -> {fixed.name}"
+        else:
+            self.abi = self._detect_abi()
         self._arg_regs = list(self.abi.int_args)
+        self._arg_slot = self._assign_arg_slots()
         self.stackvars: Dict[str, Var] = {}
         self.globals: Dict[int, Global] = {}
         self.regvars: Dict[str, Var] = {}
@@ -165,6 +175,7 @@ class Lifter:
             ret_fp=self.fp_ret_width,
             unmodeled=list(self.unmodeled),
             abi_name=self.abi.name,
+            abi_debug=self._abi_debug,
         )
 
     def _dedup_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
@@ -257,7 +268,9 @@ class Lifter:
             var = self._reg_var(reg)
             self.regs[reg] = var
             if reg in self._arg_regs and reg != "RAX" and self._reads_before_write(reg):
-                idx = self._arg_regs.index(reg)
+                idx = self._arg_slot.get(reg)
+                if idx is None or idx >= self.abi.capacity:
+                    continue
                 self.params_used.add(idx)
                 self._seed_assigns.append(Assign(
                     dst=var, src=Var(key=f"arg:{idx}", name=f"a{idx + 1}",
@@ -358,14 +371,16 @@ class Lifter:
                     out.add(r)
         return out
 
-    def _first_read_pos(self, reg: str) -> Optional[int]:
+    def _first_read_pos(self, reg: str, limit: Optional[int] = None) -> Optional[int]:
         """Index of the instruction that first reads `reg` before writing it.
 
         A mnemonic outside NON_WRITE_FIRST writes its first operand, which is
         why `movq rsi, xmm0` must not count as a read of `rsi` even though
-        `movq` is missing from WRITES_FIRST.
+        `movq` is missing from WRITES_FIRST. `limit` truncates the scan to a
+        prologue window, which is all the raw-ABI vote is allowed to see.
         """
-        for n, insn in enumerate(self.fn.insns):
+        insns = self.fn.insns if limit is None else self.fn.insns[:limit]
+        for n, insn in enumerate(insns):
             m = (insn.mnem or "").lower()
             ops = insn.ops
             for i, op in enumerate(ops):
@@ -391,10 +406,15 @@ class Lifter:
         Win64 stores incoming arguments to `[rsp+8..0x20]` (home space),
         reserves shadow space with one `sub rsp, 0x20..0x80`, and reads its
         first stack argument at `[rbp+0x30]`; SysV reads it at `[rbp+0x10]`.
-        Only the prologue is considered: later frames move the same offsets.
+        Only the prologue is considered. `rsp`-relative offsets are compared
+        against the entry stack pointer by subtracting the frame size seen so
+        far, so a local frame no longer hides the stack arguments, while
+        `rbp`-relative reads keep their fixed offsets and accept every
+        argument slot above the return address, not just the first one.
         """
         ev = {"home": 0, "shadow": 0, "sysv_stack": 0, "win_stack": 0}
         win_args = {"RCX", "RDX", "R8", "R9"}
+        rsp_delta = 0
         for insn in self.fn.insns[:16]:
             m = (insn.mnem or "").lower()
             ops = insn.ops
@@ -402,6 +422,10 @@ class Lifter:
                     and canon_reg(ops[0].reg) == "RSP" and ops[1].kind == "imm"):
                 if 0x20 <= ops[1].imm <= 0x80:
                     ev["shadow"] += 1
+                rsp_delta += ops[1].imm
+            elif (m == "add" and len(ops) == 2 and ops[0].kind == "reg"
+                    and canon_reg(ops[0].reg) == "RSP" and ops[1].kind == "imm"):
+                rsp_delta -= ops[1].imm
             if m not in ("mov", "movaps", "movups") or len(ops) != 2:
                 continue
             dst, src = ops
@@ -415,20 +439,69 @@ class Lifter:
                 mem = src.mem
                 disp = mem.disp if mem else 0
                 if mem and not mem.index and mem.base in ("RBP", "EBP"):
-                    if disp == 0x10:
+                    if 0x10 <= disp < 0x30:
                         ev["sysv_stack"] += 1
-                    elif disp == 0x30:
+                    elif disp >= 0x30:
                         ev["win_stack"] += 1
-                elif (mem and not mem.index and mem.base in ("RSP", "ESP")
-                        and disp == 0x28):
-                    ev["win_stack"] += 1
+                elif mem and not mem.index and mem.base in ("RSP", "ESP"):
+                    entry_disp = disp - rsp_delta
+                    if entry_disp == 8 and rsp_delta:
+                        ev["sysv_stack"] += 1
+                    elif entry_disp >= 0x28:
+                        ev["win_stack"] += 1
         return ev
 
     def _detect_abi(self):
         """Vote on the convention when the container does not carry one."""
-        first = {r: self._first_read_pos(r)
+        first = {r: self._first_read_pos(r, limit=16)
                  for r in set(WIN64.int_args) | set(SYSV.int_args)}
-        return detect(first, self._abi_evidence())
+        ev = self._abi_evidence()
+        sysv, win = score(first, ev)
+        self._abi_debug = (
+            f"sysv={sysv} win64={win} -> {'sysv' if sysv > win else 'win64'}; "
+            f"rdi={first.get('RDI')} rsi={first.get('RSI')} "
+            f"rcx={first.get('RCX')} r8={first.get('R8')} r9={first.get('R9')}; "
+            f"home={ev['home']} shadow={ev['shadow']} "
+            f"sysv_stack={ev['sysv_stack']} win_stack={ev['win_stack']}")
+        return SYSV if sysv > win else WIN64
+
+    def _first_xmm_read_pos(self, reg: str) -> Optional[int]:
+        """Index of the first instruction that reads `reg` instead of writing it."""
+        for n, insn in enumerate(self.fn.insns):
+            m = (insn.mnem or "").lower()
+            for i, op in enumerate(insn.ops):
+                if op.kind != "reg" or canon_reg(op.reg) != reg:
+                    continue
+                if i == 0 and m not in self.FP_COMPARE:
+                    return None
+                return n
+        return None
+
+    def _assign_arg_slots(self) -> Dict[str, int]:
+        """Map argument registers to parameter slots.
+
+        Win64 numbers both register files by position, so the register's index
+        is the slot. SysV keeps two independent sequences, which means a
+        signature like `f(int a, double x)` has to decide whether `xmm0` is
+        `a1` or `a2`; the order in which the callee first reads the incoming
+        registers is the only evidence a stripped function offers, and at -O0
+        it follows source order. When only one register class is read, the
+        register index is kept, since there is no interleaving to resolve.
+        """
+        ints = [(self._first_read_pos(r), r) for r in self.abi.int_args]
+        floats = [(self._first_xmm_read_pos(r), r) for r in self.abi.float_args]
+        ints = [(pos, reg) for pos, reg in ints if pos is not None]
+        floats = [(pos, reg) for pos, reg in floats if pos is not None]
+        slots: Dict[str, int] = {}
+        if self.abi.name == "win64" or not ints or not floats:
+            for _, reg in ints:
+                slots[reg] = self.abi.int_args.index(reg)
+            for _, reg in floats:
+                slots[reg] = self.abi.float_args.index(reg)
+            return slots
+        for idx, (_, reg) in enumerate(sorted(ints + floats, key=lambda pr: (pr[0], pr[1]))):
+            slots[reg] = idx
+        return slots
 
     def _merge_regs(self, cfg: CFG) -> Set[str]:
         """Registers a merge point reads: those need a variable, not an expression.
@@ -2034,12 +2107,13 @@ class Lifter:
             self.regs[name] = var
             return var
         if name in self._arg_regs and name != "RAX":
-            idx = self._arg_regs.index(name)
-            if idx not in self._arg_written:
+            idx = self._arg_slot.get(name)
+            if idx is not None and idx < self.abi.capacity and idx not in self._arg_written:
                 var = self._param(idx)
                 self.regs[name] = var
                 return var
-            if width < 64 and self._last_write.get(name, -1) > self._cur_addr:
+            if (idx is not None and idx < self.abi.capacity and width < 64
+                    and self._last_write.get(name, -1) > self._cur_addr):
                 return Cast(arg=self._param(idx), width=width, signed=False)
         var = Var(key=f"reg:{name}", name=name.lower(), width=width)
         self.regs[name] = var
@@ -2067,7 +2141,12 @@ class Lifter:
         return out
 
     def _param(self, idx: int) -> Var:
-        """The argument variable for slot `idx`, created once."""
+        """The argument variable for slot `idx`, created once.
+
+        Callers take `idx` from `_assign_arg_slots` and check it against
+        `Abi.capacity` first, so a register outside the convention's table can
+        never be printed as a parameter that does not exist.
+        """
         self.params_used.add(idx)
         var = self.regvars.get(f"arg:{idx}")
         if var is None:
@@ -2076,41 +2155,19 @@ class Lifter:
         return var
 
     def _first_xmm_is_read(self, reg: str) -> bool:
-        """Does the earliest instruction touching `reg` read it rather than write it?
-
-        An incoming float argument is read before anything writes the register;
-        a scratch register is written first (`xorps xmm0, xmm0`). Only compares
-        read their destination, every other SSE instruction writes it.
-        """
-        for insn in self.fn.insns:
-            m = (insn.mnem or "").lower()
-            for i, op in enumerate(insn.ops):
-                if op.kind != "reg" or canon_reg(op.reg) != reg:
-                    continue
-                if i == 0 and m not in self.FP_COMPARE:
-                    return False
-                return True
-        return False
+        """Does the earliest instruction touching `reg` read it rather than write it?"""
+        return self._first_xmm_read_pos(reg) is not None
 
     def _xmm_arg_index(self, name: str) -> Optional[int]:
-        """Argument slot an SSE register stands for, or None when we cannot tell.
+        """Parameter slot an SSE register stands for, or None when unknown.
 
-        Win64 assigns slots by position, so `xmm3` is the fourth argument even
-        when the earlier ones are integer. SysV keeps integer and SSE arguments
-        in separate sequences that share the final numbering, so the best a
-        single function can do is take the next free slot: correct for
-        `f(double)`, `f(int, double)` and any all-float signature, and the
-        documented limit for a float that precedes an integer argument.
+        Both conventions are resolved in `_assign_arg_slots`; this is only the
+        bounds-checked lookup, so a slot beyond the register capacity never
+        becomes `a7`/`a15`.
         """
-        if name not in self.abi.float_args:
+        idx = self._arg_slot.get(name)
+        if idx is None or idx >= self.abi.capacity:
             return None
-        if self.abi.name == "win64":
-            return self.abi.float_args.index(name)
-        int_used = [r for r in self.abi.int_args if self._reads_before_write(r)]
-        idx = len(int_used) + len(self.float_params)
-        used = set(self.params_used) | set(self.float_params)
-        while idx in used:
-            idx += 1
         return idx
 
     def _float_param(self, idx: int, width: int) -> Var:

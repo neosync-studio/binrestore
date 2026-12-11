@@ -39,12 +39,14 @@ EXPECT = {
         "sum_to": "uint64_t sum_to(uint64_t a1) {",
         "half": "double half(double a1) {",
         "mix": "uint32_t mix(uint64_t a1, double a2) {",
+        "flip": "double flip(double a1, uint64_t a2) {",
         "widen": "uint64_t widen(uint64_t a1, uint64_t a2) {",
     },
     "win64": {
         "sum_to": "uint64_t sum_to(uint64_t a1) {",
         "half": "double half(double a1) {",
         "mix": "uint32_t mix(uint64_t a1, double a2) {",
+        "flip": "double flip(double a1, uint64_t a2) {",
         "widen": "uint32_t widen(uint64_t a1, uint64_t a2) {",
     },
 }

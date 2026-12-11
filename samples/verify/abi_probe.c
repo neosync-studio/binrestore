@@ -12,6 +12,10 @@ int mix(int a, double x) {
     return a + (int)x;
 }
 
+double flip(double x, int a) {
+    return x + a;
+}
+
 long widen(int a, long b) {
     return (long)a * b;
 }

@@ -817,6 +817,14 @@ def _load_raw(path: str, base: int = 0x1000, bits: int = 64, arch: str = "x64") 
                  image_base=base, entry=base, sections=[sec], loader="raw")
 
 
+def _require_x64(image: Image) -> Image:
+    """Reject 32-bit and non-x86 containers before the x86-64 decompiler runs."""
+    if image.bits != 64 or image.arch != "x64":
+        raise UnsupportedFormat(
+            f"only x86-64 binaries are supported (got {image.bits}-bit {image.arch} {image.fmt})")
+    return image
+
+
 def load(path: str, mode: str = "auto", base: int = 0x1000,
          bits: int = 64, arch: str = "x64") -> Image:
     """mode: auto / pe / elf / raw"""
@@ -826,8 +834,8 @@ def load(path: str, mode: str = "auto", base: int = 0x1000,
         with open(path, "rb") as f:
             head = f.read(4)
         if mode in ("auto", "pe") and head[:2] == b"MZ":
-            return _load_pe(path)
+            return _require_x64(_load_pe(path))
         if mode in ("auto", "elf") and head == b"\x7fELF":
-            return _load_elf(path)
+            return _require_x64(_load_elf(path))
         raise UnsupportedFormat(UNSUPPORTED_FORMAT)
     return _load_raw(path, base=base, bits=bits, arch=arch)
