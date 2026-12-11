@@ -157,6 +157,10 @@ def cmd_dec(args) -> int:
 
     if args.interactive:
         results = [r for r in results if _confirm_unmodeled(r)]
+    if not results:
+        print(f"no function matched (min-size {args.min_size}); "
+              "try --min-size 0", file=sys.stderr)
+        return 1
     total = sum(len(r.unmodeled) for r in results)
     if total:
         first = min(addr for r in results for addr, _, _ in r.unmodeled)

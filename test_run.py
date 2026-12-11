@@ -3,11 +3,13 @@ Run binrestore against one binary and print the whole transcript.
 
 The CLI is subcommand based, so the shape is:
 
-    python test_run.py <binary> [extra options]
+    python test_run.py <binary>
+    python test_run.py --cmd info <binary>
     python test_run.py --cmd dec <binary> --func greet --asm
 
-`info` is used when no subcommand is given. The module is started with
-`-m binrestore`, so no installed console script is required.
+With no subcommand it runs `dec --all -n 3` and prints pseudo C for the first
+few functions. The module is started with `-m binrestore`, so no installed
+console script is required.
 """
 
 from __future__ import annotations
@@ -64,9 +66,10 @@ def main(argv: list[str]) -> int:
     """Parse the tiny argument list and dispatch."""
     if not argv:
         print("usage: python test_run.py [--cmd <sub>] [--expect N] <binary> [options]")
+        print("default: dec --all -n 3, i.e. pseudo C for a few functions")
         return 2
     args = list(argv)
-    sub = "info"
+    sub = "dec"
     if args[0] in ("--cmd", "-c"):
         if len(args) < 3:
             print("--cmd needs a subcommand and a file")
@@ -83,7 +86,10 @@ def main(argv: list[str]) -> int:
         idx = args.index("--expect")
         expect = int(args[idx + 1])
         del args[idx:idx + 2]
-    return run_binrestore(args[0], sub, args[1:], timeout, expect)
+    extra = args[1:]
+    if sub == "dec" and not any(a in extra for a in ("--all", "--func", "--addr", "--out")):
+        extra = ["--all", "-n", "3", *extra]
+    return run_binrestore(args[0], sub, extra, timeout, expect)
 
 
 if __name__ == "__main__":
