@@ -257,10 +257,19 @@ SAMPLE_LATE_ASSIGN = bytes([
     0xC3,
 ])
 
+SAMPLE_STACK_ARG = bytes([
+    0x55,
+    0x48, 0x89, 0xE5,
+    0x8B, 0x45, 0x30,
+    0x5D,
+    0xC3,
+])
+
 CASES = [
     ("loop", SAMPLE_LOOP, ["while", "return"]),
     ("dead_store", SAMPLE_DEAD_STORE, ["while", "never assigned before the loop"], ["= a1;"]),
     ("late_assign", SAMPLE_LATE_ASSIGN, ["while", "never assigned before the loop"], ["= a1;"]),
+    ("stack_arg", SAMPLE_STACK_ARG, ["uint32_t a5", "return (uint32_t)a5;"], ["v_30"]),
     ("loop_bound", SAMPLE_LOOP_BOUND, ["while"], ["never assigned in this function"]),
     ("abi_win64", SAMPLE_ABI_WIN64, ["uint64_t a1"], ["a2"]),
     ("arg_written", SAMPLE_ARG_WRITTEN, ["entry()"], ["a1"]),

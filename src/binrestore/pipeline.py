@@ -15,7 +15,7 @@ from .cfg import CFG
 from .disasm import Disassembler
 from .emit import render
 from .funcs import Function, FunctionFinder
-from .ir import Assign, Call, CallStmt, If, Return, Stmt, While, walk_expr
+from .ir import Assign, Call, CallStmt, Comment, If, Return, Stmt, While, walk_expr
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
 from .naming import rename_locals
@@ -85,6 +85,8 @@ class Decompiler:
                         strict=strict, abi=self.abi).lift_function(fn, cfg)
         deadline = (time.monotonic() + timeout) if timeout else None
         body = Structurer(lifted, deadline=deadline).run()
+        if lifted.stack_note:
+            body.insert(0, Comment(lifted.stack_note))
         rename_locals(lifted, body)
         prune_dead_stores(body)
         simplify_casts(body)

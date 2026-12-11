@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-11
+
+### Added
+- Incoming stack arguments in `rbp` frames. Win64 promotes `[rbp+0x30]` and
+  later 8-byte slots to `a5`, `a6`, ...; SysV promotes `[rbp+0x10]` and later
+  slots after the recovered register arguments. A slot is promoted only when
+  its first access is a read, so a local written first stays a local. The
+  parameter type follows the access width (`uint8_t`/`uint16_t`/`uint32_t`/
+  `uint64_t`).
+- `Abi.stack_arg_start_rbp` and `Abi.stack_slot_size` describe the frame
+  layout instead of hard-coding it in the lifter.
+- `scripts/verify_stack.py` and `samples/verify/stack_probe.c`: compile the
+  same source for SysV and Win64, then check register-only functions, the
+  fifth Win64 / seventh SysV stack slot, byte/word stack slots, and a local
+  frame that must not become an argument.
+- `Var` stack arguments use the `stk:N` key namespace, separate from register
+  `arg:N`, so later liveness passes cannot confuse the two.
+- SysV functions with a stack argument carry a one-line
+  `note: stack argument numbering is heuristic; some register args may be
+  unused` comment above the body.
+
+### Known limitations
+- `rsp`-only leaf functions are not promoted yet; their frame base needs the
+  `rsp_delta` path rather than `rbp`.
+- Stack `double`, structure-by-value and arguments wider than eight bytes are
+  still left as raw stack slots.
+- SysV numbering starts after the recovered register arguments; unused
+  argument registers can shift the visible `aN` names, as the note says.
+
 ## [0.3.3] - 2026-12-11
 
 ### Fixed

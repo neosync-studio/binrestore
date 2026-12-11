@@ -121,6 +121,8 @@ class LiftedFunction:
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
     abi_name: str = ""
     abi_debug: str = ""
+    stack_param_widths: Dict[int, int] = field(default_factory=dict)
+    stack_note: str = ""
 
 
 class Lifter:
@@ -155,6 +157,10 @@ class Lifter:
         self.regvars: Dict[str, Var] = {}
         self.materialize: Set[str] = set()
         self._fp_known: Dict[str, int] = {}
+        self._stack_access: Dict[int, bool] = {}
+        self._stack_arg_offsets: Set[int] = set()
+        self._stack_param_widths: Dict[int, int] = {}
+        self._stack_note = ""
 
         lifted = self._pass(cfg)
         carried = self._loop_carried(cfg, lifted) | self._merge_regs(cfg)
@@ -167,6 +173,7 @@ class Lifter:
         ret_expr = self._last_return(lifted)
         self._dedup_calls(lifted)
         self._promote_cross_block_calls(lifted)
+        self._finalize_stack_args()
         return LiftedFunction(
             fn=fn, cfg=cfg, blocks=lifted, stackvars=self.stackvars,
             globals=self.globals, ret_expr=ret_expr,
@@ -176,6 +183,8 @@ class Lifter:
             unmodeled=list(self.unmodeled),
             abi_name=self.abi.name,
             abi_debug=self._abi_debug,
+            stack_param_widths=dict(self._stack_param_widths),
+            stack_note=self._stack_note,
         )
 
     def _dedup_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
@@ -251,6 +260,11 @@ class Lifter:
         self.fp_off = 0
         self.params_used = set()
         self.float_params: Dict[int, int] = {}
+        self._stack_access = {}
+        self._stack_arg_offsets = set()
+        self._stack_param_widths = {}
+        self._stack_note = ""
+        self.stackvars = {}
         self.xmm_params: Dict[str, Var] = {}
         self.fp_ret_width: Optional[int] = None
         self._write_at: Dict[str, int] = {}
@@ -778,7 +792,7 @@ class Lifter:
                 if mem and (mem.base in ("ESP", "RSP")
                             or (mem.base in ("RBP", "EBP") and self.uses_fp)):
                     if mem.disp >= 2 * (self.bits // 8):
-                        self._get_stack_var(mem, mem.width)
+                        self._get_stack_var(mem, mem.width, is_read=True)
                 return False
             if a.kind == "mem" and b.kind == "reg":
                 return False
@@ -2211,7 +2225,18 @@ class Lifter:
         base = mem.base
 
         if base in ("RSP", "ESP") or (base in ("RBP", "EBP") and self.uses_fp):
-            return self._get_stack_var(mem, mem.width)
+            m = (insn.mnem or "").lower()
+            is_read: Optional[bool] = None
+            for i, op in enumerate(insn.ops):
+                if op.kind == "mem" and op.mem is mem:
+                    if m == "lea":
+                        is_read = None
+                    elif i == 0 and m not in CMP_MNEMS and m not in ("test", "push"):
+                        is_read = False
+                    else:
+                        is_read = True
+                    break
+            return self._get_stack_var(mem, mem.width, is_read=is_read)
 
         if base == "RIP":
             return self._global(insn.end + mem.disp)
@@ -2237,8 +2262,18 @@ class Lifter:
                 addr = Binary("+", addr, Const(mem.disp), 64)
         return addr
 
-    def _get_stack_var(self, mem: MemRef, width_bits: int) -> Var:
-        """Variable for a stack slot, created on first use."""
+    def _get_stack_var(self, mem: MemRef, width_bits: int,
+                       is_read: Optional[bool] = None) -> Var:
+        """Variable for a stack slot, promoted to an argument on first read.
+
+        Only a frame-pointer function is handled here: its incoming stack
+        arguments live at fixed positive offsets from `rbp`, above the saved
+        frame pointer and return address. A slot is promoted when the first
+        access is a read, matching the register rule; a slot written first is
+        a local or a parameter spill and stays a local. `rsp`-only leaf
+        functions are left for a later pass, where the frame base is less
+        certain.
+        """
         disp = mem.disp
         if mem.base in ("RBP", "EBP"):
             off = disp + self.fp_off
@@ -2249,7 +2284,53 @@ class Lifter:
         if var is None:
             var = Var(key=key, name=f"v_{abs(off):x}", width=width_bits or 64)
             self.stackvars[key] = var
+        if is_read is not None:
+            self._stack_access.setdefault(off, is_read)
+        if self._stack_access.get(off) is True and self._is_rbp_stack_arg(mem, off):
+            if self.abi.name == "win64":
+                slot = 4 + (off - self.abi.stack_arg_start_rbp) // self.abi.stack_slot_size
+                self._mark_stack_param(var, slot, width_bits)
+            else:
+                self._stack_arg_offsets.add(off)
+                var.is_param = True
         return var
+
+    def _is_rbp_stack_arg(self, mem: MemRef, off: int) -> bool:
+        """Does `off` address an incoming stack argument in an rbp frame?"""
+        if mem.base not in ("RBP", "EBP") or not self.uses_fp:
+            return False
+        start = self.abi.stack_arg_start_rbp
+        if off < start:
+            return False
+        return (off - start) % self.abi.stack_slot_size == 0
+
+    def _mark_stack_param(self, var: Var, slot: int, width_bits: int) -> None:
+        """Name and register one incoming stack argument slot."""
+        var.is_param = True
+        var.name = f"a{slot + 1}"
+        var.key = f"stk:{slot}"
+        self.params_used.add(slot)
+        if width_bits:
+            self._stack_param_widths[slot] = width_bits
+
+    def _finalize_stack_args(self) -> None:
+        """Assign SysV stack slots after all register arguments are known.
+
+        Win64 stack arguments start at the fifth slot regardless of how many
+        registers the function actually reads, so they are numbered during the
+        lift. SysV has no shadow space and its stack arguments continue after
+        the registers actually used, which can only be counted at the end.
+        """
+        if not self._stack_arg_offsets:
+            return
+        base = max(self.params_used) + 1 if self.params_used else 0
+        for k, off in enumerate(sorted(self._stack_arg_offsets)):
+            var = self.stackvars.get(f"stk:{off}")
+            if var is None:
+                continue
+            self._mark_stack_param(var, base + k, var.width)
+        self._stack_note = ("note: stack argument numbering is heuristic; "
+                            "some register args may be unused")
     def _global(self, addr: int) -> Global:
         """Global expression for an address, created on first use."""
         g = self.globals.get(addr)

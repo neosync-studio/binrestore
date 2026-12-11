@@ -405,15 +405,17 @@ class Emitter:
         return lines
 
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
-                  ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None) -> str:
+                  ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
+                  param_widths: Optional[Dict[int, int]] = None) -> str:
         """Prototype line: return type, name and the guessed argument list."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
+        widths = param_widths or {}
         args = []
         for i in range(max(params, 0)):
             name = names[i] if i < len(names) else f"a{i + 1}"
             width = floats.get(i)
-            kind = ("float" if width == 32 else "double") if width else type_of(64)
+            kind = ("float" if width == 32 else "double") if width else type_of(widths.get(i, 64))
             args.append(f"{kind} {name}")
         if not has_ret:
             ret = "void"
@@ -541,7 +543,8 @@ class Emitter:
     def function_text(self, body: List[Stmt], params: int,
                       ret_width: int = 64, has_ret: bool = True,
                       ret_fp: bool = False,
-                      float_params: Optional[Dict[int, int]] = None) -> str:
+                      float_params: Optional[Dict[int, int]] = None,
+                      param_widths: Optional[Dict[int, int]] = None) -> str:
         """Full function text: signature, declarations, body, epilogue."""
         self.ret_void = not has_ret
         self.params_count = max(params, 0)
@@ -563,7 +566,7 @@ class Emitter:
         if externs:
             lines.extend(externs)
             lines.append("")
-        lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params)} {{")
+        lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params, param_widths)} {{")
         decls = self.declare_locals(body)
         if decls:
             lines.extend(decls)
@@ -596,7 +599,8 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
         ret_fp = True
         ret_width = lf.ret_expr.width
     return em.function_text(body, params, ret_width, has_ret,
-                            ret_fp=ret_fp, float_params=lf.float_params)
+                            ret_fp=ret_fp, float_params=lf.float_params,
+                            param_widths=lf.stack_param_widths)
 
 
 def _flat(sts: List[Stmt]):

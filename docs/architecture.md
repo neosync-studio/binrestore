@@ -228,6 +228,15 @@ the per-function vote (`--abi` is still the hard override), and `Abi.capacity`
 plus bounds-checked SSE lookups keep a slot beyond the register table from
 printing as `a7`/`a15`.
 
+For a frame-pointer function, incoming stack arguments are recovered from
+positive `rbp` offsets. Win64 starts at `rbp+0x30` (saved `rbp`, return address,
+32-byte shadow space), so the first stack slot is always `a5`; SysV starts at
+`rbp+0x10` and continues after the recovered register arguments. A slot is
+promoted only when its first access reads it, which keeps locals and spills
+out, and the emitted type follows the access width. `rsp`-only leaf frames are
+left alone for now: their incoming offset depends on the frame delta, and a
+wrong promotion would be worse than a missed one.
+
 ### Flags
 
 Conditions are not consumed by the first `jcc`. The comparison lives until
