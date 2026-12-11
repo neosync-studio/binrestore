@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.5. Research code, not a product.
+> Status: preview build 0.3.6. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -13,8 +13,9 @@ Five disclaimers, ordered by how badly they can hurt you:
 3. Optimised builds recover better than debug ones. The `-O0` short-circuit guard
    that jumps to the next instruction is currently lost, so a recovered condition
    can look clean and still be wrong.
-4. ELF is second class: SysV floating point arguments are not recognised, so
-   `float` and `double` parameters come out as integers.
+4. ELF is second class: SysV floating point is only partially recovered;
+   mixed signatures still rely on first-read ordering, and aggregate/vector
+   parameters are not typed.
 5. Readability is unfinished: heavy `goto`, duplicated expressions, no struct,
    array or pointer types. Bit-exactness is the promise. Beauty is not.
 
@@ -295,8 +296,9 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   while the entry/fallthrough instruction stream is linear; a slot reached
   across a branch is left as a local rather than guessed. A slot is promoted
   only when its first access is a read, so locals stay locals, and the type
-  follows the access width (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`). SysV
-  numbering is marked with a one-line heuristic note.
+  follows the access width (`uint8_t`/`uint16_t`/`uint32_t`/`uint64_t`,
+  `float`/`double` for scalar SSE loads). SysV numbering is marked with a
+  one-line heuristic note.
 - Only x86-64 containers are accepted: a 32-bit PE/ELF, or an ARM ELF, is
   rejected at load time with `only x86-64 binaries are supported` instead of
   failing later inside the x86-64 lifter.
@@ -644,7 +646,7 @@ binrestore/
 ├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
 ├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
 ├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,
-│                            widths, locals and leaf branch boundaries
+│                            widths, locals, leaf branches and float slots
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

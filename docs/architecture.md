@@ -235,7 +235,9 @@ positive `rbp` offsets. Win64 starts at `rbp+0x30` (saved `rbp`, return address,
 32-byte shadow space), so the first stack slot is always `a5`; SysV starts at
 `rbp+0x10` and continues after the recovered register arguments. A slot is
 promoted only when its first access reads it, which keeps locals and spills
-out, and the emitted type follows the access width.
+out, and the emitted type follows the access width. A scalar `movsd`/`movss`
+(or scalar FP arithmetic) that reads the slot records it as `double`/`float`,
+so an SSE stack argument does not come out as an integer of the same width.
 
 A leaf function built with `-fomit-frame-pointer` has no `rbp` base, so the
 lifter uses the same entry-relative rule as the ABI vote: `rsp_rel + disp` is

@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-11
+
+### Added
+- Scalar floating-point stack arguments. A stack slot whose first read is a
+  `movsd`/`movss` or scalar FP arithmetic is emitted as `double`/`float`
+  instead of an integer of the same width. The rbp-frame and rsp-only leaf
+  paths share the same first-read promotion, offset alignment and
+  `stk:N`/`aN` numbering.
+- `LiftedFunction.stack_param_fp` and the emitter's `param_fp` map keep the
+  floating-point kind separate from the integer width table.
+- `scripts/verify_stack.py` gains `nine_double`, `nine_float`, `mixed7` and
+  `local_double`: 48 checks now cover double/float stack slots, mixed
+  integer/SSE signatures and a floating-point local that must stay local.
+- `_first_xmm_read_pos` treats scalar FP arithmetic on an accumulator as a
+  read, so an optimized leaf whose first argument is also the accumulator
+  (for example `addsd xmm0, xmm1`) keeps `a1` as a `double` parameter.
+
+### Known limitations
+- Vector, structure-by-value and stack arguments wider than eight bytes are
+  still left as raw stack slots.
+- SysV numbering starts after the recovered register arguments; unused
+  argument registers can shift the visible `aN` names, as the note says.
+
 ## [0.3.5] - 2026-12-11
 
 ### Added

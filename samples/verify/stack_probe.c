@@ -40,3 +40,25 @@ int leaf_branch(int a) {
     }
     return a * 5 - 2;
 }
+
+double nine_double(double a, double b, double c, double d, double e,
+                   double f, double g, double h, double i) {
+    return a + b + c + d + e + f + g + h + i;
+}
+
+float nine_float(float a, float b, float c, float d, float e,
+                 float f, float g, float h, float i) {
+    return a + b + c + d + e + f + g + h + i;
+}
+
+double mixed7(int a, int b, int c, int d, int e, int f, double g) {
+    return a + b + c + d + e + f + g;
+}
+
+double local_double(int a) {
+    volatile double slots[3];
+    slots[0] = a;
+    slots[1] = a + 1;
+    slots[2] = a + 2;
+    return slots[0] + slots[1] + slots[2];
+}

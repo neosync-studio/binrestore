@@ -122,6 +122,7 @@ class LiftedFunction:
     abi_name: str = ""
     abi_debug: str = ""
     stack_param_widths: Dict[int, int] = field(default_factory=dict)
+    stack_param_fp: Dict[int, int] = field(default_factory=dict)
     stack_note: str = ""
 
 
@@ -160,6 +161,8 @@ class Lifter:
         self._stack_access: Dict[int, bool] = {}
         self._stack_arg_offsets: Set[int] = set()
         self._stack_param_widths: Dict[int, int] = {}
+        self._stack_param_fp: Dict[int, int] = {}
+        self._stack_fp: Dict[int, int] = {}
         self._stack_note = ""
         self._rsp_valid = True
         self._insn_pos = 0
@@ -186,6 +189,7 @@ class Lifter:
             abi_name=self.abi.name,
             abi_debug=self._abi_debug,
             stack_param_widths=dict(self._stack_param_widths),
+            stack_param_fp=dict(self._stack_param_fp),
             stack_note=self._stack_note,
         )
 
@@ -265,6 +269,8 @@ class Lifter:
         self._stack_access = {}
         self._stack_arg_offsets = set()
         self._stack_param_widths = {}
+        self._stack_param_fp = {}
+        self._stack_fp = {}
         self._stack_note = ""
         self._rsp_valid = True
         self._insn_pos = 0
@@ -497,7 +503,7 @@ class Lifter:
             for i, op in enumerate(insn.ops):
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
-                if i == 0 and m not in self.FP_COMPARE:
+                if i == 0 and m not in self.FP_COMPARE and m not in self.FP_ARITH:
                     return None
                 return n
         return None
@@ -1854,7 +1860,7 @@ class Lifter:
     def _fp_operand(self, op: Operand, insn: Insn, width: int) -> Expr:
         """Operand as a float view: memory read, or the XMM bucket reinterpreted."""
         if op.kind == "mem":
-            target = self._address_of(op.mem, insn)
+            target = self._address_of(op.mem, insn, fp_width=width)
             if target is not None:
                 return Load(addr=self._fp_addr(target), width=width, fp=True)
         if op.kind == "reg" and op.reg.startswith("XMM"):
@@ -1894,7 +1900,7 @@ class Lifter:
             return [Assign(dst=Load(addr=AddrOf(target=var), width=width, fp=True),
                            src=self._simplify(value))]
         if op.kind == "mem":
-            target = self._address_of(op.mem, insn)
+            target = self._address_of(op.mem, insn, fp_width=width)
             if target is None:
                 return self._asm(insn)
             return [Assign(dst=Load(addr=self._fp_addr(target), width=width, fp=True),
@@ -2230,7 +2236,8 @@ class Lifter:
             return None
         return self._xmm0_width
 
-    def _address_of(self, mem: Optional[MemRef], insn: Insn) -> Optional[Expr]:
+    def _address_of(self, mem: Optional[MemRef], insn: Insn,
+                    fp_width: Optional[int] = None) -> Optional[Expr]:
         """Address expression for a memory operand: stack slot, global or computed."""
         if mem is None:
             return None
@@ -2250,7 +2257,8 @@ class Lifter:
                     else:
                         is_read = True
                     break
-            return self._get_stack_var(mem, mem.width, is_read=is_read)
+            return self._get_stack_var(mem, mem.width, is_read=is_read,
+                                       fp_width=fp_width)
 
         if base == "RIP":
             return self._global(insn.end + mem.disp)
@@ -2277,7 +2285,8 @@ class Lifter:
         return addr
 
     def _get_stack_var(self, mem: MemRef, width_bits: int,
-                       is_read: Optional[bool] = None) -> Var:
+                       is_read: Optional[bool] = None,
+                       fp_width: Optional[int] = None) -> Var:
         """Variable for a stack slot, promoted to an argument on first read.
 
         An rbp frame has fixed positive offsets above the saved frame pointer
@@ -2286,7 +2295,8 @@ class Lifter:
         instruction stream is linear and still inside the argument window. In
         both cases a slot is promoted when the first access is a read, matching
         the register rule; a slot written first is a local or a parameter spill
-        and stays a local.
+        and stays a local. `fp_width` marks a scalar floating-point access so
+        the promoted parameter can be typed as `float` or `double`.
         """
         disp = mem.disp
         if mem.base in ("RBP", "EBP"):
@@ -2298,15 +2308,19 @@ class Lifter:
         if var is None:
             var = Var(key=key, name=f"v_{abs(off):x}", width=width_bits or 64)
             self.stackvars[key] = var
+        first_access = off not in self._stack_access
         if is_read is not None:
             self._stack_access.setdefault(off, is_read)
+            if first_access and fp_width in (32, 64):
+                self._stack_fp[off] = fp_width
         start = self._stack_arg_start(mem)
         if (self._stack_access.get(off) is True and start is not None
                 and off >= start
                 and (off - start) % self.abi.stack_slot_size == 0):
+            fp = self._stack_fp.get(off)
             if self.abi.name == "win64":
                 slot = 4 + (off - start) // self.abi.stack_slot_size
-                self._mark_stack_param(var, slot, width_bits)
+                self._mark_stack_param(var, slot, width_bits, fp)
             else:
                 self._stack_arg_offsets.add(off)
                 var.is_param = True
@@ -2331,7 +2345,8 @@ class Lifter:
             return self.abi.stack_arg_start_rsp
         return None
 
-    def _mark_stack_param(self, var: Var, slot: int, width_bits: int) -> None:
+    def _mark_stack_param(self, var: Var, slot: int, width_bits: int,
+                          fp_width: Optional[int] = None) -> None:
         """Name and register one incoming stack argument slot."""
         var.is_param = True
         var.name = f"a{slot + 1}"
@@ -2339,6 +2354,9 @@ class Lifter:
         self.params_used.add(slot)
         if width_bits:
             self._stack_param_widths[slot] = width_bits
+        if fp_width in (32, 64):
+            self._stack_param_fp[slot] = fp_width
+            var.width = fp_width
 
     def _finalize_stack_args(self) -> None:
         """Assign SysV stack slots after all register arguments are known.
@@ -2355,7 +2373,8 @@ class Lifter:
             var = self.stackvars.get(f"stk:{off}")
             if var is None:
                 continue
-            self._mark_stack_param(var, base + k, var.width)
+            self._mark_stack_param(var, base + k, var.width,
+                                   self._stack_fp.get(off))
         self._stack_note = ("note: stack argument numbering is heuristic; "
                             "some register args may be unused")
 

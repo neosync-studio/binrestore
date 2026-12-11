@@ -13,6 +13,9 @@ The checks separate four cases:
                     -O2 -fomit-frame-pointer (rsp-only leaf); signatures must
                     agree, including a leaf with locals and a leaf with a
                     branch
+    floating point  scalar double/float arguments must be typed as such,
+                    both when the stack slot is read by movsd/movss and when
+                    a mixed integer/SSE signature puts the float late
 
 Usage:
 
@@ -54,6 +57,15 @@ EXPECT = {
                        "uint64_t a4, uint64_t a5) {", False),
         "leaf_local": ("uint32_t leaf_local(uint64_t a1) {", False),
         "leaf_branch": ("uint32_t leaf_branch(uint64_t a1) {", False),
+        "nine_double": ("double nine_double(double a1, double a2, double a3, "
+                        "double a4, double a5, double a6, double a7, double a8, "
+                        "double a9) {", True),
+        "nine_float": ("float nine_float(float a1, float a2, float a3, "
+                       "float a4, float a5, float a6, float a7, float a8, "
+                       "float a9) {", True),
+        "mixed7": ("double mixed7(uint64_t a1, uint64_t a2, uint64_t a3, "
+                   "uint64_t a4, uint64_t a5, uint64_t a6, double a7) {", False),
+        "local_double": ("double local_double(uint64_t a1) {", False),
     },
     "win64": {
         "five": ("uint32_t five(uint64_t a1, uint64_t a2, uint64_t a3, "
@@ -69,6 +81,15 @@ EXPECT = {
                        "uint64_t a4, uint16_t a5) {", False),
         "leaf_local": ("uint32_t leaf_local(uint64_t a1) {", False),
         "leaf_branch": ("uint32_t leaf_branch(uint64_t a1) {", False),
+        "nine_double": ("double nine_double(double a1, double a2, double a3, "
+                        "double a4, double a5, double a6, double a7, double a8, "
+                        "double a9) {", False),
+        "nine_float": ("float nine_float(float a1, float a2, float a3, "
+                       "float a4, float a5, float a6, float a7, float a8, "
+                       "float a9) {", False),
+        "mixed7": ("double mixed7(uint64_t a1, uint64_t a2, uint64_t a3, "
+                   "uint64_t a4, uint32_t a5, uint32_t a6, double a7) {", False),
+        "local_double": ("double local_double(uint64_t a1) {", False),
     },
 }
 
