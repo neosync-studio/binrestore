@@ -194,6 +194,18 @@ SAMPLE_SELF_LOOP = bytes([
     0xC3,
 ])
 
+SAMPLE_LOOP_BOUND = bytes([
+    0x48, 0x89, 0xCF,
+    0x31, 0xC0,
+    0x31, 0xC9,
+    0x39, 0xF9,
+    0x7D, 0x06,
+    0x01, 0xC8,
+    0xFF, 0xC1,
+    0xEB, 0xF6,
+    0xC3,
+])
+
 SAMPLE_PEXTRW = bytes([
     0x66, 0x0F, 0xC5, 0xC0, 0x01,
     0xC3,
@@ -221,7 +233,8 @@ SAMPLE_DEAD_STORE = bytes([
 
 CASES = [
     ("loop", SAMPLE_LOOP, ["while", "return"]),
-    ("dead_store", SAMPLE_DEAD_STORE, ["while"], ["= a1;"]),
+    ("dead_store", SAMPLE_DEAD_STORE, ["while", "never assigned in this function"], ["= a1;"]),
+    ("loop_bound", SAMPLE_LOOP_BOUND, ["while"], ["never assigned in this function"]),
     ("if", SAMPLE_IF, ["if", "return"]),
     ("stack", SAMPLE_STACK, ["return"]),
     ("call", SAMPLE_CALL, ["("]),

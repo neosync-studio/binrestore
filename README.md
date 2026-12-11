@@ -260,6 +260,10 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - Dead stores stay dead: a backward liveness walk drops an assignment no later
   statement can read, so `rcx = a1; rcx = 0;` prints as one line instead of two,
   and a local written once and never consumed never reaches the output.
+- Undefined loop bounds are called out: when a `while`/`for` condition reads a
+  variable the function never assigns, the line above the loop reads
+  `// [WARN] r_rdi ... never assigned in this function`, so a broken reaching
+  definition is visible instead of being masked by the zero initialiser.
 - Import thunks carry the import's name: a stub whose body is
   `jmp qword ptr [rip + iat]` (with or without `endbr64`) is named after the
   import, so callers print `imp_puts(...)` instead of `sub_1800289e0(...)`.

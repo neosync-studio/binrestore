@@ -18,9 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/verify_recovery.py` plus `samples/verify/*.c`: compile each sample
   to a PE DLL, decompile it, and compare export count, libc calls, loop
   recovery and dead-local ratio.
+- Loop conditions that read a variable the function never assigns now carry a
+  `// [WARN] ... never assigned in this function` comment, so an unresolved
+  register read is visible instead of silently defaulting to zero.
 
 ### Changed
-- The selftest gained a dead-store regression sample (32 checks total).
+- The selftest gained a dead-store regression sample and a defined-bound loop
+  counter-example (33 checks total).
 
 ## [0.3.0] - 2026-12-11
 

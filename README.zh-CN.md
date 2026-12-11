@@ -157,6 +157,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   也照样认得出来；最后一次标量写落在 `xmm0` 而不是 `rax` 的函数，返回类型是
   `float`/`double`，`return *(float*)&xmm0;`。
 - 死赋值不再输出：结构树上的逆向活跃分析会删掉后面没有任何语句读取的赋值，`rcx = a1; rcx = 0;` 只留一行，写过一次却没人用的局部变量也进不了伪代码。
+- 未定义循环边界会标注：`while`/`for` 的条件读了整个函数从没赋过值的变量时，循环上方会打印 `// [WARN] r_rdi ... never assigned in this function`，让断掉的定义到达关系可见，而不是被零初始化悄悄掩盖。
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
 - 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。

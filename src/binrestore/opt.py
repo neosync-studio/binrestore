@@ -14,6 +14,11 @@ over the structured tree: a local is only kept when some later statement reads
 it, a call consumes it, or its address escaped. Memory stores and anything
 involving an escaped local are always kept, because pruning those can change
 what the program observes.
+
+The third pass is diagnostic rather than cosmetic: a loop whose condition reads
+a variable with no assignment anywhere in the function reports that gap as a
+comment, because the lifted value would otherwise default to zero and look like
+a real bound.
 """
 
 from __future__ import annotations
@@ -22,8 +27,8 @@ from dataclasses import fields, is_dataclass
 from typing import List, Optional, Set
 
 from .ir import (
-    AddrOf, Assign, Binary, Call, CallStmt, Cast, Const, For, Global, If,
-    Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While, walk_expr,
+    AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, For, Global,
+    If, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While, walk_expr,
 )
 
 
@@ -277,3 +282,107 @@ def simplify_casts(body: List[Stmt]) -> None:
             for _, case in s.cases:
                 simplify_casts(case)
             simplify_casts(s.default)
+
+
+def _walk_stmts(stmts: List[Stmt]):
+    """Yield every statement, nested bodies included."""
+    for s in stmts:
+        yield s
+        if isinstance(s, If):
+            yield from _walk_stmts(s.then_body)
+            yield from _walk_stmts(s.else_body)
+        elif isinstance(s, While):
+            yield from _walk_stmts(s.body)
+        elif isinstance(s, For):
+            if s.init is not None:
+                yield from _walk_stmts([s.init])
+            if s.step is not None:
+                yield from _walk_stmts([s.step])
+            yield from _walk_stmts(s.body)
+        elif isinstance(s, Switch):
+            for _, case in s.cases:
+                yield from _walk_stmts(case)
+            yield from _walk_stmts(s.default)
+
+
+def _stmt_exprs(s: Stmt):
+    """The expressions a statement owns, in no particular order."""
+    if isinstance(s, Assign):
+        return [s.dst, s.src]
+    if isinstance(s, CallStmt):
+        return [s.call]
+    if isinstance(s, Return):
+        return [s.value]
+    if isinstance(s, If):
+        return [s.cond]
+    if isinstance(s, While):
+        return [s.cond]
+    if isinstance(s, For):
+        return [s.cond]
+    if isinstance(s, Switch):
+        return [s.value]
+    return []
+
+
+def _cond_vars(cond) -> List[Var]:
+    """Variables a condition reads, first mention only."""
+    seen: Set[str] = set()
+    out: List[Var] = []
+    for node in walk_expr(cond):
+        if isinstance(node, Var) and node.key not in seen:
+            seen.add(node.key)
+            out.append(node)
+    return out
+
+
+def annotate_undefined_reads(body: List[Stmt]) -> int:
+    """Flag loop conditions that read a variable the function never assigns.
+
+    A register read before any write means the lift could not find a reaching
+    definition: either the original code is undefined there, or the data flow
+    broke. Either way the condition cannot be trusted, so say so in the output
+    instead of letting a zero initialiser pretend it is known.
+    """
+    assigned: Set[str] = set()
+    params: Set[str] = set()
+    for s in _walk_stmts(body):
+        if isinstance(s, Assign) and isinstance(s.dst, Var):
+            assigned.add(s.dst.key)
+        for expr in _stmt_exprs(s):
+            for node in walk_expr(expr):
+                if isinstance(node, Var) and node.is_param:
+                    params.add(node.key)
+
+    warned: Set[str] = set()
+
+    def annotate_list(stmts: List[Stmt]) -> List[Stmt]:
+        """Insert a warning comment above loops with undefined conditions."""
+        out: List[Stmt] = []
+        for s in stmts:
+            if isinstance(s, (While, For)):
+                for var in _cond_vars(s.cond):
+                    if var.key in assigned or var.key in params or var.key in warned:
+                        continue
+                    warned.add(var.key)
+                    out.append(Comment(
+                        f"[WARN] {var.name or var.key} is read by the loop condition "
+                        "but never assigned in this function; the value is undefined"))
+                if isinstance(s, While):
+                    s.body = annotate_list(s.body)
+                else:
+                    if s.init is not None:
+                        s.init = annotate_list([s.init])[0]
+                    if s.step is not None:
+                        s.step = annotate_list([s.step])[0]
+                    s.body = annotate_list(s.body)
+            elif isinstance(s, If):
+                s.then_body = annotate_list(s.then_body)
+                s.else_body = annotate_list(s.else_body)
+            elif isinstance(s, Switch):
+                s.cases = [(vals, annotate_list(case)) for vals, case in s.cases]
+                s.default = annotate_list(s.default)
+            out.append(s)
+        return out
+
+    body[:] = annotate_list(body)
+    return len(warned)
