@@ -261,12 +261,18 @@ def cmd_xref(args) -> int:
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     d.analyze()
-    hits = d.xrefs(_hex(args.addr))
-    if not hits:
+    target = _hex(args.addr)
+    hits = d.xrefs(target)
+    want_data = args.data or not d.image.is_executable(target)
+    data = d.data_xrefs().get(target, {}) if want_data else {}
+    if not hits and not data:
         print("no reference found")
         return 0
     for addr, text in hits:
         print(f"0x{addr:x}: {text}")
+    if data:
+        print("data reads : " + (", ".join(data.get("reads", [])) or "-"))
+        print("data writes: " + (", ".join(data.get("writes", [])) or "-"))
     return 0
 
 
@@ -405,6 +411,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("xref", help="cross references to an address")
     common(sp)
     sp.add_argument("--addr", required=True)
+    sp.add_argument("--data", action="store_true",
+                    help="force data reads/writes even for a code address")
     sp.set_defaults(handler=cmd_xref)
 
     sp = sub.add_parser("graph", help="export the control flow graph")

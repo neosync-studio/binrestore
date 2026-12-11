@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.9. Research code, not a product.
+> Status: preview build 0.3.10. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -188,6 +188,10 @@ binrestore strings notepad.exe --min 6
 
 # who calls this?
 binrestore xref notepad.exe --addr 0x1400270f0
+
+# direct global reads/writes (a data address scans automatically;
+# --data forces the scan for a code address)
+binrestore xref notepad.exe --addr 0x140027600
 
 # control flow graph
 binrestore graph notepad.exe --func sub_140001cb4
@@ -669,6 +673,8 @@ binrestore/
 │                            structured Switch nodes with cases 0 through 9
 ├── scripts/verify_display_globals.py  check read-only string names and
 │                            globals-file declaration consistency
+├── scripts/verify_data_xref.py  check direct global reads/writes and CLI
+│                            xref data-address scan
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

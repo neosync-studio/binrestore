@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.10] - 2026-12-12
+
+### Added
+- `Decompiler.data_xrefs()` builds a direct global read/write index from the
+  structured IR after analysis. `xref` scans data automatically when the target
+  is not executable; `--data` forces the same scan for a code address.
+  `Global.is_code` nodes and addresses outside the mapped image are ignored.
+- `samples/verify/global_xref.c` and `scripts/verify_data_xref.py` cover a
+  read-only global, a written global, a read/write global, mapped-address
+  filtering and the CLI path, 6 checks.
+
+### Compatibility
+- The existing `xref` instruction scan is unchanged and still runs first.
+  A data scan decompiles every discovered function once and is therefore only
+  triggered for non-executable targets unless `--data` is explicit.
+
 ## [0.3.9] - 2026-12-12
 
 ### Added

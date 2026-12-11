@@ -15,7 +15,10 @@ from .cfg import CFG
 from .disasm import Disassembler
 from .lang import render
 from .funcs import Function, FunctionFinder
-from .ir import Assign, Call, CallStmt, Comment, If, Return, Stmt, While, walk_expr
+from .ir import (
+    AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, For, Global, If,
+    Load, Return, Select, Stmt, Switch, Unary, While, walk_expr,
+)
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
 from .naming import rename_locals
@@ -52,6 +55,7 @@ class Decompiler:
         self.abi = abi
         self.lang = lang
         self.analyze_time = 0.0
+        self._data_xrefs: Optional[Dict[int, Dict[str, List[str]]]] = None
 
     def _build_display_globals(self) -> Dict[str, str]:
         """Map raw global names to read-only string labels for rendering."""
@@ -113,6 +117,7 @@ class Decompiler:
         t0 = time.time()
         self.functions = self.finder.discover(max_funcs=self.max_funcs)
         self.analyze_time = time.time() - t0
+        self._data_xrefs = None
         return self.functions
 
     def find(self, query: str) -> List[Function]:
@@ -213,6 +218,123 @@ class Decompiler:
 
         scan(body)
         return out
+
+    def data_xrefs(self) -> Dict[int, Dict[str, List[str]]]:
+        """Direct global reads and writes, keyed by the data address.
+
+        Only `Global` nodes produced by the lifter are considered. An indirect
+        access through a computed pointer is therefore absent by construction;
+        the index deliberately prefers a missing reference over a guessed one.
+        """
+        if self._data_xrefs is not None:
+            return self._data_xrefs
+        index: Dict[int, Dict[str, List[str]]] = {}
+        for fn in self.functions:
+            try:
+                result = self.decompile(fn)
+            except Exception:
+                continue
+            reads: set = set()
+            writes: set = set()
+            self._scan_stmts(result.body, reads, writes)
+            label = fn.display_name or fn.name
+            for addr in reads:
+                if not self._mapped_data(addr):
+                    continue
+                entry = index.setdefault(addr, {"reads": [], "writes": []})
+                if label not in entry["reads"]:
+                    entry["reads"].append(label)
+            for addr in writes:
+                if not self._mapped_data(addr):
+                    continue
+                entry = index.setdefault(addr, {"reads": [], "writes": []})
+                if label not in entry["writes"]:
+                    entry["writes"].append(label)
+        for entry in index.values():
+            entry["reads"].sort()
+            entry["writes"].sort()
+        self._data_xrefs = index
+        return index
+
+    def _mapped_data(self, addr: int) -> bool:
+        """True for a mapped data address; stack/TEB offsets are not globals."""
+        section = self.image.section_of(addr)
+        return bool(section and not section.executable) or addr in self.image.imports
+
+    @classmethod
+    def _scan_stmts(cls, stmts: List[Stmt], reads: set, writes: set) -> None:
+        """Collect direct global addresses from one statement tree."""
+        for stmt in stmts:
+            if isinstance(stmt, Assign):
+                dst = stmt.dst
+                if isinstance(dst, Global):
+                    cls._add_global(dst, writes)
+                elif isinstance(dst, Load) and isinstance(dst.addr, Global):
+                    cls._add_global(dst.addr, writes)
+                else:
+                    cls._scan_expr(dst, reads, writes)
+                cls._scan_expr(stmt.src, reads, writes)
+            elif isinstance(stmt, CallStmt):
+                cls._scan_expr(stmt.call, reads, writes)
+            elif isinstance(stmt, Return):
+                cls._scan_expr(stmt.value, reads, writes)
+            elif isinstance(stmt, If):
+                cls._scan_expr(stmt.cond, reads, writes)
+                cls._scan_stmts(stmt.then_body, reads, writes)
+                cls._scan_stmts(stmt.else_body, reads, writes)
+            elif isinstance(stmt, While):
+                cls._scan_expr(stmt.cond, reads, writes)
+                cls._scan_stmts(stmt.body, reads, writes)
+            elif isinstance(stmt, For):
+                if stmt.init is not None:
+                    cls._scan_stmts([stmt.init], reads, writes)
+                cls._scan_expr(stmt.cond, reads, writes)
+                if stmt.step is not None:
+                    cls._scan_stmts([stmt.step], reads, writes)
+                cls._scan_stmts(stmt.body, reads, writes)
+            elif isinstance(stmt, Switch):
+                cls._scan_expr(stmt.value, reads, writes)
+                for _values, body in stmt.cases:
+                    cls._scan_stmts(body, reads, writes)
+                cls._scan_stmts(stmt.default, reads, writes)
+
+    @classmethod
+    def _scan_expr(cls, expr, reads: set, writes: set) -> None:
+        """Collect direct globals from one expression."""
+        if expr is None:
+            return
+        if isinstance(expr, Global):
+            cls._add_global(expr, reads)
+            return
+        if isinstance(expr, Load):
+            if isinstance(expr.addr, Global):
+                cls._add_global(expr.addr, reads)
+            else:
+                cls._scan_expr(expr.addr, reads, writes)
+            return
+        if isinstance(expr, AddrOf):
+            cls._scan_expr(expr.target, reads, writes)
+        elif isinstance(expr, Binary):
+            cls._scan_expr(expr.left, reads, writes)
+            cls._scan_expr(expr.right, reads, writes)
+        elif isinstance(expr, Unary):
+            cls._scan_expr(expr.arg, reads, writes)
+        elif isinstance(expr, Cast):
+            cls._scan_expr(expr.arg, reads, writes)
+        elif isinstance(expr, Select):
+            cls._scan_expr(expr.cond, reads, writes)
+            cls._scan_expr(expr.a, reads, writes)
+            cls._scan_expr(expr.b, reads, writes)
+        elif isinstance(expr, Call):
+            for arg in expr.args:
+                cls._scan_expr(arg, reads, writes)
+            cls._scan_expr(getattr(expr, "target_expr", None), reads, writes)
+
+    @staticmethod
+    def _add_global(node: Global, bucket: set) -> None:
+        """Record a direct data address, never an executable one."""
+        if not node.is_code:
+            bucket.add(node.addr)
 
     def strings(self, min_len: int = 4) -> List[Tuple[int, str]]:
         """Printable strings found in the data sections."""
