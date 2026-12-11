@@ -148,6 +148,11 @@ C 输出除只读字符串显示名外也不受影响。
    的语句保持原样。
 3. 显示名不污染内部键。
    检查 `image.symbols` 的键集合与值在 demangle 前后完全一致；
+
+字符串显示名的 notepad 全量基线保存在 `docs/notepad-baseline.sha256`，
+覆盖 292 个 `.c` 文件和 `binrestore_prelude.h`。重新生成输出后可执行
+`sha256sum -c docs/notepad-baseline.sha256`（在输出目录中运行，或按清单中的
+文件名逐项比较）确认是否只有预期的显示名替换。
    `Function.name` 仍是原始符号，只有 `display_name` 变化。用
    `verify_demangle.py` 覆盖正例、反例和 `__imp_` 前缀。
 
