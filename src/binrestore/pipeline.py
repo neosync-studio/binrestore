@@ -27,6 +27,14 @@ from .structurize import Structurer
 
 
 @dataclass
+class DataRef:
+    addr: int
+    name: str
+    access: str
+    text: str = ""
+
+
+@dataclass
 class DecompiledFunction:
     fn: Function
     cfg: CFG
@@ -39,6 +47,7 @@ class DecompiledFunction:
     abi_debug: str = ""
     calls: List[str] = field(default_factory=list)
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
+    data_refs: List[DataRef] = field(default_factory=list)
 
 
 class Decompiler:
@@ -75,6 +84,7 @@ class Decompiler:
                     label = f"{prefix}{addr:x}"
                 used.add(label)
                 out[f"g_{addr:x}"] = label
+                self.image.display_strings[addr] = _text
         return out
 
     @staticmethod
@@ -163,6 +173,7 @@ class Decompiler:
             params=params, elapsed=time.time() - t0, abi=lifted.abi_name,
             abi_debug=lifted.abi_debug,
             calls=calls, unmodeled=list(lifted.unmodeled),
+            data_refs=self._function_data_refs(body),
         )
 
     def decompile_all(self, limit: int = 20, min_size: int = 16,
@@ -217,6 +228,26 @@ class Decompiler:
                     scan(s.body)
 
         scan(body)
+        return out
+
+    def _function_data_refs(self, body: List[Stmt]) -> List[DataRef]:
+        """Direct globals touched by one function, in address order."""
+        reads: set = set()
+        writes: set = set()
+        self._scan_stmts(body, reads, writes)
+        out: List[DataRef] = []
+        for addr in sorted(reads | writes):
+            if not self._mapped_data(addr):
+                continue
+            raw = f"g_{addr:x}"
+            access = "read/write" if (addr in reads and addr in writes) else (
+                "write" if addr in writes else "read")
+            out.append(DataRef(
+                addr=addr,
+                name=self.image.display_globals.get(raw, raw),
+                access=access,
+                text=self.image.display_strings.get(addr, ""),
+            ))
         return out
 
     def data_xrefs(self) -> Dict[int, Dict[str, List[str]]]:

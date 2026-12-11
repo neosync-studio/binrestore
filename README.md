@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.10. Research code, not a product.
+> Status: preview build 0.3.11. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -179,6 +179,10 @@ binrestore dec notepad.exe --all -n 20 --out out/notepad
 # same function, Rust or Python syntax (C remains the default)
 binrestore dec notepad.exe --func sub_140001cb4 --lang rust
 binrestore dec notepad.exe --func sub_140001cb4 --lang py
+
+# a single-function result ends with the direct globals it touches;
+# read-only strings include their text, --no-refs hides the footer
+binrestore dec notepad.exe --func sub_140001cb4
 
 # cap the structuring time per function (seconds, 0 = unlimited)
 binrestore dec notepad.exe --all --timeout 2
@@ -674,8 +678,8 @@ binrestore/
 │                            sparse cases and read-only data tables stay if/load
 ├── scripts/verify_display_globals.py  check read-only string names and
 │                            globals-file declaration consistency
-├── scripts/verify_data_xref.py  check direct global reads/writes and CLI
-│                            xref data-address scan
+├── scripts/verify_data_xref.py  check direct global reads/writes, CLI
+│                            xref data-address scan and dec ref footer
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

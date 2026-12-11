@@ -51,6 +51,14 @@ def main() -> int:
                and "write_global" in ref["reads"]]
     filtered = all(dec.image.section_of(addr) is not None
                    or addr in dec.image.imports for addr in refs)
+    hit = dec.find("read_global")
+    single = dec.decompile(hit[0]) if hit else None
+    if single:
+        single_ok = bool(single.data_refs) and all(
+            ref.addr in refs and "read_global" in refs[ref.addr]["reads"]
+            for ref in single.data_refs)
+    else:
+        single_ok = False
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -63,14 +71,21 @@ def main() -> int:
         [sys.executable, "-m", "binrestore", "xref", str(TARGET),
          "--addr", hex(target)],
         cwd=str(ROOT), env=env, capture_output=True, text=True)
+    one = subprocess.run(
+        [sys.executable, "-m", "binrestore", "dec", str(TARGET),
+         "--func", "read_global"],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
     checks = [
         ("read entry", bool(read_only)),
         ("write entry", bool(written)),
         ("mapped addresses only", filtered),
+        ("single function refs", single_ok),
         ("xref --data runs", proc.returncode == 0),
         ("xref prints writes", "data writes" in proc.stdout),
         ("data target auto-scans", auto.returncode == 0
          and "data writes" in auto.stdout),
+        ("dec prints refs", one.returncode == 0
+         and "referenced globals:" in one.stdout),
     ]
     failures = 0
     for label, ok in checks:

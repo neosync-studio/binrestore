@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.11] - 2026-12-12
+
+### Added
+- A single-function `dec` now appends a `referenced globals` list after the
+  pseudo-code. Entries are labelled `read`, `write` or `read/write`, and
+  read-only strings include their truncated contents. Use `--no-refs` to
+  suppress the footer; batch mode and `--out` files are unchanged.
+- `DecompiledFunction.data_refs` exposes the same list to API users.
+- `Image.display_strings` stores the decoded text for addresses already in
+  `display_globals`; it is only used for presentation.
+- `verify_data_xref` now also checks the single-function list and the `dec`
+  footer, 8 checks; `verify_display_globals` checks the string contents in the
+  footer, 9 checks.
+
 ## [0.3.10] - 2026-12-12
 
 ### Added

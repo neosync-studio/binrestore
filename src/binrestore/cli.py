@@ -116,6 +116,23 @@ def _confirm_unmodeled(r) -> bool:
     return sys.stdin.readline().strip().lower() in ("y", "yes")
 
 
+def _print_data_refs(result, lang: str) -> None:
+    """Append the direct globals touched by one decompiled function."""
+    if not result.data_refs:
+        return
+    comment = "#" if lang == "py" else "//"
+    print(f"{comment} referenced globals:")
+    for ref in result.data_refs:
+        tail = ""
+        if ref.text:
+            text = ref.text.replace("\\", "\\\\").replace('"', '\\"')
+            text = text.replace("\r", "\\r").replace("\n", "\\n")
+            if len(text) > 32:
+                text = text[:29] + "..."
+            tail = f' "{text}"'
+        print(f"{comment}   {ref.name} ({ref.access}) @ 0x{ref.addr:x}{tail}")
+
+
 def cmd_dec(args) -> int:
     """Decompile one function, or every function into a folder."""
     lang = getattr(args, "lang", "c")
@@ -242,6 +259,8 @@ def cmd_dec(args) -> int:
                 print(f"error: LLM enhancement failed: {exc}", file=sys.stderr)
                 return 3
         print(code)
+        if not args.all and getattr(args, "refs", True):
+            _print_data_refs(r, lang)
         print()
     return 0
 
@@ -400,6 +419,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="output syntax: c (default), rust, or py")
     sp.add_argument("--abi-debug", action="store_true",
                     help="print the raw-mode ABI vote breakdown for each function")
+    sp.add_argument("--no-refs", action="store_false", dest="refs",
+                    help="omit the referenced-globals list for a single function")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")

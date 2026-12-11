@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 0.3.10。这是研究代码，不是成品。
+> 状态：预览版 0.3.11。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -144,6 +144,8 @@ binrestore dec notepad.exe --func sub_140001cb4 --asm
 binrestore dec notepad.exe --all -n 20 --out out/notepad
 binrestore dec notepad.exe --func sub_140001cb4 --lang rust
 binrestore dec notepad.exe --func sub_140001cb4 --lang py
+# 单函数输出末尾会列出直接引用的全局变量；只读字符串附带内容
+binrestore dec notepad.exe --func sub_140001cb4
 binrestore xref notepad.exe --addr 0x1400270f0
 binrestore xref notepad.exe --addr 0x140027600
 # 数据地址会自动扫描全局读写；代码地址要强制扫描时加 --data

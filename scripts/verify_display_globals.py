@@ -67,6 +67,10 @@ def main() -> int:
         [sys.executable, "-m", "binrestore", "dec", str(TARGET),
          "--func", "strings_demo", "--out", str(globals_out)],
         cwd=str(ROOT), env=env, capture_output=True, text=True)
+    cli = subprocess.run(
+        [sys.executable, "-m", "binrestore", "dec", str(TARGET),
+         "--func", "strings_demo"],
+        cwd=str(ROOT), env=env, capture_output=True, text=True)
     globals_text = GLOBALS.read_text(encoding="utf-8") if GLOBALS.exists() else ""
     checks = [
         ("display map populated", bool(mapping)),
@@ -79,6 +83,8 @@ def main() -> int:
         ("no raw string declaration", f"uint64_t {ascii_raw};" not in globals_text),
         ("writable global untouched", "str_" not in mutable
          and "wstr_" not in mutable and "g_" in mutable),
+        ("string contents in refs", cli.returncode == 0
+         and "hello from rdata" in cli.stdout and "wide hello" in cli.stdout),
     ]
     failures = 0
     for label, ok in checks:
