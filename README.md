@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build 0.3.7. Research code, not a product.
+> Status: preview build 0.3.8. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -664,6 +664,8 @@ binrestore/
 ├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
 ├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,
 │                            widths, locals, leaf branches and float slots
+├── scripts/verify_switch.py compile dense switches at -O0 and require
+│                            structured Switch nodes with cases 0 through 9
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

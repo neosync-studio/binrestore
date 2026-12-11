@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.8] - 2026-12-12
+
+### Fixed
+- `switch` guard tracking no longer requires the comparison and the table
+  index to use the same register. `_case_count` now follows linear `mov`/`lea`
+  copies and simple frame-slot copies, so the common `cmp rax, N` / `mov rcx,
+  [rbp-...]` / `jmp [table+rcx*8]` shape resolves correctly.
+- `_entries` retries table entries as signed 32-bit relative displacements when
+  the unsigned interpretation points outside executable code. This covers the
+  MSVC-style negative offsets emitted for `-O0` dense switches.
+- Jump-table bases are accepted only in a mapped, non-writable section. A table
+  in a writable data section is ignored instead of being mistaken for dispatch.
+- A relative table is no longer probed without a recognised `cmp`/`sub` guard.
+  If the linear copy-graph cannot bound the table, the indirect jump is left
+  unresolved rather than guessed from trailing entries.
+
+### Compatibility
+- No IR, lifting, structuring, optimisation or naming code changed. The fix is
+  confined to `switches.py`; functions without a recognised table keep their
+  previous output.
+- `selftest` 37/37 and `smoke --portable` 10/10 remain green.
+
+### Tests
+- `scripts/verify_switch.py` compiles `samples/verify/dense_switch.c` and
+  `dense_switch_offset.c` at `-O0` and checks structured `switch` output,
+  cases 0 through 9, a non-zero case base, and the absence of a raw indirect
+  dispatch, 6 checks.
+- The existing three-case `switch_case.dll` still renders as an if chain and is
+  not promoted to a `switch`.
+- `verify_recovery` now covers eight samples, including both dense-switch
+  sources, and passes 8/8 at the source/assembly comparison level.
+
 ## [0.3.7] - 2026-12-11
 
 ### Added

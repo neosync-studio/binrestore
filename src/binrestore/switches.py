@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .disasm import Insn, canon_reg
 from .loader import Image
@@ -124,20 +124,82 @@ def _value_of(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
 
 
 def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
-    """Entries implied by the `cmp reg, imm` that guards the dispatch."""
-    window = sorted((i for i in insns if i.addr < addr), key=lambda i: i.addr)
-    for insn in reversed(window[-64:]):
+    """Entries implied by the `cmp`/`sub` guard on the dispatch index.
+
+    Optimised code often copies the index through a temporary register or a
+    stack slot before the compare (`mov [rbp-0x10], rax; mov rcx, [rbp-0x10]`).
+    The guard then names a different register than the table load. Follow
+    register and frame-slot copies inside the same linear window, but do not
+    cross a branch; this is deliberately weaker than a general data-flow pass.
+    """
+    window = sorted((i for i in insns if i.addr < addr), key=lambda i: i.addr)[-64:]
+    group = _value_groups(window)
+    index = _group_key(group, parent(reg))
+    for insn in reversed(window):
         if (insn.mnem or "").lower() not in ("cmp", "sub"):
             continue
         if len(insn.ops) < 2 or insn.ops[0].kind != "reg" or insn.ops[1].kind != "imm":
             continue
-        if parent(insn.ops[0].reg) != reg:
+        if _group_key(group, parent(insn.ops[0].reg)) != index:
             continue
         count = insn.ops[1].imm + 1
         if 1 < count <= MAX_CASES:
             return count
         return None
     return None
+
+
+def _group_key(group: Dict[str, str], reg: str) -> str:
+    """Find the representative of a register in a small copy group."""
+    seen = set()
+    cur = reg
+    while cur in group and cur not in seen:
+        seen.add(cur)
+        cur = group[cur]
+    return cur
+
+
+def _value_groups(insns: List[Insn]) -> Dict[str, str]:
+    """Union copies of a value through registers and simple frame slots."""
+    group: Dict[str, str] = {}
+    slot_owner: Dict[tuple, str] = {}
+
+    def find(name: str) -> str:
+        """Representative of one register or slot group."""
+        cur = name
+        while cur in group and group[cur] != cur:
+            cur = group[cur]
+        return cur
+
+    def union(left: str, right: str) -> None:
+        """Merge two value groups."""
+        a, b = find(left), find(right)
+        if a != b:
+            group[b] = a
+
+    for insn in insns:
+        mnem = (insn.mnem or "").lower()
+        if mnem not in ("mov", "lea") or len(insn.ops) < 2:
+            continue
+        dst, src = insn.ops[0], insn.ops[1]
+        if dst.kind == "reg":
+            dst_reg = parent(dst.reg)
+            if src.kind == "reg":
+                union(dst_reg, parent(src.reg))
+            elif (src.kind == "mem" and src.mem is not None
+                  and not src.mem.index and src.mem.base
+                  and parent(src.mem.base) in ("RBP", "RSP")):
+                key = (parent(src.mem.base), src.mem.disp)
+                owner = slot_owner.setdefault(key, dst_reg)
+                union(dst_reg, owner)
+        elif (dst.kind == "mem" and dst.mem is not None
+              and not dst.mem.index and dst.mem.base
+              and parent(dst.mem.base) in ("RBP", "RSP")
+              and src.kind == "reg"):
+            key = (parent(dst.mem.base), dst.mem.disp)
+            owner = slot_owner.setdefault(key, parent(src.reg))
+            union(owner, parent(src.reg))
+    return group
 
 
 def _entries(image: Image, read_at: int, count: int, width: int,
@@ -168,36 +230,10 @@ def _plausible(image: Image, targets: List[int]) -> bool:
     return good * 10 >= len(targets) * 9
 
 
-def _probe(image: Image, read_at: int, base: int, width: int) -> Optional[List[int]]:
-    """Read a relative table without a known bound.
-
-    Debug builds move the index through several stack slots before the compare,
-    so the `cmp reg, imm` that bounds the table is often on a different register
-    than the one the load indexes with. The table itself still ends where the
-    entries stop pointing at code, which is enough: two dead entries in a row
-    mean the table is over.
-    """
-    targets: List[int] = []
-    dead = 0
-    for i in range(MAX_CASES):
-        raw = image.read(read_at + i * width, width)
-        if raw is None or len(raw) < width:
-            break
-        value = int.from_bytes(raw, "little", signed=False)
-        target = base + value
-        if image.is_executable(target):
-            targets.append(target)
-            dead = 0
-        else:
-            dead += 1
-            if dead > 1:
-                break
-            targets.append(target)
-    if len(targets) < 4 or not _plausible(image, targets):
-        return None
-    while targets and not image.is_executable(targets[-1]):
-        targets.pop()
-    return targets
+def _readonly_table(image: Image, table_at: int) -> bool:
+    """Only trust a table in a mapped, non-writable section."""
+    section = image.section_of(table_at)
+    return bool(section and not section.writable)
 
 
 def resolve(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
@@ -241,16 +277,14 @@ def _resolve_relative(insns: List[Insn], jmp: Insn, reg: str,
         if base is None:
             continue
         table_at = base + mem.disp
+        if not _readonly_table(image, table_at):
+            continue
         index_reg = parent(mem.index)
         count = _case_count(insns, load.addr, index_reg)
-        targets = None
-        if count is not None:
-            targets = _entries(image, table_at, count, width, base)
-            if targets is not None and not _plausible(image, targets):
-                targets = None
-        if targets is None:
-            targets = _probe(image, table_at, base, width)
-        if targets is None:
+        if count is None:
+            continue
+        targets = _entries(image, table_at, count, width, base)
+        if targets is None or not _plausible(image, targets):
             continue
         return JumpTable(base=table_at, targets=targets, index_reg=index_reg,
                          load_addr=load.addr, jmp_addr=jmp.addr,
@@ -271,6 +305,8 @@ def _resolve_absolute(insns: List[Insn], jmp: Insn, image: Image) -> Optional[Ju
     if base is None:
         return None
     table_at = base + mem.disp
+    if not _readonly_table(image, table_at):
+        return None
     index_reg = parent(mem.index)
     count = _case_count(insns, jmp.addr, index_reg)
     if count is None:
