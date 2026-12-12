@@ -344,16 +344,16 @@ pass has broader corpus coverage.
 - [x] `python -m build` 生成 sdist 和 wheel：
   `binrestore-0.4.0.tar.gz`、`binrestore-0.4.0-py3-none-any.whl`。
 - [x] wheel 只装包模块，21 个 `.py` 加 dist-info；文档、脚本和样本经
-  `MANIFEST.in` 进 sdist（8 个文档、16 个脚本、18 个样本）。两个包里都没有
-  `out/`、`build/`、`dist/`、`.venv` 或本地路径。
+  `MANIFEST.in` 进 sdist（8 个文档、17 个脚本、18 个样本、`binrestore.bat`
+  共 86 项）。两个包里都没有 `out/`、`build/`、`dist/`、`.venv` 或本地路径。
 - [x] 干净虚拟环境安装 wheel，`binrestore --version` 输出
   `binrestore 0.4.0 - binary to pseudo-C decompiler`。
 - [x] 干净环境 `selftest` 37/37，`scripts/smoke.py --installed --portable`
   10/10，输出首行 `package : ...\site-packages\binrestore\__init__.py`。
 - [x] 记录产物：wheel 139,480 字节，SHA256
-  `d311dda3db7caa84920d87d96e57c9eba012baf0683d857ef79dd5f4d98bc208`；
-  sdist 289,776 字节，SHA256
-  `ba1a5ab8c316be7a6147f9345b6c5e22c89bb4d5738e3d9fc796a5783f3d0ee2`。
+  `872dcc4c22eb485b25a5134382b051eed59f623078430fd6c7a5bca7640fc02f`；
+  sdist 290,230 字节，SHA256
+  `9aa51221bcbaa09268492976f1b21591381ca25a7b9ff5b93828ef6c79c64520`。
 - [ ] 提交并推送 `main`。
 
 `smoke.py --installed` 会先打印子进程实际导入的 `binrestore.__file__`；如果它仍
