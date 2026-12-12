@@ -24,7 +24,8 @@ from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
 from .naming import rename_locals
 from .opt import (
-    annotate_undefined_reads, fix_unsigned_guards, prune_dead_stores, simplify_casts,
+    annotate_undefined_reads, const_copy_prop, fix_unsigned_guards,
+    prune_dead_stores, simplify_casts,
 )
 from .structurize import Structurer
 
@@ -152,7 +153,8 @@ class Decompiler:
     def decompile(self, fn: Function, annotate_asm: bool = False,
                   timeout: float | None = None,
                   strict: bool = False,
-                  string_comments: bool = False) -> DecompiledFunction:
+                  string_comments: bool = False,
+                  opt_copy_prop: bool = False) -> DecompiledFunction:
         """Decompile one function: CFG, lift, structure, rename, emit."""
         t0 = time.time()
         cfg = CFG(self.image, self.dis)
@@ -166,6 +168,8 @@ class Decompiler:
         rename_locals(lifted, body)
         prune_dead_stores(body)
         fix_unsigned_guards(body)
+        if opt_copy_prop:
+            const_copy_prop(body)
         simplify_casts(body)
         annotate_undefined_reads(body)
 
@@ -188,7 +192,8 @@ class Decompiler:
     def decompile_all(self, limit: int = 20, min_size: int = 16,
                       annotate_asm: bool = False,
                       timeout: float | None = None,
-                      strict: bool = False) -> List[DecompiledFunction]:
+                      strict: bool = False,
+                      opt_copy_prop: bool = False) -> List[DecompiledFunction]:
         """Decompile every function above the size floor, recording per-function errors."""
         out: List[DecompiledFunction] = []
         for fn in self.functions:
@@ -196,7 +201,8 @@ class Decompiler:
                 continue
             try:
                 out.append(self.decompile(fn, annotate_asm=annotate_asm,
-                                          timeout=timeout, strict=strict))
+                                          timeout=timeout, strict=strict,
+                                          opt_copy_prop=opt_copy_prop))
             except UnmodeledInstruction:
                 raise
             except Exception as exc:

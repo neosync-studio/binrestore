@@ -453,7 +453,8 @@ def _spawn(python: str, job: dict, timeout: float, src_root: str) -> dict:
 
 
 def collect(d: Decompiler, limit: int, min_size: int,
-            timeout: float) -> Tuple[List[dict], Dict[str, int]]:
+            timeout: float, opt_copy_prop: bool = False
+            ) -> Tuple[List[dict], Dict[str, int]]:
     """Decompile and screen; returns the eligible functions and skip counts."""
     skipped: Dict[str, int] = {}
 
@@ -467,7 +468,8 @@ def collect(d: Decompiler, limit: int, min_size: int,
         targets = targets[:limit]
     for fn in targets:
         try:
-            r = d.decompile(fn, timeout=timeout or None)
+            r = d.decompile(fn, timeout=timeout or None,
+                            opt_copy_prop=opt_copy_prop)
         except Exception:
             skip("decompile failed")
             continue
@@ -518,6 +520,8 @@ def main(argv: Sequence[str]) -> int:
     ap.add_argument("--keep", default="", help="keep the harness in this directory")
     ap.add_argument("--json", default="", help="write the full result table here")
     ap.add_argument("--worker", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--opt-copy-prop", action="store_true",
+                    help="test the code produced with constant/copy propagation")
     ap.add_argument("--mode", default="auto", choices=["auto", "pe", "elf", "raw"])
     ap.add_argument("--bits", type=int, default=64, choices=[32, 64])
     ap.add_argument("--arch", default="x64")
@@ -540,7 +544,8 @@ def main(argv: Sequence[str]) -> int:
     print("target  : %s  (%d functions, %.2fs)"
           % (os.path.basename(args.file), len(fns), time.time() - t0))
 
-    items, skipped = collect(d, args.limit, args.min_size, 0.0)
+    items, skipped = collect(d, args.limit, args.min_size, 0.0,
+                             opt_copy_prop=args.opt_copy_prop)
     print("screen  : %d eligible, %d skipped" % (len(items), sum(skipped.values())))
     if skipped:
         top = sorted(skipped.items(), key=lambda kv: -kv[1])

@@ -23,12 +23,12 @@ a real bound.
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
-from typing import List, Optional, Set
+from dataclasses import dataclass, fields, is_dataclass
+from typing import Dict, List, Optional, Set
 
 from .ir import (
     AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, Expr, For, Global,
-    Goto, If, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While,
+    Goto, If, Label, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While,
     walk_expr,
 )
 
@@ -548,3 +548,307 @@ def annotate_undefined_reads(body: List[Stmt]) -> int:
 
     body[:], _ = process(body, set())
     return len(warned)
+
+
+
+@dataclass
+class CopyPropStats:
+    """What one constant/copy propagation run changed."""
+
+    candidates: int = 0
+    replaced: int = 0
+    removed: int = 0
+    skipped: str = ""
+
+
+FLOAT_NAMESPACES = ("argf:", "vec:", "xmm")
+REGISTER_PREFIXES = ("r:", "reg:", "vec:")
+SAFE_CONST_MAX = 0x7FFFFFFF
+
+
+def _is_floatish(key: str) -> bool:
+    """True for keys whose payload is floating point or vector data."""
+    return key.startswith(FLOAT_NAMESPACES)
+
+
+def _is_register(key: str) -> bool:
+    """True when the key names a physical register instead of a stack slot."""
+    return key.startswith(REGISTER_PREFIXES)
+
+
+def _write_counts(stmts: List[Stmt]) -> Dict[str, int]:
+    """Assignments to each bare local, keyed by variable key."""
+    counts: Dict[str, int] = {}
+    for s in _walk_stmts(stmts):
+        if isinstance(s, Assign) and isinstance(s.dst, Var):
+            counts[s.dst.key] = counts.get(s.dst.key, 0) + 1
+    return counts
+
+
+def _read_keys(stmts: List[Stmt]) -> Set[str]:
+    """Every local read in the tree; a bare assignment target is not a read."""
+    keys: Set[str] = set()
+    for s in _walk_stmts(stmts):
+        if isinstance(s, Assign):
+            if not isinstance(s.dst, Var):
+                keys |= _reads(s.dst)
+            keys |= _reads(s.src)
+        elif isinstance(s, CallStmt):
+            keys |= _reads(s.call)
+        elif isinstance(s, Return):
+            keys |= _reads(s.value)
+        else:
+            for expr in _stmt_exprs(s):
+                keys |= _reads(expr)
+    return keys
+
+
+def _const_value_ok(value: int, width: int) -> bool:
+    """True when the literal keeps the C type the variable had.
+
+    The emitter prints values above 0x7fffffff as hex, which C types as
+    unsigned int. Shifting or comparing such a literal does not follow a wider
+    variable's promotion, so only small non-negative values are substituted.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        return False
+    if value < 0 or value > SAFE_CONST_MAX:
+        return False
+    return value < (1 << max(width, 1))
+
+
+def _clone_atom(atom: Expr) -> Expr:
+    """Copy an atomic replacement so no two use sites share one instance."""
+    if isinstance(atom, Const):
+        return Const(value=atom.value, width=atom.width)
+    if isinstance(atom, Var):
+        return Var(key=atom.key, name=atom.name, width=atom.width,
+                   is_param=atom.is_param)
+    return atom
+
+
+def _subst(e: Optional[Expr], env: Dict[str, Expr],
+           stats: CopyPropStats) -> Optional[Expr]:
+    """Replace mapped locals in one expression, never under AddrOf."""
+    if e is None:
+        return None
+    if isinstance(e, Var):
+        atom = env.get(e.key)
+        if atom is None:
+            return e
+        stats.replaced += 1
+        return _clone_atom(atom)
+    if isinstance(e, AddrOf):
+        return e
+    if isinstance(e, Unary):
+        return Unary(op=e.op, arg=_subst(e.arg, env, stats), width=e.width)
+    if isinstance(e, Cast):
+        arg = _subst(e.arg, env, stats)
+        if isinstance(arg, Const) and not e.fp and arg is not e.arg:
+            if _const_value_ok(arg.value, e.width):
+                return Const(value=arg.value, width=e.width)
+        return Cast(arg=arg, width=e.width, signed=e.signed, fp=e.fp)
+    if isinstance(e, Binary):
+        return Binary(op=e.op, left=_subst(e.left, env, stats),
+                      right=_subst(e.right, env, stats), width=e.width)
+    if isinstance(e, Select):
+        return Select(cond=_subst(e.cond, env, stats), a=_subst(e.a, env, stats),
+                      b=_subst(e.b, env, stats), width=e.width)
+    if isinstance(e, Load):
+        return Load(addr=_subst(e.addr, env, stats), width=e.width, fp=e.fp)
+    return e
+
+
+def _usable_key(key: str, has_calls: bool) -> bool:
+    """True when a value in this slot survives the calls the function makes."""
+    if _is_floatish(key):
+        return False
+    return not (has_calls and _is_register(key))
+
+
+def _mapping_value(expr: Optional[Expr], dst_width: int,
+                   has_calls: bool) -> Optional[Expr]:
+    """The value to record for a slot, or None when the source is not atomic.
+
+    A wider source is truncated through an unsigned cast, which is exactly what
+    storing into the slot does; a narrower one is refused.
+    """
+    if isinstance(expr, Const):
+        if not _const_value_ok(expr.value, dst_width):
+            return None
+        return Const(value=expr.value, width=dst_width)
+    if isinstance(expr, Var):
+        if not _usable_key(expr.key, has_calls):
+            return None
+        if expr.width == dst_width:
+            return _clone_atom(expr)
+        if expr.width > dst_width:
+            return Cast(arg=_clone_atom(expr), width=dst_width, signed=False,
+                        fp=False)
+        return None
+    if isinstance(expr, Cast) and not expr.fp and expr.width == dst_width:
+        inner = expr.arg
+        if isinstance(inner, Const):
+            if not _const_value_ok(inner.value, dst_width):
+                return None
+            return Cast(arg=Const(value=inner.value, width=dst_width),
+                        width=expr.width, signed=expr.signed, fp=False)
+        if isinstance(inner, Var) and _usable_key(inner.key, has_calls):
+            return Cast(arg=_clone_atom(inner), width=expr.width,
+                        signed=expr.signed, fp=False)
+    return None
+
+
+def _collect_candidates(stmts: List[Stmt], writes: Dict[str, int],
+                        escaped: Set[str], has_calls: bool) -> Dict[str, Expr]:
+    """Atomic single-write locals that can be replaced at every use site."""
+    out: Dict[str, Expr] = {}
+    for s in _walk_stmts(stmts):
+        if not (isinstance(s, Assign) and isinstance(s.dst, Var)):
+            continue
+        dst = s.dst
+        key = dst.key
+        if key in out or dst.is_param or not _usable_key(key, has_calls):
+            continue
+        if key in escaped or writes.get(key) != 1:
+            continue
+        value = _mapping_value(s.src, dst.width, has_calls)
+        if value is not None:
+            out[key] = value
+    return out
+
+
+def _atom_keys(atom: Optional[Expr]) -> Set[str]:
+    """The locals a recorded replacement reads."""
+    if isinstance(atom, Var):
+        return {atom.key}
+    if isinstance(atom, Cast) and isinstance(atom.arg, Var):
+        return {atom.arg.key}
+    return set()
+
+
+def _drop_dependents(env: Dict[str, Expr], key: str) -> None:
+    """Forget mappings that read `key`, and the mapping for `key` itself."""
+    for name in [n for n, atom in env.items() if key in _atom_keys(atom)]:
+        del env[name]
+    env.pop(key, None)
+
+
+def _process_list(stmts: List[Stmt], cands: Dict[str, Expr], has_calls: bool,
+                  stats: CopyPropStats) -> List[Stmt]:
+    """Propagate inside one straight-line list, recursing with fresh state."""
+    env: Dict[str, Expr] = {}
+    out: List[Stmt] = []
+    for s in stmts:
+        if isinstance(s, Assign):
+            if isinstance(s.dst, Var):
+                _drop_dependents(env, s.dst.key)
+                s.src = _subst(s.src, env, stats)
+                value = None
+                if s.dst.key in cands:
+                    value = _mapping_value(s.src, s.dst.width, has_calls)
+                if value is None:
+                    env.pop(s.dst.key, None)
+                else:
+                    env[s.dst.key] = value
+            else:
+                env.clear()
+            out.append(s)
+            continue
+        if isinstance(s, CallStmt):
+            out.append(s)
+            continue
+        if isinstance(s, Return):
+            s.value = _subst(s.value, env, stats)
+            env.clear()
+            out.append(s)
+            continue
+        if isinstance(s, If):
+            env.clear()
+            s.then_body = _process_list(s.then_body, cands, has_calls, stats)
+            s.else_body = _process_list(s.else_body, cands, has_calls, stats)
+            out.append(s)
+            continue
+        if isinstance(s, While):
+            env.clear()
+            s.body = _process_list(s.body, cands, has_calls, stats)
+            out.append(s)
+            continue
+        if isinstance(s, For):
+            env.clear()
+            if s.init is not None:
+                s.init = _process_list([s.init], cands, has_calls, stats)[0]
+            s.body = _process_list(s.body, cands, has_calls, stats)
+            if s.step is not None:
+                s.step = _process_list([s.step], cands, has_calls, stats)[0]
+            out.append(s)
+            continue
+        if isinstance(s, Switch):
+            env.clear()
+            s.cases = [(values, _process_list(case, cands, has_calls, stats))
+                       for values, case in s.cases]
+            s.default = _process_list(s.default, cands, has_calls, stats)
+            out.append(s)
+            continue
+        out.append(s)
+    return out
+
+
+def _drop_dead_assignments(stmts: List[Stmt], dead: Set[str],
+                           stats: CopyPropStats) -> List[Stmt]:
+    """Remove the candidate stores whose target is no longer read anywhere."""
+    out: List[Stmt] = []
+    for s in stmts:
+        if isinstance(s, Assign) and isinstance(s.dst, Var) and s.dst.key in dead:
+            stats.removed += 1
+            continue
+        if isinstance(s, If):
+            s.then_body = _drop_dead_assignments(s.then_body, dead, stats)
+            s.else_body = _drop_dead_assignments(s.else_body, dead, stats)
+        elif isinstance(s, While):
+            s.body = _drop_dead_assignments(s.body, dead, stats)
+        elif isinstance(s, For):
+            if s.init is not None:
+                init = _drop_dead_assignments([s.init], dead, stats)
+                s.init = init[0] if init else None
+            s.body = _drop_dead_assignments(s.body, dead, stats)
+            if s.step is not None:
+                step = _drop_dead_assignments([s.step], dead, stats)
+                s.step = step[0] if step else None
+        elif isinstance(s, Switch):
+            s.cases = [(values, _drop_dead_assignments(case, dead, stats))
+                       for values, case in s.cases]
+            s.default = _drop_dead_assignments(s.default, dead, stats)
+        out.append(s)
+    return out
+
+
+def const_copy_prop(body: List[Stmt]) -> CopyPropStats:
+    """Replace single-write atomic locals inside straight-line statement lists.
+
+    The pass runs after guard recovery and before cast folding. A call does not
+    stop it: the candidates are stack slots whose address never escapes, so a
+    callee cannot observe or change them, while register-backed slots are
+    rejected as soon as the function calls anything. Propagation stays inside
+    one statement list, and a store is removed only once its target is read
+    nowhere in the function.
+    """
+    stats = CopyPropStats()
+    has_calls = False
+    for s in _walk_stmts(body):
+        if isinstance(s, (Goto, Label)):
+            stats.skipped = "goto"
+            return stats
+        if isinstance(s, CallStmt) or any(_has_call(expr) for expr in _stmt_exprs(s)):
+            has_calls = True
+    escaped = _escaped_keys(body)
+    cands = _collect_candidates(body, _write_counts(body), escaped, has_calls)
+    stats.candidates = len(cands)
+    if not cands:
+        return stats
+    body[:] = _process_list(body, cands, has_calls, stats)
+    remaining = _read_keys(body)
+    dead = {key for key in cands if key not in remaining}
+    if dead:
+        body[:] = _drop_dead_assignments(body, dead, stats)
+    return stats

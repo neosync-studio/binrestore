@@ -159,7 +159,9 @@ def cmd_dec(args) -> int:
             targets = targets[: args.limit]
         results = d.decompile_all(limit=args.limit or len(targets),
                                   min_size=args.min_size, annotate_asm=args.asm,
-                                  timeout=args.timeout or None, strict=args.strict)
+                                  timeout=args.timeout or None, strict=args.strict,
+                                  opt_copy_prop=bool(getattr(args, "opt_copy_prop",
+                                                             False)))
     else:
         query = args.func or (f"0x{_hex(args.addr):x}" if args.addr else "")
         if not query:
@@ -175,7 +177,9 @@ def cmd_dec(args) -> int:
                           and not args.out)
         results = [d.decompile(hits[0], annotate_asm=args.asm,
                                timeout=args.timeout or None, strict=args.strict,
-                               string_comments=inline_strings)]
+                               string_comments=inline_strings,
+                               opt_copy_prop=bool(getattr(args, "opt_copy_prop",
+                                                          False)))]
 
     if args.interactive:
         results = [r for r in results if _confirm_unmodeled(r)]
@@ -348,6 +352,8 @@ def cmd_differ(args) -> int:
         argv.extend(["--keep", args.keep])
     if args.json:
         argv.extend(["--json", args.json])
+    if getattr(args, "opt_copy_prop", False):
+        argv.append("--opt-copy-prop")
     return differ_main(argv)
 
 
@@ -428,6 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="append decoded string contents to lines of a "
                          "single-function decompilation (default: off; "
                          "ignored by --all and --out)")
+    sp.add_argument("--opt-copy-prop", action="store_true",
+                    help="enable conservative local constant/copy propagation "
+                         "(default: off)")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")
@@ -462,6 +471,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="seconds per function before it counts as a hang")
     sp.add_argument("--keep", default="", help="keep the harness in this directory")
     sp.add_argument("--json", default="", help="write the full result table here")
+    sp.add_argument("--opt-copy-prop", action="store_true",
+                    help="test the code produced with constant/copy propagation")
     sp.set_defaults(handler=cmd_differ)
 
     sp = sub.add_parser("prelude",
