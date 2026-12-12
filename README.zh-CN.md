@@ -137,6 +137,16 @@ Error: Unsupported file format. binrestore only supports PE, ELF, and Raw binari
 - `pe-flat` — NT 头本身就不可用，整个文件按基址映射成一块可执行区段。
 - `elf-phdr` — 节头被剥掉，改用 `PT_LOAD` 段建区段；此时符号表也一并丢失。
 
+有一种降级工具不再硬扛：节区的文件数据超出文件尾时，这个镜像是被截断的，缺失的代码字节是 0，
+反编译出来只会是“看起来很像真的”的假代码。所有子命令直接停下：
+
+```
+error: damaged.exe is truncated: section data runs past the end of the file
+       re-copy the file, or pass --ignore-truncated to decompile the salvaged image anyway
+```
+
+确实知道自己给的是残文件、就要抢救输出时，加 `--ignore-truncated` 显式放行。
+
 典型用法：
 
 ```bash
@@ -152,6 +162,10 @@ binrestore dec notepad.exe --func sub_140001cb4
 binrestore dec notepad.exe --func sub_140001cb4 --string-comments
 # 需要把单次赋值的局部变量和常量折叠进使用点时加 --opt-copy-prop（默认关闭）
 binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
+# 每个函数的反编译时间上限（秒，0 = 不限）；超时会截断并提示
+binrestore dec notepad.exe --all --timeout 2
+# 文件被截断（节区数据超出文件尾）默认拒载，要抢救时加 --ignore-truncated
+binrestore dec damaged.exe --ignore-truncated
 binrestore xref notepad.exe --addr 0x1400270f0
 binrestore xref notepad.exe --addr 0x140027600
 # 数据地址会自动扫描全局读写；代码地址要强制扫描时加 --data
@@ -185,7 +199,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 符号修饰只影响显示：`Image.symbols` 保留原始名字并继续作为内部键，新增的 `Image.display_symbols` 只为展示解码常见 Itanium、MSVC 和 Rust 前缀；解码失败原样返回，不会猜出一个不存在的符号。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
-- 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告。
+- 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告 —— 唯一例外是节区文件数据落在文件尾之外，这种截断镜像默认直接拒载，除非显式加 `--ignore-truncated`。
 - ELF 符号链路：所有 `SHT_SYMTAB`/`SHT_DYNSYM` 都解析，函数拿到真实名字和大小；`SHT_RELA`/`SHT_REL` 里 6/7 类型把 GOT 槽映射成导入；`.plt` 桩按它跳的 GOT 槽命名。剥符号的 `.so` 也能输出 `imp_puts(...)` 而不是 `sub_1360`。
 - 密集 `switch`：走跳转表的间接跳转会被跟到每个目标（clang 的表里是相对表基址的偏移，
   MSVC 的表里是相对模块基址的偏移，表另有位移），还原成以 case 下标为值的 `switch`，

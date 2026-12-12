@@ -161,6 +161,19 @@ what it lost, so a salvaged image never passes for a clean one:
 - `elf-phdr` — section headers were stripped, so `PT_LOAD` segments become the
   sections and the symbol tables are gone.
 
+There is one degradation the tool refuses to work around. When a section's file
+data runs past the end of the file, the image is truncated: the missing code
+bytes are zero, and decompiling them produces confident C for a function that
+never existed. Every command stops instead:
+
+```
+error: damaged.exe is truncated: section data runs past the end of the file
+       re-copy the file, or pass --ignore-truncated to decompile the salvaged image anyway
+```
+
+`--ignore-truncated` is the explicit way to say you know the image is short and
+want the salvage output anyway.
+
 ### Typical session
 
 ```bash
@@ -190,8 +203,11 @@ binrestore dec notepad.exe --func sub_140001cb4 --string-comments
 # opt-in: fold single-write locals and constants into their uses
 binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
 
-# cap the structuring time per function (seconds, 0 = unlimited)
+# cap the decompilation time per function (seconds, 0 = unlimited)
 binrestore dec notepad.exe --all --timeout 2
+
+# a file that was cut short is refused; override to salvage it
+binrestore dec damaged.exe --ignore-truncated
 
 # strings, including the wide ones Windows actually uses
 binrestore strings notepad.exe --min 6
@@ -332,7 +348,9 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - Damaged PE headers: section entries are parsed by hand when `pefile` gives up,
   oversized `SizeOfRawData` is clamped to the file, an empty section table still
   yields a usable image, and a header that cannot be parsed at all falls back to
-  a flat mapping instead of an exception. Every degradation is a warning.
+  a flat mapping instead of an exception. Every degradation is a warning — except
+  a section whose data lies past the end of the file, which is refused outright
+  unless you pass `--ignore-truncated`.
 - ELF tables: every `SHT_SYMTAB`/`SHT_DYNSYM` is parsed, functions get their
   real names and sizes, `SHT_RELA`/`SHT_REL` entries with type 6/7 turn GOT slots
   into imports, and each `.plt` stub is named after the slot it jumps through.

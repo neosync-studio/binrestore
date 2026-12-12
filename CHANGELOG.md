@@ -33,6 +33,8 @@ byte-identical to `v0.3.0mt11`.
   eligible functions without changing the screen itself.
 - `scripts/verify_cli_edges.py` covers empty and unmapped `dis` addresses,
   `strings --max-len` truncation and the `differ --explain` output.
+- `scripts/verify_limits.py` covers the truncation refusal, the override, and a
+  timeout that really stops the structurer.
 - `scripts/smoke.py --installed` runs the same matrix against the installed
   package instead of the checkout, and prints the module path it actually
   imported so a mis-resolved environment cannot pass silently.
@@ -54,6 +56,14 @@ byte-identical to `v0.3.0mt11`.
   It prefers a local `.venv` executable, then a local `.venv` interpreter, then
   `python -m binrestore`, and prints an install hint when none of them can
   import the package.
+- An image whose section data runs past the end of the file is refused with
+  exit status 1 instead of being decompiled from zero-filled bytes.
+  `--ignore-truncated` restores the old salvage behavior.
+- `--timeout` now covers the whole decompilation of a function, lifting
+  included, and is checked every eight blocks plus inside the label-merge,
+  fall-through and switch-inlining passes. A function that overruns is emitted
+  as a comment plus a return, so the file still compiles, and the CLI warns on
+  stderr.
 
 ### Compatibility
 - Both new flags are off by default. Default C output and the 293-file
@@ -61,6 +71,10 @@ byte-identical to `v0.3.0mt11`.
 - `--all` ignores `--string-comments`; `--out` writes unchanged files even when
   the flag is present. `--opt-copy-prop` applies to both single and batch paths
   because it is an optimization switch.
+- Truncated inputs now fail by default; scripts that intentionally fed damaged
+  files to the decompiler need `--ignore-truncated`.
+- A timed-out function keeps only a comment and a return, so its C no longer
+  matches the partial body an earlier version might have printed.
 - Switch inlining remains limited to the strict single-block case. Fall-through,
   multi-block bodies, nested switches and externally referenced case targets
   still fall back to `goto` / `Switch` output.
