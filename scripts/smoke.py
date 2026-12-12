@@ -14,6 +14,7 @@ bundled raw sample, so the same command runs in CI without any system file.
     python scripts/smoke.py
     python scripts/smoke.py --portable
     python scripts/smoke.py --corpus out/diff_corpus.dll
+    python scripts/smoke.py --installed
 """
 
 import argparse
@@ -30,18 +31,34 @@ RAW_SAMPLE = os.path.join(ROOT, "samples", "loop.bin")
 RAW_ARGS = ["--mode", "raw", "--base", "0x1000", "--bits", "64"]
 
 
-def child_env():
-    """Environment that makes `python -m binrestore` resolve to this checkout."""
+def child_env(installed=False):
+    """Environment that makes `python -m binrestore` resolve to this checkout.
+
+    With `installed`, the checkout is taken off the path so the interpreter
+    resolves whatever wheel is installed in the environment instead.
+    """
     env = dict(os.environ)
-    env["PYTHONPATH"] = SRC
     env["PYTHONIOENCODING"] = "utf-8"
+    if installed:
+        env.pop("PYTHONPATH", None)
+    else:
+        env["PYTHONPATH"] = SRC
     return env
 
 
-def run(args):
+def package_path(installed):
+    """Path of the module the child interpreter will import."""
+    proc = subprocess.run([sys.executable, "-c",
+                           "import binrestore; print(binrestore.__file__)"],
+                          cwd=ROOT, env=child_env(installed), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+    return proc.stdout.strip() or proc.stderr.strip()
+
+
+def run(args, installed=False):
     """Run one CLI invocation and return (returncode, stdout, stderr)."""
     proc = subprocess.run([sys.executable, "-m", "binrestore"] + args,
-                          cwd=ROOT, env=child_env(), capture_output=True,
+                          cwd=ROOT, env=child_env(installed), capture_output=True,
                           text=True, encoding="utf-8", errors="replace")
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -83,7 +100,16 @@ def main():
                     help="use the bundled raw sample even when notepad.exe exists")
     ap.add_argument("--corpus", default=os.path.join(ROOT, "out", "diff_corpus.dll"),
                     help="shared library for the differ case (skipped when absent)")
+    ap.add_argument("--installed", action="store_true",
+                    help="test the installed package instead of this checkout")
     args = ap.parse_args()
+
+    where = package_path(args.installed)
+    print(f"package : {where}")
+    if args.installed and os.path.normcase(where).startswith(
+            os.path.normcase(SRC + os.sep)):
+        raise SystemExit("smoke: --installed still resolves to the checkout; "
+                         "install the wheel first")
 
     if args.target:
         target = args.target
@@ -105,7 +131,7 @@ def main():
     print(f"{'command':11s} {'rc':>3s} {'out':>7s}  first line")
     failed = 0
     for name, argv in cases:
-        rc, out, err = run(argv)
+        rc, out, err = run(argv, args.installed)
         line = next((l for l in out.splitlines() if l.strip()), "")
         ok = rc == 0 and bool(line)
         failed += 0 if ok else 1
