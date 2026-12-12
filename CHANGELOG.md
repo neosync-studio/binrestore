@@ -65,9 +65,25 @@ byte-identical to `v0.3.0mt11`.
   as a comment plus a return, so the file still compiles, and the CLI warns on
   stderr.
 
+### Fixed
+- Recovered C compiles again for three shapes that failed under `-Werror`: a
+  float parameter consumed by an integer bitwise op, a function returning the
+  address of its own stack slot, and a division by a constant zero. The prelude
+  grows `br_addr` and `br_zero` for the last two.
+- Stack parameters are capped at 32 slots. A large frame offset used to be
+  modelled as tens of thousands of arguments, which emitted a 563 KB body that
+  no compiler accepted.
+- A constant expression that overflows signed 64-bit is folded in the
+  destination width, so `abs(INT64_MIN)`-style code no longer prints
+  `0x7fffffffffffffff + 1`.
+- `dec --timeout` rejects a negative value instead of truncating output under a
+  negative budget.
+
 ### Compatibility
-- Both new flags are off by default. Default C output and the 293-file
-  `notepad` baseline are byte-identical to `v0.3.0mt11`.
+- Both new flags are off by default. Default C output stays byte-identical:
+  the 292 function files and `binrestore_globals.c` of the `notepad` baseline
+  match `v0.3.0mt11`, and only `binrestore_prelude.h` changes because of the two
+  new inline helpers.
 - `--all` ignores `--string-comments`; `--out` writes unchanged files even when
   the flag is present. `--opt-copy-prop` applies to both single and batch paths
   because it is an optimization switch.
