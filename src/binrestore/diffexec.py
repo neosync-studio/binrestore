@@ -547,6 +547,8 @@ def main(argv: Sequence[str]) -> int:
                     help="test the code produced with constant/copy propagation")
     ap.add_argument("--explain", action="store_true",
                     help="list each skipped function with its reasons")
+    ap.add_argument("--ignore-truncated", action="store_true",
+                    help="compare against an image whose section data is cut short")
     ap.add_argument("--mode", default="auto", choices=["auto", "pe", "elf", "raw"])
     ap.add_argument("--bits", type=int, default=64, choices=[32, 64])
     ap.add_argument("--arch", default="x64")
@@ -564,6 +566,10 @@ def main(argv: Sequence[str]) -> int:
 
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=int(args.base, 0))
+    if d.image.truncated and not args.ignore_truncated:
+        raise SystemExit("differ: %s is truncated: section data runs past the "
+                         "end of the file (pass --ignore-truncated to continue)"
+                         % os.path.basename(args.file))
     t0 = time.time()
     fns = d.analyze()
     print("target  : %s  (%d functions, %.2fs)"

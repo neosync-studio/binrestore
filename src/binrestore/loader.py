@@ -81,6 +81,7 @@ class Image:
     relocs: Dict[int, int] = field(default_factory=dict)
     symbol_sizes: Dict[int, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    truncated: bool = False
     loader: str = ""
 
     def section_of(self, va: int) -> Optional[Section]:
@@ -205,20 +206,31 @@ def _cstr(buf: bytes, off: int, limit: int = 512) -> str:
 
 
 def _clamp_section(blob: bytes, name: str, raw_off: int, raw_size: int,
-                   vsize: int, executable: bool, warnings: List[str]) -> Tuple[int, bytes]:
-    """Return a file-bounded (raw_size, data) pair for one section header."""
+                   vsize: int, executable: bool, warnings: List[str],
+                   damaged: Optional[List[str]] = None) -> Tuple[int, bytes]:
+    """Return a file-bounded (raw_size, data) pair for one section header.
+
+    `damaged` collects the names of sections whose file data is missing, cut
+    short or out of range, which is how a truncated image is recognised later.
+    """
     size = len(blob)
     if raw_size == 0 or raw_off >= size:
         if vsize and executable:
             fill = min(vsize, MAX_SECTION_BYTES)
             warnings.append(f"{name}: no file data for 0x{vsize:x} code bytes, zero-filled")
+            if damaged is not None:
+                damaged.append(name)
             return 0, b"\x00" * fill
         if raw_off >= size and raw_off and raw_size:
             warnings.append(f"{name}: raw offset 0x{raw_off:x} past EOF")
+            if damaged is not None:
+                damaged.append(name)
         return 0, b""
     avail = size - raw_off
     if raw_size > avail:
         warnings.append(f"{name}: raw size 0x{raw_size:x} clamped to 0x{avail:x}")
+        if damaged is not None:
+            damaged.append(name)
         raw_size = avail
     return raw_size, blob[raw_off:raw_off + raw_size]
 
@@ -306,7 +318,8 @@ def _pe_header(blob: bytes) -> dict:
     }
 
 
-def _pe_sections(blob: bytes, info: dict, warnings: List[str]) -> List[Section]:
+def _pe_sections(blob: bytes, info: dict, warnings: List[str],
+                 damaged: Optional[List[str]] = None) -> List[Section]:
     """Build sections straight from the 40-byte section headers."""
     base = info["base"]
     start = info["opt"] + info["size_opt"]
@@ -325,7 +338,7 @@ def _pe_sections(blob: bytes, info: dict, warnings: List[str]) -> List[Section]:
         chars = _u32(blob, off + 36)
         executable = bool(chars & 0x20000000)
         raw_size, body = _clamp_section(blob, name, raw_off, raw_size, vsize,
-                                        executable, warnings)
+                                        executable, warnings, damaged)
         sections.append(Section(
             name=name, va=base + va_rva, vsize=vsize, raw_off=raw_off,
             raw_size=raw_size, data=body, executable=executable,
@@ -405,7 +418,8 @@ def _pe_relocations(blob: bytes, sections: List[Section], base: int, dirs,
 
 
 def _finish_pe(path: str, blob: bytes, info: dict, sections: List[Section],
-               warnings: List[str], loader: str) -> Image:
+               warnings: List[str], loader: str,
+               damaged: Optional[List[str]] = None) -> Image:
     """Add the header mapping, run the sanity checks and build the Image."""
     base = info["base"]
     entry = base + info["entry_rva"]
@@ -437,6 +451,7 @@ def _finish_pe(path: str, blob: bytes, info: dict, sections: List[Section],
         path=path, fmt="PE", bits=bits, arch="x64" if bits == 64 else "x86",
         image_base=base, entry=entry, sections=sections,
         is_dll=is_dll, subsystem=subsystem, warnings=warnings, loader=loader,
+        truncated=bool(damaged),
     )
 
 
@@ -444,9 +459,10 @@ def _load_pe_manual(path: str, blob: bytes, info: dict,
                     warnings: List[str], reason: str) -> Image:
     """Salvage a PE whose headers pefile refuses: sections, IAT and relocations."""
     warnings.append(f"header fallback: {reason}")
-    sections = _pe_sections(blob, info, warnings)
+    damaged: List[str] = []
+    sections = _pe_sections(blob, info, warnings, damaged)
     base = info["base"]
-    image = _finish_pe(path, blob, info, sections, warnings, "pe-manual")
+    image = _finish_pe(path, blob, info, sections, warnings, "pe-manual", damaged)
     _pe_imports(blob, image.sections, base, info["dirs"], info["bits"],
                 image.imports, warnings)
     _pe_relocations(blob, image.sections, base, info["dirs"],
@@ -490,12 +506,13 @@ def _load_pe(path: str) -> Image:
     try:
         base = info["base"]
         sections: List[Section] = []
+        damaged: List[str] = []
         for s in getattr(pe, "sections", []):
             name = s.Name.rstrip(b"\x00").decode("latin-1", "replace") or f"sec_{len(sections)}"
             executable = bool(s.Characteristics & 0x20000000)
             raw_size, body = _clamp_section(
                 blob, name, s.PointerToRawData, s.SizeOfRawData,
-                s.Misc_VirtualSize, executable, warnings)
+                s.Misc_VirtualSize, executable, warnings, damaged)
             sections.append(Section(
                 name=name, va=base + s.VirtualAddress, vsize=s.Misc_VirtualSize,
                 raw_off=s.PointerToRawData, raw_size=raw_size, data=body,
@@ -505,7 +522,7 @@ def _load_pe(path: str) -> Image:
             return _load_pe_manual(path, blob, info, warnings,
                                    "pefile found no sections")
 
-        image = _finish_pe(path, blob, info, sections, warnings, "pefile")
+        image = _finish_pe(path, blob, info, sections, warnings, "pefile", damaged)
 
         for desc in list(getattr(pe, "DIRECTORY_ENTRY_IMPORT", []))[:4096]:
             dll = (getattr(desc, "dll", b"") or b"").decode("utf-8", "replace")

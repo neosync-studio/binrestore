@@ -59,11 +59,29 @@ def _loader_warnings(image, limit: int = 8) -> None:
         warn(f"loader: ... {len(warnings) - limit} more degradations")
 
 
+def _reject_truncated(image, ignore: bool) -> bool:
+    """Refuse an image whose section data is missing, unless told otherwise.
+
+    A cut-short file still parses: the loader zero-fills the code bytes and the
+    decompiler happily writes C for a function that never existed. That output
+    looks authoritative and is pure fiction, so the default is to stop.
+    """
+    if not image.truncated or ignore:
+        return False
+    print(f"error: {os.path.basename(image.path)} is truncated: section data "
+          "runs past the end of the file", file=sys.stderr)
+    print("       re-copy the file, or pass --ignore-truncated to decompile "
+          "the salvaged image anyway", file=sys.stderr)
+    return True
+
+
 def cmd_info(args) -> int:
     """Print sections, entry point, imports and exports."""
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     _loader_warnings(d.image)
+    if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
+        return 1
     print(d.image.summary())
     if args.max_funcs:
         fns = d.analyze()
@@ -78,6 +96,8 @@ def cmd_funcs(args) -> int:
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     _loader_warnings(d.image)
+    if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
+        return 1
     fns = d.analyze()
     print(f"{len(fns)} functions found in {d.analyze_time:.2f}s\n")
     print(f"{'address':>18}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
@@ -156,6 +176,8 @@ def cmd_dec(args) -> int:
                    base=_hex(args.base), max_funcs=args.max_funcs,
                    abi=getattr(args, "abi", "auto"), lang=lang)
     _loader_warnings(d.image)
+    if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
+        return 1
     fns = d.analyze()
 
     if args.all:
@@ -368,6 +390,8 @@ def cmd_differ(args) -> int:
         argv.append("--opt-copy-prop")
     if getattr(args, "explain", False):
         argv.append("--explain")
+    if getattr(args, "ignore_truncated", False):
+        argv.append("--ignore-truncated")
     return differ_main(argv)
 
 
@@ -398,6 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--base", default="0x1000", help="load base for raw mode")
         sp.add_argument("--bits", type=int, default=64, choices=[32, 64])
         sp.add_argument("--arch", default="x64")
+        sp.add_argument("--ignore-truncated", action="store_true",
+                        help="decompile an image whose section data is cut short")
 
     sp = sub.add_parser("info", help="file structure overview")
     common(sp)
