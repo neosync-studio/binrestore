@@ -52,6 +52,7 @@ class DecompiledFunction:
     calls: List[str] = field(default_factory=list)
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
     data_refs: List[DataRef] = field(default_factory=list)
+    timed_out: bool = False
 
 
 class Decompiler:
@@ -157,12 +158,13 @@ class Decompiler:
                   opt_copy_prop: bool = False) -> DecompiledFunction:
         """Decompile one function: CFG, lift, structure, rename, emit."""
         t0 = time.time()
+        deadline = (time.monotonic() + timeout) if timeout else None
         cfg = CFG(self.image, self.dis)
         cfg.build(fn)
         lifted = Lifter(self.image, self.dis, self.image.bits,
                         strict=strict, abi=self.abi).lift_function(fn, cfg)
-        deadline = (time.monotonic() + timeout) if timeout else None
-        body = Structurer(lifted, deadline=deadline).run()
+        structurer = Structurer(lifted, deadline=deadline)
+        body = structurer.run()
         if lifted.stack_note:
             body.insert(0, Comment(lifted.stack_note))
         rename_locals(lifted, body)
@@ -187,6 +189,7 @@ class Decompiler:
             abi_debug=lifted.abi_debug,
             calls=calls, unmodeled=list(lifted.unmodeled),
             data_refs=self._function_data_refs(body),
+            timed_out=structurer.truncated,
         )
 
     def decompile_all(self, limit: int = 20, min_size: int = 16,

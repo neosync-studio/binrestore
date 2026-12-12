@@ -221,6 +221,13 @@ def cmd_dec(args) -> int:
              "Semantic accuracy may be degraded. Use --strict to abort on "
              "unknown instructions.")
 
+    overrun = [r for r in results if getattr(r, "timed_out", False)]
+    if overrun:
+        names = ", ".join(r.fn.name or f"0x{r.fn.start:x}" for r in overrun[:3])
+        more = "" if len(overrun) <= 3 else f" (+{len(overrun) - 3} more)"
+        warn(f"the {args.timeout:g}s budget was exhausted; output is truncated "
+             f"for {len(overrun)} function(s): {names}{more}")
+
     if args.out and lang != "c":
         os.makedirs(args.out, exist_ok=True)
         suffix = ".rs" if lang == "rust" else ".py"

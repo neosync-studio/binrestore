@@ -67,6 +67,7 @@ class Structurer:
         """Track the sets that a rejected trial has to be able to undo."""
         self.lf = lf
         self.deadline = deadline
+        self.truncated = False
         self.cfg = lf.cfg
         self.blocks = lf.blocks
         self._journal: List[tuple] = []
@@ -107,11 +108,15 @@ class Structurer:
         self._reset()
         probe, _ = self._chain(entry, set(), None, 0)
         self._append_leftovers(probe)
+        if self.truncated:
+            return self._truncated_body()
         self.pre_labels = set(self.labels_used) | set(self.switch_targets)
 
         self._reset()
         stmts, _ = self._chain(entry, set(), None, 0)
         self._append_leftovers(stmts)
+        if self.truncated:
+            return self._truncated_body()
         merged = self._merge_label_branches(stmts)
         dropped = self._drop_fallthrough_jumps(merged)
         return self._collect_gotos(self._inline_switch_cases(dropped))
@@ -151,6 +156,19 @@ class Structurer:
         self._latch_cond = None
         self.last_stop: Optional[int] = None
 
+    def _truncated_body(self) -> List[Stmt]:
+        """Body for a function the deadline cut short.
+
+        Half a body cannot be emitted safely: its gotos point at blocks that
+        were never written, so the file would not compile. One comment plus a
+        return keeps the output valid and states plainly what happened.
+        """
+        return [Comment(text="time budget exhausted, remainder omitted"), Return(None)]
+
+    def _expired(self) -> bool:
+        """Whether the structuring deadline has passed."""
+        return self.deadline is not None and time.monotonic() > self.deadline
+
     def _append_leftovers(self, stmts: List[Stmt]) -> None:
         """Emit reachable blocks the main structure did not cover, so nothing is lost.
 
@@ -170,6 +188,10 @@ class Structurer:
         for b in leftovers:
             if b in self.emitted:
                 continue
+            if self._expired():
+                stmts.append(Comment(text="time budget exhausted, remainder omitted"))
+                self.truncated = True
+                return
             self.emitted.add(b)
             blk = self.blocks.get(b)
             raw = self.cfg.id_map.get(b)
@@ -253,9 +275,10 @@ class Structurer:
             if guard > 4000 or depth > 60:
                 out.append(Comment(text="structure too deep, remainder omitted"))
                 return out, "dead"
-            if self.deadline is not None and (guard & 0x3F) == 0 \
+            if self.deadline is not None and (guard & 0x7) == 0 \
                     and time.monotonic() > self.deadline:
                 out.append(Comment(text="time budget exhausted, remainder omitted"))
+                self.truncated = True
                 return out, "dead"
 
             if cur in stops:
@@ -690,6 +713,10 @@ class Structurer:
         """
         out: List[Stmt] = []
         for st in stmts:
+            if self._expired():
+                self.truncated = True
+                out.append(Comment(text="time budget exhausted, remainder omitted"))
+                return out
             if isinstance(st, If):
                 st.then_body = self._merge_label_branches(st.then_body)
                 if st.else_body:
@@ -751,6 +778,10 @@ class Structurer:
 
         out: List[Stmt] = []
         for i, st in enumerate(stmts):
+            if self._expired():
+                self.truncated = True
+                out.extend(stmts[i:])
+                break
             nxt = stmts[i + 1] if i + 1 < len(stmts) else None
             if isinstance(nxt, Label) and trailing_jump(st) == nxt.name:
                 if isinstance(st, Goto):
@@ -794,6 +825,9 @@ class Structurer:
         """Inline one Switch in place, returning whether anything changed."""
         targets: List[str] = []
         for _values, body in node.cases:
+            if self._expired():
+                self.truncated = True
+                return False
             if len(body) != 1 or not isinstance(body[0], Goto):
                 return False
             label = body[0].label
