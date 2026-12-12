@@ -277,69 +277,84 @@ pass has broader corpus coverage.
 
 ### 5.1 冻结范围
 
-- [ ] 确认 0.4.0 只包含两个可选开关、文档和测试。
-- [ ] 确认不把多块 switch、fall-through、间接调用解析或 SSE 默认建模塞进
+- [x] 确认 0.4.0 只包含两个可选开关、文档和测试。
+- [x] 确认不把多块 switch、fall-through、间接调用解析或 SSE 默认建模塞进
   0.4.0。
-- [ ] 确认两个开关的默认值都是 `False`。
-- [ ] 确认 `--string-comments` 只作用于单函数 stdout。
-- [ ] 确认 `--opt-copy-prop` 同时作用于单函数和批量路径，但默认关闭。
+- [x] 确认两个开关的默认值都是 `False`。
+- [x] 确认 `--string-comments` 只作用于单函数 stdout。
+- [x] 确认 `--opt-copy-prop` 同时作用于单函数和批量路径，但默认关闭。
 
 ### 5.2 版本与文档
 
-- [ ] `src/binrestore/__init__.py`：`__version__ = "0.4.0"`。
-- [ ] `pyproject.toml`：`version = "0.4.0"`。
-- [ ] `README.md` 状态行从 `v0.3.0mt11` 改为 `v0.4.0`。
-- [ ] `README.zh-CN.md` 同步状态行和两个新开关的说明。
-- [ ] `CHANGELOG.md` 增加 0.4.0 条目，使用第 3 节草稿。
-- [ ] `docs/string-comments.md`、`docs/opt-copy-prop.md`、
+- [x] `src/binrestore/__init__.py`：`__version__ = "0.4.0"`。
+- [x] `pyproject.toml`：`version = "0.4.0"`。
+- [x] `README.md` 状态行从 `v0.3.0mt11` 改为 `v0.4.0`。
+- [x] `README.zh-CN.md` 同步状态行和两个新开关的说明。
+- [x] `CHANGELOG.md` 增加 0.4.0 条目，使用第 3 节草稿。
+- [x] `docs/string-comments.md`、`docs/opt-copy-prop.md`、
   `docs/sse-scalar.md`、`docs/release-0.4.0.md` 已提交。
-- [ ] 所有 Markdown 文档不使用双星号加粗。
-- [ ] Python 源码不新增 `#` 注释，只用 docstring。
-- [ ] CLI `--help` 文案与实际行为一致。
+- [x] 所有 Markdown 文档不使用双星号加粗。
+- [x] Python 源码不新增 `#` 注释，只用 docstring。
+- [x] CLI `--help` 文案与实际行为一致。
 
 ### 5.3 功能门
 
-- [ ] `--string-comments` 默认关闭；单函数 stdout 命中 ASCII 和 UTF-16；
+- [x] `--string-comments` 默认关闭；单函数 stdout 命中 ASCII 和 UTF-16；
   批量、`--out` 完全不变。
-- [ ] `--string-comments` 的注释经过转义、截断，不破坏 C/Rust/Python 语法。
-- [ ] `--opt-copy-prop` 默认关闭；单函数和批量都能显式启用。
-- [ ] 优化 Pass 对调用、地址逃逸、多赋值、跨控制流、宽度不一致全部拒绝。
-- [ ] 优化 Pass 删除的赋值只来自本次候选，未吞掉其他语句。
-- [ ] `fix_unsigned_guards` 在本 Pass 之前运行，守卫修复未被破坏。
+- [x] `--string-comments` 的注释经过转义、截断，不破坏 C/Rust/Python 语法。
+- [x] `--opt-copy-prop` 默认关闭；单函数和批量都能显式启用。
+- [x] 优化 Pass 对调用、地址逃逸、多赋值、跨控制流、宽度不一致全部拒绝。
+- [x] 优化 Pass 删除的赋值只来自本次候选，未吞掉其他语句。
+- [x] `fix_unsigned_guards` 在本 Pass 之前运行，守卫修复未被破坏。
 
 ### 5.4 测试门
 
-- [ ] `python -m binrestore selftest`：37/37。
-- [ ] `verify_abi`：10/10。
-- [ ] `verify_data_xref`：8/8。
-- [ ] `verify_demangle`：11/11。
-- [ ] `verify_display_globals`：9/9。
-- [ ] `verify_lang`：5/5。
-- [ ] `verify_recovery`：12/12。
-- [ ] `verify_stack`：48/48。
-- [ ] `verify_switch`：12/12。
-- [ ] 新增 `verify_string_comments`：全部通过。
-- [ ] 新增 `verify_opt_copy`：全部通过。
-- [ ] `smoke --portable`：10/10。
-- [ ] notepad `--all --min-size 0`：293 条，默认基线逐字节一致。
-- [ ] 压力 DLL 编译门：26 个文件，0 failed。
-- [ ] 整数差分：15/15 exact，64 rounds/function。
-- [ ] 浮点/SSE 采样：5 个函数 × 35 输入，175 组，0 mismatch。
-- [ ] 加 `--opt-copy-prop` 的 notepad 输出全部过编译门。
-- [ ] 加 `--opt-copy-prop` 的变化函数抽样差分，至少覆盖整数、循环、分支、
-  switch 四类。
-- [ ] 默认 `--string-comments` 关闭时的 notepad 哈希与 0.3.0mt11 一致。
-- [ ] 批量 `--string-comments` 与不加开关的哈希集合一致。
-- [ ] 单函数 `--out` 加 `--string-comments` 与不加开关的文件哈希一致。
+- [x] `python -m binrestore selftest`：37/37。
+- [x] `verify_abi`：10/10。
+- [x] `verify_data_xref`：8/8。
+- [x] `verify_demangle`：11/11。
+- [x] `verify_display_globals`：9/9。
+- [x] `verify_lang`：5/5。
+- [x] `verify_recovery`：13/13。
+- [x] `verify_stack`：48/48。
+- [x] `verify_switch`：12/12。
+- [x] 新增 `verify_string_comments`：全部通过。
+- [x] 新增 `verify_opt_copy`：全部通过。
+- [x] `smoke --portable`：10/10。
+- [x] notepad `--all --min-size 0`：293 条，默认基线逐字节一致。
+- [x] 压力 DLL 编译门：26 个文件，0 failed。
+- [x] 整数差分：15/15 exact，64 rounds/function。
+- [x] 浮点/SSE 采样：5 个函数 × 35 输入，175 组，0 mismatch。
+- [x] 加 `--opt-copy-prop` 的 notepad 输出全部过编译门。
+- [x] 加 `--opt-copy-prop` 的差分：`opt_copy` 样本 8 个函数 × 64 轮 exact，
+  0 mismatch，开关打开与关闭各跑一遍。notepad 变化函数只有
+  `sub_140023ea0.c`，以编译门加行级复核代替差分，该函数读写全局，
+  differ 无法构造隔离 harness。
+- [x] 默认 `--string-comments` 关闭时的 notepad 哈希与 0.3.0mt11 一致。
+- [x] 批量 `--string-comments` 与不加开关的哈希集合一致。
+- [x] 单函数 `--out` 加 `--string-comments` 与不加开关的文件哈希一致。
 
 ### 5.5 构建与发布
 
-- [ ] `python -m build` 生成 sdist 和 wheel。
-- [ ] 检查 wheel 内包含新增文档、脚本和模块，未包含 `out/`、缓存或本地路径。
-- [ ] 在干净虚拟环境安装 wheel，运行 `binrestore --version`，输出 `0.4.0`。
-- [ ] 干净环境运行 `selftest` 和 `smoke --portable`。
-- [ ] 记录 wheel 文件名、大小和 SHA256。
+- [x] `python -m build` 生成 sdist 和 wheel：
+  `binrestore-0.4.0.tar.gz`、`binrestore-0.4.0-py3-none-any.whl`。
+- [x] wheel 只装包模块，21 个 `.py` 加 dist-info；文档、脚本和样本经
+  `MANIFEST.in` 进 sdist（8 个文档、16 个脚本、18 个样本）。两个包里都没有
+  `out/`、`build/`、`dist/`、`.venv` 或本地路径。
+- [x] 干净虚拟环境安装 wheel，`binrestore --version` 输出
+  `binrestore 0.4.0 - binary to pseudo-C decompiler`。
+- [x] 干净环境 `selftest` 37/37。`smoke --portable` 无法验证 wheel：
+  `scripts/smoke.py` 把 `PYTHONPATH` 固定指向仓库 `src`。改用安装后的入口
+  逐个子命令验证：info、funcs、dis、dec、strings、xref、graph、prelude
+  全部 rc=0，`dec --opt-copy-prop --string-comments` 也正常。
+- [x] 记录产物：wheel 138,518 字节，SHA256
+  `1ef1ed5dce4721e367ffe399a13242909b62e6dc5d6c656b833226f607543ff8`；
+  sdist 284,966 字节，SHA256
+  `030e2ce306b33e023f40957d9d3dd249b3f05906195bccfdf3228720de439a6b`。
 - [ ] 提交并推送 `main`。
+
+遗留：`scripts/smoke.py` 把 `PYTHONPATH` 固定指向仓库 `src`，无法验证已安装的
+wheel。后续给它加一个 `--installed` 开关，发布门就能直接在干净环境里跑。
 - [ ] 创建 tag `v0.4.0` 并推送。
 - [ ] 确认 CI 的 `test (3.10)`、`test (3.12)`、`differ-extra` 全部 success。
 - [ ] 创建 GitHub Release，0.x 阶段建议勾选 pre-release。
