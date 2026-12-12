@@ -187,6 +187,9 @@ binrestore dec notepad.exe --func sub_140001cb4
 # opt-in: put the string text on the lines that use it
 binrestore dec notepad.exe --func sub_140001cb4 --string-comments
 
+# opt-in: fold single-write locals and constants into their uses
+binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
+
 # cap the structuring time per function (seconds, 0 = unlimited)
 binrestore dec notepad.exe --all --timeout 2
 

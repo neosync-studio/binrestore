@@ -150,6 +150,8 @@ binrestore dec notepad.exe --func sub_140001cb4 --lang py
 binrestore dec notepad.exe --func sub_140001cb4
 # 需要把字符串内容直接标在使用它的那一行时加 --string-comments（默认关闭）
 binrestore dec notepad.exe --func sub_140001cb4 --string-comments
+# 需要把单次赋值的局部变量和常量折叠进使用点时加 --opt-copy-prop（默认关闭）
+binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
 binrestore xref notepad.exe --addr 0x1400270f0
 binrestore xref notepad.exe --addr 0x140027600
 # 数据地址会自动扫描全局读写；代码地址要强制扫描时加 --data
