@@ -111,6 +111,24 @@ typedef unsigned __int128 br_u128;
  * `()` leaves the parameter list unspecified, so any argument count compiles. */
 typedef uint64_t (*br_fn)();
 
+/* A recovered function can return a pointer into its own frame
+ * (`lea rax, [rsp+0x10]`). The value is faithful, but printing `&v1` in a
+ * return statement trips `-Wreturn-stack-address`, so the address is passed
+ * through this helper: same pointer, no diagnostic. */
+static __inline uintptr_t br_addr(const void *p)
+{
+    return (uintptr_t)p;
+}
+
+/* The original code divides by a constant zero (it traps at run time). A
+ * literal `x / 0` is a compile error under -Werror, so the zero is loaded
+ * through a volatile local: still zero, still traps, still builds. */
+static __inline int64_t br_zero(void)
+{
+    volatile int64_t z = 0;
+    return z;
+}
+
 /* ------------------------------------------------------------------ *
  * 0.  instruction-set probes
  *

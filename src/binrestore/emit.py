@@ -101,6 +101,43 @@ def type_of(width: int, signed: bool = False, fp: bool = False) -> str:
     return f"{'int' if signed else 'uint'}{w}_t"
 
 
+def fold_constants(e: Binary) -> Optional[Const]:
+    """Fold a binary operation whose operands are both constants.
+
+    The lifter keeps the operands apart (`0x7fffffffffffffff + 1`), which is
+    correct arithmetic but an overflow diagnostic in C and, for a compiler,
+    not necessarily the bits the machine produced. Folding in the target
+    width gives the value the instruction actually computed.
+    """
+    if not (isinstance(e.left, Const) and isinstance(e.right, Const)):
+        return None
+    a, b = e.left.value, e.right.value
+    width = max(e.left.width or 64, e.right.width or 64, e.width or 64)
+    op = e.op
+    if op == "+":
+        value = a + b
+    elif op == "-":
+        value = a - b
+    elif op == "*":
+        value = a * b
+    elif op == "&":
+        value = a & b
+    elif op == "|":
+        value = a | b
+    elif op == "^":
+        value = a ^ b
+    elif op == "<<" and 0 <= b < 128:
+        value = a << b
+    elif op == ">>" and a >= 0 and 0 <= b < 128:
+        value = a >> b
+    else:
+        return None
+    if value < 0 or value <= (1 << 63) - 1:
+        return None
+    width = width if 1 <= width <= 64 else 64
+    return Const(value=value & ((1 << width) - 1), width=width)
+
+
 class Emitter:
     def __init__(self, lf: LiftedFunction, annotate_asm: bool = False,
                  display_globals: Optional[Dict[str, str]] = None):
@@ -115,6 +152,7 @@ class Emitter:
         self.ret_void = False
         self.ret_type = "uint64_t"
         self.params_count = 0
+        self.float_param_names: Dict[str, int] = {}
 
     def var_name(self, v: Var) -> str:
         """Identifier for a Var, registering it so it gets declared."""
@@ -124,6 +162,51 @@ class Emitter:
     def global_name(self, name: str) -> str:
         """Display name for a global; the raw name remains the internal key."""
         return self.display_globals.get(name, name)
+
+    def _is_fp(self, e: Expr) -> bool:
+        """True when the expression is a floating-point value, not its bits."""
+        if isinstance(e, Load):
+            return e.fp
+        if isinstance(e, Cast):
+            return e.fp or self._is_fp(e.arg)
+        if isinstance(e, Var):
+            return self.var_name(e) in self.float_param_names
+        if isinstance(e, Binary):
+            return self._is_fp(e.left) or self._is_fp(e.right)
+        if isinstance(e, Select):
+            return self._is_fp(e.a) or self._is_fp(e.b)
+        return False
+
+    def _bit_operand(self, e: Expr, text: str) -> str:
+        """Reinterpret a float-typed value as its integer bit pattern.
+
+        SSE bitwise instructions treat an XMM register as bits. When the same
+        parameter is also read by scalar float instructions it is declared
+        `float`, and `float & integer` is not valid C, so the operand is read
+        back through a pointer view instead.
+        """
+        if isinstance(e, Var):
+            width = self.float_param_names.get(self.var_name(e))
+            if width == 32:
+                return f"*(uint32_t*)&{text}"
+            if width == 64:
+                return f"*(uint64_t*)&{text}"
+        return text
+
+    def _return_value(self, e: Expr) -> str:
+        """Render a returned expression, routing a stack address through a call.
+
+        A recovered function can legitimately return a pointer into its own
+        frame (`lea rax, [rsp+0x10]`). Printing `&v1` directly makes the file
+        fail `-Wreturn-stack-address`, so the address goes through `br_addr`,
+        which is the same value with no warning.
+        """
+        inner = e
+        while isinstance(inner, Cast):
+            inner = inner.arg
+        if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
+            return f"(uint64_t)br_addr(&{self.var_name(inner.target)})"
+        return self.expr(e)
 
     def _static_width(self, e: Expr) -> int:
         """Width the C compiler will give this expression, when it is knowable.
@@ -258,6 +341,9 @@ class Emitter:
             return f"({type_of(e.width, e.signed, e.fp)}){self.expr(e.arg, UNARY_PREC)}"
 
         if isinstance(e, Binary):
+            folded = fold_constants(e)
+            if folded is not None:
+                return self.expr(folded, parent_prec)
             prec = PREC.get(e.op, 0)
             if e.op in ("<<", ">>"):
                 left_prec = right_prec = UNARY_PREC
@@ -291,6 +377,11 @@ class Emitter:
                             left = f"({left})"
                         else:
                             right = f"({right})"
+                left = self._bit_operand(e.left, left)
+                right = self._bit_operand(e.right, right)
+            if (e.op in ("/", "%") and isinstance(e.right, Const)
+                    and e.right.value == 0 and not self._is_fp(e.left)):
+                right = "br_zero()"
             text = f"{left} {e.op} {right}"
             return f"({text})" if parent_prec > prec else text
 
@@ -332,7 +423,10 @@ class Emitter:
         lines: List[str] = []
 
         if isinstance(s, Assign):
-            lines.append(f"{pad}{self.expr(s.dst)} = {self.expr(s.src)};")
+            src = self.expr(s.src)
+            if isinstance(s.dst, Var) and isinstance(s.src, Var):
+                src = self._bit_operand(s.src, src)
+            lines.append(f"{pad}{self.expr(s.dst)} = {src};")
 
         elif isinstance(s, CallStmt):
             lines.append(f"{pad}{self.expr(s.call)};")
@@ -344,7 +438,7 @@ class Emitter:
                 lines.append(f"{pad}return;")
             else:
                 lines.append(f"{pad}return "
-                             f"{'0' if s.value is None else self.expr(s.value)};")
+                             f"{'0' if s.value is None else self._return_value(s.value)};")
 
         elif isinstance(s, If):
             lines.append(f"{pad}if ({self.expr(s.cond)}) {{")
@@ -565,6 +659,10 @@ class Emitter:
         """Full function text: signature, declarations, body, epilogue."""
         self.ret_void = not has_ret
         self.params_count = max(params, 0)
+        self.float_param_names = {f"a{i + 1}": w
+                                  for i, w in (float_params or {}).items()}
+        self.float_param_names.update({f"a{i + 1}": w
+                                       for i, w in (param_fp or {}).items()})
         self.note_refs(body)
         if has_ret:
             wide = max((self._static_width(s.value) for s in _flat(body)
