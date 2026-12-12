@@ -267,6 +267,11 @@ The release gate is:
   evidence, not a full SSE model.
 - The propagation pass is intentionally narrow, off by default and nearly
   inert on optimized binaries.
+- Read-only data is not re-materialized; rebuilt modules are code-equivalent,
+  not data-equivalent.
+- `differ` screens out functions with memory, calls or vectors, which mean
+  `-O0` builds of simple exports rarely qualify; the differential corpus is
+  therefore biased toward optimized code.
 
 This is a pre-1.0 research build. Keep the GitHub pre-release flag until the
 wheel has passed the clean-environment smoke test and the optional propagation
