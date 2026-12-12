@@ -728,8 +728,8 @@ open any file and know where to look:
    the budget is not refunded, why a join candidate is tried twice, why a width is
    widened to 64 bits.
 
-3. Inline comments are deliberately rare. Anything worth saying lives in the banner 
-   or in a docstring, so the code itself is uninterrupted and a diff never argues about 
+3. Inline comments are deliberately rare. Anything worth saying lives in the banner
+   or in a docstring, so the code itself is uninterrupted and a diff never argues about
    comment text. Wording is English only, with no CJK anywhere in src/ or scripts/.
 
 Output is byte-for-byte reproducible — same binary and same options give the same
