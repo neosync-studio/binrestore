@@ -58,6 +58,8 @@ CMP_MNEMS = {"cmp", "test", "ucomiss", "ucomisd", "comiss", "comisd"}
 
 COMPARE_OPS = {"==", "!=", "<", ">", "<=", ">="}
 
+MAX_STACK_PARAM_SLOTS = 32
+
 PREFIX_MNEMS = {"lock", "bnd", "rep", "repe", "repne", "xacquire", "xrelease", "notrack"}
 
 NORETURN_CALLS = {"br_fastfail", "ExitProcess", "TerminateProcess", "abort", "__stack_chk_fail"}
@@ -2339,6 +2341,12 @@ class Lifter:
         the register rule; a slot written first is a local or a parameter spill
         and stays a local. `fp_width` marks a scalar floating-point access so
         the promoted parameter can be typed as `float` or `double`.
+
+        Promotion stops after `MAX_STACK_PARAM_SLOTS` slots. A read far above
+        the incoming window is a local inside a very large frame, not argument
+        number 32765: without the cap one 357-instruction function in
+        `big_o0.dll` recovered 32,797 parameters and the emitted file could not
+        be compiled at all.
         """
         disp = mem.disp
         if mem.base in ("RBP", "EBP"):
@@ -2360,9 +2368,11 @@ class Lifter:
                 and off >= start
                 and (off - start) % self.abi.stack_slot_size == 0):
             fp = self._stack_fp.get(off)
+            slot = (off - start) // self.abi.stack_slot_size
+            if slot >= MAX_STACK_PARAM_SLOTS:
+                return var
             if self.abi.name == "win64":
-                slot = 4 + (off - start) // self.abi.stack_slot_size
-                self._mark_stack_param(var, slot, width_bits, fp)
+                self._mark_stack_param(var, 4 + slot, width_bits, fp)
             else:
                 self._stack_arg_offsets.add(off)
                 var.is_param = True
