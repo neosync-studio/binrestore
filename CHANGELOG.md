@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-12
+
+Optional readability and optimization baseline. Both new switches are off by
+default, so default C output and the 293-file `notepad` baseline stay
+byte-identical to `v0.3.0mt11`.
+
+### Added
+- `dec --string-comments` appends decoded read-only string contents to lines
+  that reference `str_*` / `wstr_*` globals. The flag only affects
+  single-function standard output; `--all` and `--out` outputs are unchanged.
+- `dec --opt-copy-prop` enables a conservative local constant/copy propagation
+  pass. It rewrites single-assignment locals in straight-line statement lists,
+  accepts `Const`, `Var` and single-cast sources, truncates wider sources and
+  keeps non-escaping stack slots across calls. The flag is off by default and
+  barely changes optimized binaries.
+- `scripts/verify_string_comments.py` covers comment placement, escaping,
+  UTF-16 strings, `--no-refs`, batch/`--out` isolation and Rust/Python comment
+  prefixes.
+- `scripts/verify_opt_copy.py` covers positive rewrites, negative safety
+  boundaries, compile gate and differential execution.
+- `docs/string-comments.md`, `docs/opt-copy-prop.md`, `docs/sse-scalar.md`,
+  `docs/switch-inline.md` and `docs/release-0.4.0.md` document the optional
+  behavior, the 0.4.x switch inlining plan and the 0.4.0 release gates.
+
+### Changed
+- `Decompiler.decompile()` accepts optional `string_comments` and
+  `opt_copy_prop` keywords. Both default to `False`; existing API callers keep
+  their previous output.
+- `dec --lang rust|py` uses `//` and `#` for string comments respectively.
+- `--opt-copy-prop` folds `Cast(Const)` produced by substitution, so a
+  propagated literal does not leave a redundant cast behind.
+
+### Compatibility
+- Both new flags are off by default. Default C output and the 293-file
+  `notepad` baseline are byte-identical to `v0.3.0mt11`.
+- `--all` ignores `--string-comments`; `--out` writes unchanged files even when
+  the flag is present. `--opt-copy-prop` applies to both single and batch paths
+  because it is an optimization switch.
+- Switch inlining remains limited to the strict single-block case. Fall-through,
+  multi-block bodies, nested switches and externally referenced case targets
+  still fall back to `goto` / `Switch` output.
+- `sse_case_1` still reports unmodeled instructions; the 175-sample floating
+  check is not a full SSE correctness proof.
+
+### Known limitations
+- Only x86-64 C-style binaries are supported.
+- AVX, x87, MMX, SEH/C++ EH and TLS are not modeled.
+- No structural type recovery; structs, arrays, pointers and aggregates remain
+  integer-shaped.
+- SysV floating-point, aggregate and vector parameters are incomplete.
+- Generated C still requires GCC/Clang; MSVC is not supported because the output
+  uses `__int128`.
+- The conservative propagation pass intentionally misses cross-block,
+  loop-carried and expression-folding opportunities, and is nearly inert on
+  optimized PE files.
+
 ## [0.3.0mt11] - 2026-12-12
 
 Measurement-times build 11. The public tag is `v0.3.0mt11`; the Python
