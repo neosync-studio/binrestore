@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build v0.3.0mt11 (measurement times 11). Research code, not a product.
+> Status: preview build v0.4.0. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 

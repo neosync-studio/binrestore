@@ -10,7 +10,7 @@ Usage:
     python -m binrestore selftest
 """
 
-__version__ = "0.3.0+mt11"
+__version__ = "0.4.0"
 
 from .pipeline import Decompiler, DecompiledFunction
 from .loader import Image, load
