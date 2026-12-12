@@ -105,9 +105,10 @@
   only affects single-function standard output; `--all` and `--out` outputs
   are unchanged.
 - `dec --opt-copy-prop` enables a conservative local constant/copy
-  propagation pass. It only rewrites single-assignment locals in straight-line
-  statement lists with atomic `Const` / `Var` sources, no calls, no address
-  escape and no control-flow crossing. The flag is off by default.
+  propagation pass. It rewrites single-assignment locals in straight-line
+  statement lists, accepts `Const`, `Var` and single-cast sources, truncates
+  wider sources and keeps non-escaping stack slots across calls. The flag is
+  off by default and barely changes optimized binaries.
 - `scripts/verify_string_comments.py` covers comment placement, escaping,
   UTF-16 strings, `--no-refs`, batch/`--out` isolation and Rust/Python comment
   prefixes.
@@ -196,13 +197,26 @@ working.
 binrestore dec sample.dll --func calc --opt-copy-prop
 ```
 
-The pass only rewrites a local that is assigned once, has no address escape and
-is used in the same straight-line statement list. Sources are limited to an
-integer constant or another variable, with no calls and no control-flow
-crossing. Anything outside that envelope is left untouched.
+The pass rewrites a local that is assigned once, has no address escape and is
+used later in the same straight-line statement list. A source can be an integer
+constant, a variable, or a single `Cast` of either one. A wider source is
+truncated through an unsigned cast, which is exactly what storing into the slot
+does. When the function makes calls, register and floating-point slots are
+refused while non-escaping stack slots keep propagating. Anything crossing
+`if`, loop, `switch`, `goto` or a memory write is left untouched.
 
-This is an experimental switch in 0.4.0. It is off by default and does not
-change the default baseline.
+What it does to real output:
+
+- zig `-O0` sample: `copy_chain` drops from 3 assignments to 1, and
+  `const_chain` collapses to `return (uint32_t)(5 + (uint32_t)a1);`.
+- notepad (`-O2`): 291 functions, 5 candidates, 0 replacements and 1 dead store
+  removed. The 293-function baseline stays byte-identical.
+
+So the pass is useful on debug builds and nearly inert on optimized PE files:
+optimized code keeps its values in registers that are written many times, and
+`if` structures clear the propagation environment. Shipping it off by default
+is the intended 0.4.0 posture, and widening the envelope means real dominance
+information in a later line.
 
 ## Since 0.3.0
 
@@ -231,14 +245,15 @@ The release gate is:
 
 - `selftest`: 37/37.
 - ABI 10, data-xref 8, demangle 11, display-globals 9, language 5,
-  recovery 12, stack 48, switch 12.
+  recovery 13, stack 48, switch 12.
 - Portable smoke: 10/10.
 - notepad `--all --min-size 0`: 293 files, baseline exact.
 - Stress compile gate: 26 files, 0 failed.
 - Integer differential: 15/15 exact, 64 rounds per function.
 - Floating/SSE sampling: 5 functions, 35 inputs each, 175 samples, 0 mismatch.
-- New `--string-comments` and `--opt-copy-prop` checks pass without changing
-  the default baseline.
+- `--string-comments` checks: 27/27, batch and `--out` output identical.
+- `--opt-copy-prop` checks: 30/30, differential 8/8 exact over 64 rounds with
+  the flag on and off, default baseline unchanged.
 
 ## Known boundaries
 
@@ -250,7 +265,8 @@ The release gate is:
   cases and nested switches remain `goto` / `Switch` output.
 - `sse_case_1` still has unmodeled instructions. The 175-sample check is
   evidence, not a full SSE model.
-- The propagation pass is intentionally narrow and off by default.
+- The propagation pass is intentionally narrow, off by default and nearly
+  inert on optimized binaries.
 
 This is a pre-1.0 research build. Keep the GitHub pre-release flag until the
 wheel has passed the clean-environment smoke test and the optional propagation
