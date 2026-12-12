@@ -11,7 +11,8 @@ The goal is not compilable code but readable pseudo C:
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Mapping, Optional
 
 from .ir import (
     AddrOf, Assign, AsmHint, Binary, Break, Call, CallStmt, Cast, Comment, Const,
@@ -635,4 +636,98 @@ def _flat(sts: List[Stmt]):
             for _, body in s.cases:
                 yield from _flat(body)
             yield from _flat(s.default)
+
+
+COMMENT_STRING_LIMIT = 3
+COMMENT_TEXT_LIMIT = 32
+
+
+def _escape_comment(text: str) -> str:
+    """Escape one string so it cannot break out of a single-line comment."""
+    out: List[str] = []
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append("?")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _string_lookup(display_globals: Optional[Mapping[str, str]],
+                   display_strings: Optional[Mapping[int, str]]) -> Dict[str, str]:
+    """Map each unambiguous shown string name to its decoded text."""
+    shown_to_text: Dict[str, str] = {}
+    dropped: set = set()
+    for raw, shown in (display_globals or {}).items():
+        if not raw.startswith("g_"):
+            continue
+        if not (shown.startswith("str_") or shown.startswith("wstr_")):
+            continue
+        if shown in shown_to_text or shown in dropped:
+            shown_to_text.pop(shown, None)
+            dropped.add(shown)
+            continue
+        try:
+            addr = int(raw[2:], 16)
+        except ValueError:
+            continue
+        text = (display_strings or {}).get(addr)
+        if not text:
+            continue
+        shown_to_text[shown] = text
+    return shown_to_text
+
+
+def annotate_string_comments(code: str,
+                             display_globals: Optional[Mapping[str, str]],
+                             display_strings: Optional[Mapping[int, str]],
+                             comment: str = "//") -> str:
+    """Append decoded string contents to lines that reference a shown name."""
+    try:
+        shown_to_text = _string_lookup(display_globals, display_strings)
+    except Exception:
+        return code
+    if not shown_to_text:
+        return code
+    names = sorted(shown_to_text, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_])(?:"
+        + "|".join(re.escape(name) for name in names)
+        + r")(?![A-Za-z0-9_])")
+    out: List[str] = []
+    for line in code.split("\n"):
+        stripped = line.strip()
+        if (not stripped or stripped.startswith(("//", "#"))
+                or stripped.startswith("extern ") or comment in stripped):
+            out.append(line)
+            continue
+        found: List[str] = []
+        for match in pattern.finditer(line):
+            name = match.group(0)
+            if name not in found:
+                found.append(name)
+        if not found:
+            out.append(line)
+            continue
+        texts: List[str] = []
+        for name in found[:COMMENT_STRING_LIMIT]:
+            text = _escape_comment(shown_to_text[name])
+            if len(text) > COMMENT_TEXT_LIMIT:
+                text = text[:COMMENT_TEXT_LIMIT - 3] + "..."
+            texts.append(f'"{text}"')
+        if len(found) > COMMENT_STRING_LIMIT:
+            texts.append("...")
+        out.append(f"{line}  {comment} " + " | ".join(texts))
+    return "\n".join(out)
+
 

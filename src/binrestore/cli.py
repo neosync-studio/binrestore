@@ -171,8 +171,11 @@ def cmd_dec(args) -> int:
         if not hits:
             print(f"function not found: {query}", file=sys.stderr)
             return 1
+        inline_strings = (bool(getattr(args, "string_comments", False))
+                          and not args.out)
         results = [d.decompile(hits[0], annotate_asm=args.asm,
-                               timeout=args.timeout or None, strict=args.strict)]
+                               timeout=args.timeout or None, strict=args.strict,
+                               string_comments=inline_strings)]
 
     if args.interactive:
         results = [r for r in results if _confirm_unmodeled(r)]
@@ -421,6 +424,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="print the raw-mode ABI vote breakdown for each function")
     sp.add_argument("--no-refs", action="store_false", dest="refs",
                     help="omit the referenced-globals list for a single function")
+    sp.add_argument("--string-comments", action="store_true",
+                    help="append decoded string contents to lines of a "
+                         "single-function decompilation (default: off; "
+                         "ignored by --all and --out)")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")

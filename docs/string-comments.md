@@ -1,6 +1,6 @@
 # `--string-comments` 设计
 
-状态：0.4.0 规划稿。默认关闭，只影响单函数标准输出。
+状态：已实现，默认关闭，只影响单函数标准输出；等 0.4.0 发版。
 
 ## 1. 目标与边界
 
@@ -347,3 +347,17 @@ inline_strings = (
 - 批量和 `--out` 路径完全不受开关影响。
 - 新增验证脚本和既有验证脚本全部通过。
 - 文档写明默认关闭、单函数限定、批量忽略和已知边界。
+
+## 9. 实现状态
+
+- `emit.annotate_string_comments()` 和 `_escape_comment()` 已落地，纯函数，
+  不改 IR、不改三套 `stmt()`。
+- `Decompiler.decompile()` 增加 `string_comments=False`；`decompile_all()`
+  不暴露该参数。
+- `dec --string-comments`：只在单函数 stdout 生效，`--all` 和 `--out` 忽略。
+- `scripts/verify_string_comments.py`：27 项检查全过（纯函数 15 项、CLI 集成
+  11 项、编译门 1 项）。
+- 回归：selftest 37/37；ABI 10、data-xref 8、demangle 11、display-globals 9、
+  language 5、recovery 12、stack 48、switch 12；smoke --portable 10/10。
+- notepad `--all --min-size 0`：293 条与基线逐字节一致；加
+  `--string-comments` 的批量输出同样 293 条 diff=0。

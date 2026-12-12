@@ -184,6 +184,9 @@ binrestore dec notepad.exe --func sub_140001cb4 --lang py
 # read-only strings include their text, --no-refs hides the footer
 binrestore dec notepad.exe --func sub_140001cb4
 
+# opt-in: put the string text on the lines that use it
+binrestore dec notepad.exe --func sub_140001cb4 --string-comments
+
 # cap the structuring time per function (seconds, 0 = unlimited)
 binrestore dec notepad.exe --all --timeout 2
 

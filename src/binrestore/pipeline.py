@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .cfg import CFG
 from .disasm import Disassembler
+from .emit import annotate_string_comments
 from .lang import render
 from .funcs import Function, FunctionFinder
 from .ir import (
@@ -150,7 +151,8 @@ class Decompiler:
 
     def decompile(self, fn: Function, annotate_asm: bool = False,
                   timeout: float | None = None,
-                  strict: bool = False) -> DecompiledFunction:
+                  strict: bool = False,
+                  string_comments: bool = False) -> DecompiledFunction:
         """Decompile one function: CFG, lift, structure, rename, emit."""
         t0 = time.time()
         cfg = CFG(self.image, self.dis)
@@ -170,6 +172,10 @@ class Decompiler:
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
         code = render(lifted, body, params=params, annotate_asm=annotate_asm,
                       lang=self.lang, display_globals=self.image.display_globals)
+        if string_comments:
+            code = annotate_string_comments(
+                code, self.image.display_globals, self.image.display_strings,
+                "#" if (self.lang or "c").lower() == "py" else "//")
         calls = sorted({c.target for c in self._calls(body) if c.target})
         return DecompiledFunction(
             fn=fn, cfg=cfg, lifted=lifted, body=body, code=code,
