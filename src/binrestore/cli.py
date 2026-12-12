@@ -161,6 +161,9 @@ def _print_data_refs(result, lang: str) -> None:
 def cmd_dec(args) -> int:
     """Decompile one function, or every function into a folder."""
     lang = getattr(args, "lang", "c")
+    if args.timeout < 0:
+        print("error: --timeout must be zero or positive", file=sys.stderr)
+        return 2
     if args.llm:
         from .naming import llm_available, remote_allowed
         if not remote_allowed():
