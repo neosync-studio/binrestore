@@ -348,18 +348,16 @@ pass has broader corpus coverage.
   `out/`、`build/`、`dist/`、`.venv` 或本地路径。
 - [x] 干净虚拟环境安装 wheel，`binrestore --version` 输出
   `binrestore 0.4.0 - binary to pseudo-C decompiler`。
-- [x] 干净环境 `selftest` 37/37。`smoke --portable` 无法验证 wheel：
-  `scripts/smoke.py` 把 `PYTHONPATH` 固定指向仓库 `src`。改用安装后的入口
-  逐个子命令验证：info、funcs、dis、dec、strings、xref、graph、prelude
-  全部 rc=0，`dec --opt-copy-prop --string-comments` 也正常。
-- [x] 记录产物：wheel 138,518 字节，SHA256
-  `1ef1ed5dce4721e367ffe399a13242909b62e6dc5d6c656b833226f607543ff8`；
-  sdist 284,966 字节，SHA256
-  `030e2ce306b33e023f40957d9d3dd249b3f05906195bccfdf3228720de439a6b`。
+- [x] 干净环境 `selftest` 37/37，`scripts/smoke.py --installed --portable`
+  10/10，输出首行 `package : ...\site-packages\binrestore\__init__.py`。
+- [x] 记录产物：wheel 139,480 字节，SHA256
+  `d311dda3db7caa84920d87d96e57c9eba012baf0683d857ef79dd5f4d98bc208`；
+  sdist 289,776 字节，SHA256
+  `ba1a5ab8c316be7a6147f9345b6c5e22c89bb4d5738e3d9fc796a5783f3d0ee2`。
 - [ ] 提交并推送 `main`。
 
-遗留：`scripts/smoke.py` 把 `PYTHONPATH` 固定指向仓库 `src`，无法验证已安装的
-wheel。后续给它加一个 `--installed` 开关，发布门就能直接在干净环境里跑。
+`smoke.py --installed` 会先打印子进程实际导入的 `binrestore.__file__`；如果它仍
+指向仓库 `src`，脚本直接拒绝运行，所以这个门不能被误用成自测。
 - [ ] 创建 tag `v0.4.0` 并推送。
 - [ ] 确认 CI 的 `test (3.10)`、`test (3.12)`、`differ-extra` 全部 success。
 - [ ] 创建 GitHub Release，0.x 阶段建议勾选 pre-release。

@@ -33,6 +33,9 @@ byte-identical to `v0.3.0mt11`.
   eligible functions without changing the screen itself.
 - `scripts/verify_cli_edges.py` covers empty and unmapped `dis` addresses,
   `strings --max-len` truncation and the `differ --explain` output.
+- `scripts/smoke.py --installed` runs the same matrix against the installed
+  package instead of the checkout, and prints the module path it actually
+  imported so a mis-resolved environment cannot pass silently.
 
 ### Changed
 - `Decompiler.decompile()` accepts optional `string_comments` and
@@ -47,6 +50,10 @@ byte-identical to `v0.3.0mt11`.
 - `dis` on an address that is not mapped now reports
   `no instructions at 0x...: address is not mapped in this image` on stderr and
   exits 1, instead of printing nothing and exiting 0.
+- `binrestore.bat` no longer assumes `%~dp0.venv\Scripts\binrestore.exe` exists.
+  It prefers a local `.venv` executable, then a local `.venv` interpreter, then
+  `python -m binrestore`, and prints an install hint when none of them can
+  import the package.
 
 ### Compatibility
 - Both new flags are off by default. Default C output and the 293-file
