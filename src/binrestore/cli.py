@@ -96,9 +96,14 @@ def cmd_dis(args) -> int:
     """Disassemble a range around an address."""
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
-    insns = d.dis.decode_range(_hex(args.addr), args.count * 8 + 16)
+    start = _hex(args.addr)
+    insns = d.dis.decode_range(start, args.count * 8 + 16)
     if args.count > 0:
         insns = insns[: args.count]
+    if not insns:
+        print(f"no instructions at 0x{start:x}: address is not mapped in this "
+              f"image", file=sys.stderr)
+        return 1
     for ins in insns:
         name = d.image.name_at(ins.addr)
         mark = f"   ; {name}" if name else ""
@@ -277,8 +282,12 @@ def cmd_strings(args) -> int:
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     strings = d.strings(min_len=args.min)
+    cap = args.max_len or 0
     for addr, s in strings[: args.limit or len(strings)]:
-        print(f"0x{addr:x}: {s}")
+        if cap and len(s) > cap:
+            print(f"0x{addr:x}: {s[:cap]}...  (len={len(s)})")
+        else:
+            print(f"0x{addr:x}: {s}")
     print(f"\n{len(strings)} string(s)")
     return 0
 
@@ -443,6 +452,9 @@ def build_parser() -> argparse.ArgumentParser:
     common(sp)
     sp.add_argument("--min", type=int, default=4)
     sp.add_argument("-n", "--limit", type=int, default=0)
+    sp.add_argument("--max-len", type=int, default=200,
+                    help="truncate each string to this many characters, "
+                         "0 for the full text")
     sp.set_defaults(handler=cmd_strings)
 
     sp = sub.add_parser("xref", help="cross references to an address")
