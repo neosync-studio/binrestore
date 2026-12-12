@@ -355,8 +355,8 @@ inline_strings = (
 - `Decompiler.decompile()` 增加 `string_comments=False`；`decompile_all()`
   不暴露该参数。
 - `dec --string-comments`：只在单函数 stdout 生效，`--all` 和 `--out` 忽略。
-- `scripts/verify_string_comments.py`：27 项检查全过（纯函数 15 项、CLI 集成
-  11 项、编译门 1 项）。
+- `scripts/verify_string_comments.py`：27 项检查全过（纯函数 16 项、CLI 集成
+  10 项、编译门 1 项）。
 - 回归：selftest 37/37；ABI 10、data-xref 8、demangle 11、display-globals 9、
   language 5、recovery 12、stack 48、switch 12；smoke --portable 10/10。
 - notepad `--all --min-size 0`：293 条与基线逐字节一致；加
