@@ -28,6 +28,11 @@ byte-identical to `v0.3.0mt11`.
 - `docs/string-comments.md`, `docs/opt-copy-prop.md`, `docs/sse-scalar.md`,
   `docs/switch-inline.md` and `docs/release-0.4.0.md` document the optional
   behavior, the 0.4.x switch inlining plan and the 0.4.0 release gates.
+- `differ --explain` lists every function the screen dropped, one row per
+  function with all reasons that applied. It answers why a corpus produced few
+  eligible functions without changing the screen itself.
+- `scripts/verify_cli_edges.py` covers empty and unmapped `dis` addresses,
+  `strings --max-len` truncation and the `differ --explain` output.
 
 ### Changed
 - `Decompiler.decompile()` accepts optional `string_comments` and
@@ -36,6 +41,12 @@ byte-identical to `v0.3.0mt11`.
 - `dec --lang rust|py` uses `//` and `#` for string comments respectively.
 - `--opt-copy-prop` folds `Cast(Const)` produced by substitution, so a
   propagated literal does not leave a redundant cast behind.
+- `strings` caps each listed string at 200 characters by default and marks the
+  cut as `...  (len=N)`; `--max-len 0` restores the full text and
+  `--max-len N` sets another cap.
+- `dis` on an address that is not mapped now reports
+  `no instructions at 0x...: address is not mapped in this image` on stderr and
+  exits 1, instead of printing nothing and exiting 0.
 
 ### Compatibility
 - Both new flags are off by default. Default C output and the 293-file
@@ -57,6 +68,10 @@ byte-identical to `v0.3.0mt11`.
 - SysV floating-point, aggregate and vector parameters are incomplete.
 - Generated C still requires GCC/Clang; MSVC is not supported because the output
   uses `__int128`.
+- Read-only data is not re-materialized. `binrestore_globals.c` holds tentative
+  definitions, so a rebuilt module is code-equivalent, not data-equivalent:
+  functions that read `.rdata` / `.rodata` see zeros until the bytes are
+  supplied.
 - The conservative propagation pass intentionally misses cross-block,
   loop-carried and expression-folding opportunities, and is nearly inert on
   optimized PE files.

@@ -363,6 +363,8 @@ def cmd_differ(args) -> int:
         argv.extend(["--json", args.json])
     if getattr(args, "opt_copy_prop", False):
         argv.append("--opt-copy-prop")
+    if getattr(args, "explain", False):
+        argv.append("--explain")
     return differ_main(argv)
 
 
@@ -485,6 +487,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", default="", help="write the full result table here")
     sp.add_argument("--opt-copy-prop", action="store_true",
                     help="test the code produced with constant/copy propagation")
+    sp.add_argument("--explain", action="store_true",
+                    help="list each skipped function with its reasons")
     sp.set_defaults(handler=cmd_differ)
 
     sp = sub.add_parser("prelude",

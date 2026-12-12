@@ -226,7 +226,11 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 不会被“过期值”骗：实在无法还原的指令仍然输出注释，同时把它的目标标成未知（`unk_4011a3`），
   后面再读到它不会悄悄拿到上一次的旧值。
 - 生成的 C 真的能编译：`dec --all --out DIR` 会顺带写出 `binrestore_prelude.h`（通道助手）
-  和 `binrestore_globals.c`（全局存储）。编译门把「反编译出来的每个 .c 都过一遍编译器」当成
+  和 `binrestore_globals.c`（全局存储）。`binrestore_globals.c` 里是 tentative 定义，能链接
+  但没有初始内容：`.rdata` / `.rodata` 的只读数据不会被重建。所以重建出来的函数是代码等价，
+  不是数据等价——读字符串表或常量数组的函数会返回 0，需要自己补上字节。单函数输出仍然能看到
+  只读字符串的文本，在 `referenced globals` 页脚里，或者用 `--string-comments` 标在使用点。
+  编译门把「反编译出来的每个 .c 都过一遍编译器」当成
   硬指标：`-Wall -Wextra -Werror`，告警即失败。四个 Windows 模块加两个 ELF 共享对象，4141 个文件、0 失败：
 
   | 目标 | 函数数 | 文件数 | 失败 | 耗时 |
@@ -328,6 +332,21 @@ run     : 11 functions x 64 rounds, 6.4s
           exact 64-bit agree : 11
 OK: 11 function(s), 11 exact, 0 mismatch(es)
 ```
+
+加 `--explain` 会把被筛掉的函数逐条列出来，带上它命中的全部原因。一眼就能分清
+语料太小是因为测试面不够，还是这些函数本来就不能盲调：
+
+```
+screen  : 1 eligible, 617 skipped
+          memory 251, call 189, vector 90, global 69, indirect call 12, not exported 6
+skipped :
+          0x180001000 scope_shadow_1             692 bytes  call, global
+          0x1800012c0 scope_shadow_2             987 bytes  call, global
+```
+
+未优化代码经常撞在这道筛上：栈保护的 guard 读取和 out-of-line 的 probe 调用分别
+算 `global` 和 `call`，两者都是合法 C，但 harness 没法建模。想要覆盖率而不是精确度时，
+用 `-O2`、不要开 sanitizer 去编语料。
 
 只测能盲调的函数。参数是不是指针、要不要建内存模型，决定了一个函数能不能测。
 筛在指令层做，而不是在 lift 之后的 IR 上：内联会把内存访问吃干净 ——

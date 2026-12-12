@@ -371,6 +371,14 @@ binrestore dec module.dll --all --out out
 gcc -std=gnu11 -I out -c out/fn_0001.c            # add -lm when linking
 ```
 
+`binrestore_globals.c` holds tentative definitions, so it links but has no
+initial contents: read-only data in `.rdata` / `.rodata` is not re-materialized.
+Rebuilt functions are code-equivalent, not data-equivalent -- anything that
+reads a string table or a constant array returns zeros until you supply the
+bytes yourself. Single-function output still shows the text of read-only
+strings, either in the `referenced globals` footer or inline with
+`--string-comments`.
+
 With `--lang rust` or `--lang py`, `--out` writes `.rs`/`.py` files instead.
 Those are structured pseudo-code: pointer arithmetic and casts keep the C
 expressions, and no prelude/globals file is emitted.
@@ -510,6 +518,23 @@ run     : 11 functions x 64 rounds, 6.4s
           exact 64-bit agree : 11
 OK: 11 function(s), 11 exact, 0 mismatch(es)
 ```
+
+Add `--explain` to see which functions the screen dropped and why. Each row is one
+function, with every reason that applied, so a single glance tells you whether the
+corpus is too small or the code is simply not blind-callable:
+
+```
+screen  : 1 eligible, 617 skipped
+          memory 251, call 189, vector 90, global 69, indirect call 12, not exported 6
+skipped :
+          0x180001000 scope_shadow_1             692 bytes  call, global
+          0x1800012c0 scope_shadow_2             987 bytes  call, global
+```
+
+Unoptimised code trips this screen often: the stack-protector read of the guard and
+the out-of-line probe call are both `global` and `call`, and both are legal C the
+harness cannot model. Build the corpus with `-O2` (and without sanitizers) when you
+want coverage rather than exactness.
 
 What gets tested. Only functions that can be called blind: no arguments that
 are pointers, no memory the harness has to model. The screen runs at the
