@@ -350,10 +350,13 @@ pass has broader corpus coverage.
   `binrestore 0.4.0 - binary to pseudo-C decompiler`。
 - [x] 干净环境 `selftest` 37/37，`scripts/smoke.py --installed --portable`
   10/10，输出首行 `package : ...\site-packages\binrestore\__init__.py`。
-- [x] 记录产物：wheel 139,510 字节，SHA256
-  `c26cc4bafa3e3d44f6b31a88b2628b754fd9626ae335fce09eca2d6ba5bc7889`；
-  sdist 290,259 字节，SHA256
-  `4ae9dcc1e1b0e5dccd753e2ca8fafe73c8ba8956d94554a1e478f1417bc220e6`。
+- [x] 截断镜像默认 rc=1 拒载，`--ignore-truncated` 可放行；`--timeout`
+  覆盖整个反编译过程，超时函数仍产出可编译的 C。`scripts/verify_limits.py`
+  15/15。
+- [x] 记录产物：wheel 140,773 字节，SHA256
+  `5c0769b36df79eecb44edde7c680422894a3b895afaf9059309c91832d21fb53`；
+  sdist 294,156 字节，SHA256
+  `456727fd9e1c51dbb3e99949e5b22a1b30e34ab773033d1d15a74f9366d7ee1c`。
 - [ ] 提交并推送 `main`。
 
 `smoke.py --installed` 会先打印子进程实际导入的 `binrestore.__file__`；如果它仍
