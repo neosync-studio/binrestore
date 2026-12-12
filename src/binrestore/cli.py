@@ -282,7 +282,10 @@ def cmd_strings(args) -> int:
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     strings = d.strings(min_len=args.min)
-    cap = args.max_len or 0
+    if args.max_len < 0:
+        print("error: --max-len must be zero or positive", file=sys.stderr)
+        return 2
+    cap = args.max_len
     for addr, s in strings[: args.limit or len(strings)]:
         if cap and len(s) > cap:
             print(f"0x{addr:x}: {s[:cap]}...  (len={len(s)})")

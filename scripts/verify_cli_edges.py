@@ -99,6 +99,10 @@ def main() -> int:
     help_text = run_cli(["strings", "--help"])
     checks.append(("cap documented", "--max-len" in help_text.stdout))
 
+    neg = run_cli(["strings", dll, "--max-len", "-5"])
+    checks.append(("negative cap rejected", neg.returncode == 2))
+    checks.append(("negative cap explains", "must be zero or positive" in neg.stderr))
+
     explain = run_cli(["differ", dll, "--explain", "--rounds", "2", "--min-size", "8"])
     checks.append(("explain lists skips",
                    explain.returncode == 0 and "skipped :" in explain.stdout))
