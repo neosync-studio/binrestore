@@ -134,6 +134,27 @@ def cmd_dis(args) -> int:
     return 0
 
 
+def unique_output_path(out_dir: str, label: str, start: int, used: set,
+                       suffix: str = ".c") -> str:
+    """Return a path no earlier function in this run has taken.
+
+    The label alone is not unique: two symbols can share a name, and mangled
+    names can collapse onto the same sanitised spelling. The start address is
+    appended unless the label already carries it, and a numeric tail is added
+    when even that pair is taken, so a batch can never overwrite its own output.
+    """
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in label)
+    safe = safe or f"sub_{start:x}"
+    stem = safe if f"{start:x}" in safe else f"{safe}_{start:x}"
+    candidate = f"{stem}{suffix}"
+    n = 1
+    while candidate.lower() in used:
+        candidate = f"{stem}_{n}{suffix}"
+        n += 1
+    used.add(candidate.lower())
+    return os.path.join(out_dir, candidate)
+
+
 def _confirm_unmodeled(r) -> bool:
     """Ask before showing a function whose model is mostly missing."""
     count = len(r.unmodeled)
@@ -238,38 +259,36 @@ def cmd_dec(args) -> int:
         os.makedirs(args.out, exist_ok=True)
         suffix = ".rs" if lang == "rust" else ".py"
         comment = "//" if lang == "rust" else "#"
+        used: set = set()
+        written = 0
         for r in results:
             label = r.fn.display_name or r.fn.name
-            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in label)
-            if f"{r.fn.start:x}" in safe:
-                path = os.path.join(args.out, f"{safe}{suffix}")
-            else:
-                path = os.path.join(args.out, f"{safe}_{r.fn.start:x}{suffix}")
+            path = unique_output_path(args.out, label, r.fn.start, used, suffix)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"{comment} {os.path.basename(args.file)}  {label}  "
                         f"@ 0x{r.fn.start:x}\n")
                 f.write(f"{comment} recovered by binrestore; {len(r.fn.insns)} "
                         f"instructions -> {len(r.code.splitlines())} lines\n\n")
                 f.write(r.code + "\n")
-        print(f"wrote {len(results)} {lang} file(s) to {args.out}")
+            written += 1
+        print(f"wrote {written} {lang} file(s) to {args.out}")
         return 0
 
     if args.out:
         os.makedirs(args.out, exist_ok=True)
         prelude_path = write_prelude(args.out)
         externs = []
+        used: set = set()
+        written = 0
         for r in results:
-            safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in r.fn.name)
-            if f"{r.fn.start:x}" in safe:
-                path = os.path.join(args.out, f"{safe}.c")
-            else:
-                path = os.path.join(args.out, f"{safe}_{r.fn.start:x}.c")
+            path = unique_output_path(args.out, r.fn.name, r.fn.start, used, ".c")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"// {os.path.basename(args.file)}  {r.fn.name}  @ 0x{r.fn.start:x}\n")
                 f.write(f"// recovered by binrestore; {len(r.fn.insns)} instructions "
                         f"-> {len(r.code.splitlines())} lines\n")
                 f.write('#include "' + PRELUDE_NAME + '"\n\n')
                 f.write(r.code + "\n")
+            written += 1
             for line in r.code.splitlines():
                 if (line.startswith("extern uint64_t ") and line.endswith(";")
                         and not line.endswith("();")):
@@ -284,7 +303,9 @@ def cmd_dec(args) -> int:
             raw_order = {shown: raw for raw, shown in d.image.display_globals.items()}
             for name in sorted(externs, key=lambda n: raw_order.get(n, n)):
                 f.write(f"uint64_t {name};\n")
-        print(f"wrote {len(results)} file(s) + {os.path.basename(prelude_path)} "
+        if written != len(results):
+            warn(f"wrote {written} file(s) for {len(results)} function(s)")
+        print(f"wrote {written} file(s) + {os.path.basename(prelude_path)} "
               f"+ {os.path.basename(globals_c)} to {args.out}")
         return 0
 
