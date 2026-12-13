@@ -1225,6 +1225,8 @@ class Lifter:
         "pmullw", "pmuludq", "pandn", "pavgb", "pavgw",
         "pcmpeqb", "pcmpeqd", "pcmpgtb", "pcmpgtd",
         "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+        "punpcklbw", "punpckhbw", "punpcklwd", "punpckhwd",
+        "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
         "movlhps", "movhlps", "haddps", "haddpd",
         "movlps", "movlpd", "movhps", "movhpd",
     }

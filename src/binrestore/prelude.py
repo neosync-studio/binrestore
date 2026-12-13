@@ -587,6 +587,76 @@ static inline br_u128 __v_unpckhpd(br_u128 a, br_u128 b)
     return r.q;
 }
 
+static inline br_u128 __v_punpcklbw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 8; ++i) {
+        r.b[2 * i] = x.b[i];
+        r.b[2 * i + 1] = y.b[i];
+    }
+    return r.q;
+}
+
+static inline br_u128 __v_punpckhbw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 8; ++i) {
+        r.b[2 * i] = x.b[i + 8];
+        r.b[2 * i + 1] = y.b[i + 8];
+    }
+    return r.q;
+}
+
+static inline br_u128 __v_punpcklwd(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 4; ++i) {
+        r.w[2 * i] = x.w[i];
+        r.w[2 * i + 1] = y.w[i];
+    }
+    return r.q;
+}
+
+static inline br_u128 __v_punpckhwd(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 4; ++i) {
+        r.w[2 * i] = x.w[i + 4];
+        r.w[2 * i + 1] = y.w[i + 4];
+    }
+    return r.q;
+}
+
+static inline br_u128 __v_punpckldq(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    r.d[0] = x.d[0]; r.d[1] = y.d[0];
+    r.d[2] = x.d[1]; r.d[3] = y.d[1];
+    return r.q;
+}
+
+static inline br_u128 __v_punpckhdq(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    r.d[0] = x.d[2]; r.d[1] = y.d[2];
+    r.d[2] = x.d[3]; r.d[3] = y.d[3];
+    return r.q;
+}
+
+static inline br_u128 __v_punpcklqdq(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    r.qw[0] = x.qw[0]; r.qw[1] = y.qw[0];
+    return r.q;
+}
+
+static inline br_u128 __v_punpckhqdq(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    r.qw[0] = x.qw[1]; r.qw[1] = y.qw[1];
+    return r.q;
+}
+
 static inline br_u128 __v_movlhps(br_u128 a, br_u128 b) /* dst high <- src low */
 {
     br_vec x = {.q = a}, y = {.q = b};
