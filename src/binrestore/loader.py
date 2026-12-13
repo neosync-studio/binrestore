@@ -575,7 +575,8 @@ def _load_pe(path: str) -> Image:
 
 
 def _elf_sections_from_shdr(blob: bytes, raw: List[tuple], bits: int,
-                            shstr: bytes, warnings: List[str]) -> List[Section]:
+                            shstr: bytes, warnings: List[str],
+                            damaged: List[str]) -> List[Section]:
     """Turn 64/32-bit section headers into allocatable Sections."""
     sections: List[Section] = []
     for i, rs in enumerate(raw):
@@ -589,12 +590,14 @@ def _elf_sections_from_shdr(blob: bytes, raw: List[tuple], bits: int,
         else:
             if sh_offset >= len(blob):
                 warnings.append(f"{name}: section offset past EOF")
+                damaged.append(f"{name}: section offset past EOF")
                 data = b""
                 raw_size = 0
             else:
                 avail = min(sh_size, len(blob) - sh_offset)
                 if avail < sh_size:
                     warnings.append(f"{name}: size 0x{sh_size:x} clamped to 0x{avail:x}")
+                    damaged.append(f"{name}: size 0x{sh_size:x} clamped to 0x{avail:x}")
                 data = blob[sh_offset:sh_offset + avail]
                 raw_size = avail
         sections.append(Section(
@@ -608,7 +611,7 @@ def _elf_sections_from_shdr(blob: bytes, raw: List[tuple], bits: int,
 
 def _elf_sections_from_phdr(blob: bytes, endian: str, bits: int, phoff: int,
                             phentsize: int, phnum: int,
-                            warnings: List[str]) -> List[Section]:
+                            warnings: List[str], damaged: List[str]) -> List[Section]:
     """Build sections from PT_LOAD program headers when section headers are gone."""
     if not phoff or not phnum:
         raise BadImage("ELF has neither section nor program headers")
@@ -633,6 +636,7 @@ def _elf_sections_from_phdr(blob: bytes, endian: str, bits: int, phoff: int,
         avail = min(p_filesz, max(0, len(blob) - p_offset))
         if avail < p_filesz:
             warnings.append(f"PT_LOAD {i}: file size truncated to 0x{avail:x}")
+            damaged.append(f"PT_LOAD {i}: file size truncated to 0x{avail:x}")
         sections.append(Section(
             name=f"LOAD{i}", va=p_vaddr, vsize=p_memsz, raw_off=p_offset,
             raw_size=avail, data=blob[p_offset:p_offset + avail],
@@ -800,14 +804,16 @@ def _load_elf(path: str) -> Image:
         shstr = blob[off:off + size] if off < len(blob) else b""
 
     sections: List[Section] = []
+    damaged: List[str] = []
     if raw:
-        sections = _elf_sections_from_shdr(blob, raw, bits, shstr, warnings)
+        sections = _elf_sections_from_shdr(blob, raw, bits, shstr, warnings,
+                                           damaged)
     if not sections:
         if raw:
             warnings.append("no allocatable sections, falling back to program headers")
         sections = _elf_sections_from_phdr(blob, endian, bits, e_phoff,
                                            e_phentsize or (56 if bits == 64 else 32),
-                                           e_phnum, warnings)
+                                           e_phnum, warnings, damaged)
         loader = "elf-phdr"
     else:
         loader = "elf-shdr"
@@ -832,6 +838,7 @@ def _load_elf(path: str) -> Image:
         entry=e_entry, sections=sections, symbols=symbols, exports=exports,
         is_dll=(e_type == ET_DYN), subsystem="PIE" if e_type == ET_DYN and e_entry else "",
         symbol_sizes=sizes, warnings=warnings, loader=loader,
+        truncated=bool(damaged),
     )
     _elf_relocations(blob, raw, tables, bits, endian, image.imports,
                      image.relocs, warnings)

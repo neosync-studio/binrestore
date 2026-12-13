@@ -20,6 +20,7 @@ arithmetic should be functionally equivalent to the binary.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -130,13 +131,15 @@ class LiftedFunction:
 
 class Lifter:
     def __init__(self, image: Image, dis: Disassembler, bits: int = 64,
-                 strict: bool = False, abi: str = "auto"):
+                 strict: bool = False, abi: str = "auto",
+                 deadline: Optional[float] = None):
         """Bind the image and remember which calling convention to assume."""
         self.image = image
         self.dis = dis
         self.bits = bits
         self.strict = strict
         self.abi_choice = abi
+        self.deadline = deadline
         self.unmodeled: List[Tuple[int, str, str]] = []
         self.abi = resolve(abi, image.fmt) or WIN64
 
@@ -374,6 +377,18 @@ class Lifter:
         "xchg", "xadd", "bts", "btr", "btc",
     })
 
+    @staticmethod
+    def _reads_same_reg(ops, reg: str) -> bool:
+        """True when a later register operand aliases the first one.
+
+        `movsxd rsi, esi` reads and writes RSI; treating the destination as
+        write-only drops the incoming parameter and leaves `rsi = 0`.
+        """
+        for j, other in enumerate(ops):
+            if j and other.kind == "reg" and canon_reg(other.reg) == reg:
+                return True
+        return False
+
     def _reads_first(self, blk: Block) -> Set[str]:
         """Registers the block reads before writing them."""
         out: Set[str] = set()
@@ -389,9 +404,9 @@ class Lifter:
                     continue
                 r = canon_reg(op.reg)
                 if i == 0 and (m in self.WRITES_FIRST or m.startswith("set")):
-                    rmw = m in self.READ_MODIFY and not (
-                        len(insn.ops) > 1 and insn.ops[1].kind == "reg"
-                        and canon_reg(insn.ops[1].reg) == r)
+                    same = self._reads_same_reg(insn.ops, r)
+                    zeroing = m in ("xor", "sub") and same
+                    rmw = (m in self.READ_MODIFY or same) and not zeroing
                     if rmw and r not in written:
                         out.add(r)
                     written.add(r)
@@ -420,10 +435,9 @@ class Lifter:
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
                 if i == 0 and m not in self.NON_WRITE_FIRST:
-                    cleared = (m in ("xor", "sub") and len(ops) > 1
-                               and ops[1].kind == "reg"
-                               and canon_reg(ops[1].reg) == reg)
-                    if m in self.READ_MODIFY and not cleared:
+                    same = self._reads_same_reg(ops, reg)
+                    cleared = (m in ("xor", "sub") and same)
+                    if (m in self.READ_MODIFY or same) and not cleared:
                         return n
                     return None
                 return n
@@ -666,6 +680,11 @@ class Lifter:
         table = blk.jump_table
         subject: Optional[Expr] = None
         for idx, insn in enumerate(blk.insns):
+            if self.deadline is not None and (idx & 0x3F) == 0 \
+                    and time.monotonic() > self.deadline:
+                raise TimeoutError(
+                    f"time budget exhausted while lifting {self.fn.name} "
+                    f"at 0x{insn.addr:x}")
             self._cur_addr = insn.addr
             self._insn_pos += 1
             self._record_regs(insn, lb)
@@ -814,7 +833,8 @@ class Lifter:
             return
         self.cmp = (new, Const(0, width)) if new is not None else None
 
-    NON_WRITE_FIRST = {"cmp", "test", "push", "jmp", "call", "bt", "ucomiss", "ucomisd"}
+    NON_WRITE_FIRST = {"cmp", "test", "push", "jmp", "call", "bt", "ucomiss", "ucomisd",
+                       "div", "idiv", "mul"}
 
     def _record_regs(self, insn: Insn, lb: LiftedBlock) -> None:
         """Record which registers a block writes and reads."""
@@ -1062,7 +1082,6 @@ class Lifter:
                 target_expr = self._address_of(op.mem, insn)
                 desc = self._describe(target_expr)
                 if desc == "?":
-                    target_expr = None
                     name = "(*?)"
                     indirect = "slot"
                 else:
@@ -1144,8 +1163,9 @@ class Lifter:
         elif op.kind == "mem":
             slot = self._mem_absolute(op.mem, insn)
             if slot is None:
+                target_expr = self._address_of(op.mem, insn)
                 name = "(*?)"
-                indirect = "value"
+                indirect = "slot"
             elif slot in self.image.imports:
                 name = c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
                 if name == self.fn.name:

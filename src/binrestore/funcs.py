@@ -22,7 +22,7 @@ from .loader import Image
 from .naming import c_ident
 from .switches import resolve
 
-MAX_INSNS = 20000
+MAX_INSNS = 500000
 
 
 @dataclass
@@ -34,6 +34,7 @@ class Function:
     calls: List[Tuple[int, int]] = field(default_factory=list)
     kind: str = "func"
     guess: bool = False
+    truncated: bool = False
 
     @property
     def end(self) -> int:
@@ -148,6 +149,7 @@ class FunctionFinder:
                             self._call_targets.add(target)
                     addr = insn.end
                     if len(fn.insns) > MAX_INSNS:
+                        fn.truncated = True
                         worklist.clear()
                         break
                     continue
@@ -158,6 +160,7 @@ class FunctionFinder:
                         worklist.append(target)
                     addr = insn.end
                     if len(fn.insns) > MAX_INSNS:
+                        fn.truncated = True
                         worklist.clear()
                         break
                     continue
@@ -182,6 +185,7 @@ class FunctionFinder:
 
                 addr = insn.end
                 if len(fn.insns) > MAX_INSNS:
+                    fn.truncated = True
                     worklist.clear()
                     break
 

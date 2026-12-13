@@ -157,12 +157,25 @@ class Decompiler:
                   string_comments: bool = False,
                   opt_copy_prop: bool = False) -> DecompiledFunction:
         """Decompile one function: CFG, lift, structure, rename, emit."""
+        if getattr(fn, "truncated", False):
+            raise RuntimeError(
+                f"function scan truncated after {len(fn.insns)} instructions "
+                "without a terminator; the function is larger than the "
+                "discovery limit or the code does not end")
         t0 = time.time()
         deadline = (time.monotonic() + timeout) if timeout else None
         cfg = CFG(self.image, self.dis)
         cfg.build(fn)
-        lifted = Lifter(self.image, self.dis, self.image.bits,
-                        strict=strict, abi=self.abi).lift_function(fn, cfg)
+        try:
+            lifted = Lifter(self.image, self.dis, self.image.bits,
+                            strict=strict, abi=self.abi,
+                            deadline=deadline).lift_function(fn, cfg)
+        except TimeoutError as exc:
+            note = (f"/* {fn.name} @ 0x{fn.start:x}: {exc}; "
+                    "body omitted to keep the output valid */")
+            return DecompiledFunction(
+                fn=fn, cfg=cfg, lifted=None, body=[Comment(text=str(exc))],
+                code=note, elapsed=time.time() - t0, timed_out=True)
         structurer = Structurer(lifted, deadline=deadline)
         body = structurer.run()
         if lifted.stack_note:

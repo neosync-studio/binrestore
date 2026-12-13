@@ -73,6 +73,49 @@ LIB_COLLISIONS = frozenset({
     "fscanf", "fwscanf", "swscanf", "vfwscanf", "vwscanf", "vswscanf",
     "fwprintf", "fputws", "fgetws", "wcsftime", "wcsrtombs", "mbsrtowcs",
     "mbrlen", "wcrtomb", "mbsinit", "wcscoll", "wcsxfrm",
+    "dcgettext", "dgettext", "gettext", "ngettext", "dngettext",
+    "putchar_unlocked", "putc_unlocked", "getc_unlocked", "getchar_unlocked",
+    "fputc_unlocked", "fputs_unlocked", "fgetc_unlocked", "fgets_unlocked",
+    "fread_unlocked", "fwrite_unlocked", "fflush_unlocked",
+    "flockfile", "funlockfile", "ftrylockfile",
+    "getline", "getdelim", "asprintf", "vasprintf", "strtok_r", "strerror_r",
+    "bcopy",
+    "bzero",
+    "execl",
+    "execle",
+    "execlp",
+    "execv",
+    "execve",
+    "execvp",
+    "ffs",
+    "ffsl",
+    "isinf",
+    "isinff",
+    "isinfl",
+    "isnan",
+    "isnanf",
+    "isnanl",
+    "iswalnum",
+    "iswalpha",
+    "iswblank",
+    "iswcntrl",
+    "iswdigit",
+    "iswgraph",
+    "iswlower",
+    "iswprint",
+    "iswpunct",
+    "iswspace",
+    "iswupper",
+    "iswxdigit",
+    "posix_memalign",
+    "signbit",
+    "signbitf",
+    "signbitl",
+    "strfmon",
+    "strndup",
+    "toascii",
+    "towlower",
+    "towupper",
 })
 
 
@@ -223,6 +266,8 @@ class Emitter:
             return (self.used_vars.get(e.key) or e).width
         if isinstance(e, Load):
             return e.width
+        if isinstance(e, Global):
+            return 64
         if isinstance(e, Unary):
             if e.op == "!":
                 return 32
@@ -256,7 +301,22 @@ class Emitter:
         own type is 32 bit or less.
         """
         text = self.expr(e, 1)
-        return f"(uintptr_t)({text})" if self._static_width(e) < 64 else text
+        return f"(uintptr_t)({text})" if self._static_width(e) != 64 else text
+
+    @staticmethod
+    def _is_unsigned(e: Expr) -> bool:
+        """True when C gives this expression an unsigned integer type."""
+        if isinstance(e, Cast):
+            return not e.signed and not e.fp
+        if isinstance(e, Binary):
+            return Emitter._is_unsigned(e.left) if e.op in ("<<", ">>") else True
+        if isinstance(e, (Var, Global, Call)):
+            return True
+        if isinstance(e, Load):
+            return not e.fp
+        if isinstance(e, Unary):
+            return e.op == "~" or (e.op == "-" and Emitter._is_unsigned(e.arg))
+        return False
 
     @staticmethod
     def _indirect_inner(name: str) -> str:
@@ -344,6 +404,45 @@ class Emitter:
             folded = fold_constants(e)
             if folded is not None:
                 return self.expr(folded, parent_prec)
+            if (isinstance(e.left, Const) and isinstance(e.right, Const)
+                    and e.op in ("<", ">", "<=", ">=", "==", "!=")):
+                a, b = e.left.value, e.right.value
+                if e.op == "<":
+                    value = a < b
+                elif e.op == ">":
+                    value = a > b
+                elif e.op == "<=":
+                    value = a <= b
+                elif e.op == ">=":
+                    value = a >= b
+                elif e.op == "==":
+                    value = a == b
+                else:
+                    value = a != b
+                return self.expr(Const(1 if value else 0, width=32), parent_prec)
+            if (e.op in ("<", ">", "<=", ">=", "==", "!=")
+                    and not isinstance(e.left, Const)
+                    and not isinstance(e.right, Const)
+                    and self._is_unsigned(e.left) != self._is_unsigned(e.right)):
+                w = max(self._static_width(e.left), self._static_width(e.right))
+                left = Cast(arg=e.left, width=w, signed=True)
+                right = Cast(arg=e.right, width=w, signed=True)
+                return self.expr(Binary(op=e.op, left=left, right=right,
+                                        width=e.width), parent_prec)
+            if (e.op in ("<", ">=") and isinstance(e.left, Cast) and e.left.signed
+                    and e.left.width == 64 and isinstance(e.right, Const)
+                    and e.right.value == 0):
+                inner = self._static_width(e.left.arg)
+                if inner and inner < 64:
+                    return self.expr(Binary(op=e.op, left=Cast(arg=e.left.arg, width=inner,
+                                                                signed=True),
+                                            right=e.right, width=e.width), parent_prec)
+            if (e.op in ("<", ">=") and self._is_unsigned(e.left)
+                    and isinstance(e.right, Const) and e.right.value == 0):
+                w = min(max(self._static_width(e.left) or e.width or 64, 8), 64)
+                cast = Cast(arg=e.left, width=w, signed=True)
+                return self.expr(Binary(op=e.op, left=cast, right=e.right,
+                                        width=e.width), parent_prec)
             prec = PREC.get(e.op, 0)
             if e.op in ("<<", ">>"):
                 left_prec = right_prec = UNARY_PREC
@@ -372,7 +471,8 @@ class Emitter:
                         continue
                     if ((child.op in ("&", "|", "^") and child.op != e.op)
                             or child.op in ("==", "!=", "<", ">", "<=", ">=",
-                                            "&&", "||")):
+                                            "&&", "||", "+", "-", "*", "/",
+                                            "%", "<<", ">>")):
                         if side == "left":
                             left = f"({left})"
                         else:
@@ -392,10 +492,15 @@ class Emitter:
             return f"({text})" if parent_prec > prec else text
 
         if isinstance(e, Select):
+            a, b = e.a, e.b
+            if a is not None and b is not None and self._is_unsigned(a) != self._is_unsigned(b):
+                w = max(self._static_width(a), self._static_width(b))
+                a = Cast(arg=a, width=w, signed=True)
+                b = Cast(arg=b, width=w, signed=True)
             text = "{c} ? {a} : {b}".format(
                 c=self.expr(e.cond, SELECT_PREC),
-                a=self.expr(e.a, SELECT_PREC),
-                b=self.expr(e.b, SELECT_PREC + 1),
+                a=self.expr(a, SELECT_PREC),
+                b=self.expr(b, SELECT_PREC + 1),
             )
             return f"({text})" if parent_prec > SELECT_PREC else text
 
@@ -432,6 +537,12 @@ class Emitter:
             src = self.expr(s.src)
             if isinstance(s.dst, Var) and isinstance(s.src, Var):
                 src = self._bit_operand(s.src, src)
+            if isinstance(s.dst, Var) and isinstance(s.src, Const):
+                width = self._static_width(s.dst)
+                value = s.src.value
+                if width and width < 64 and (value >= 1 << width
+                                             or value < -(1 << (width - 1))):
+                    src = f"({type_of(width)})({src})"
             lines.append(f"{pad}{self.expr(s.dst)} = {src};")
 
         elif isinstance(s, CallStmt):
@@ -643,7 +754,8 @@ class Emitter:
         list of a callee in another file is not known here.
         """
         own = self.lf.fn.name
-        names = sorted(n for n in self.used_funcs if not is_library(n))
+        names = sorted(n for n in self.used_funcs
+                       if not is_library(n) and n != own)
         globs = sorted(g for g in self.used_globals
                        if g not in self.used_funcs)
         if not names and not globs:

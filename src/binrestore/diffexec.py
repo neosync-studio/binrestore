@@ -284,6 +284,11 @@ def harness_source(items: Sequence[dict]) -> str:
         "/* differential harness -- built by `binrestore differ`, never read by a",
         "   human. Read-only globals are defined with the bytes the image holds,",
         "   everything else in the module is deliberately absent. */",
+        "#if defined(_WIN32)",
+        "#define BR_EXPORT __declspec(dllexport)",
+        "#else",
+        '#define BR_EXPORT __attribute__((visibility("default")))',
+        "#endif",
         '#include "%s"' % PRELUDE_NAME,
         "",
     ]
@@ -304,7 +309,7 @@ def harness_source(items: Sequence[dict]) -> str:
         call = ", ".join("a%d" % (i + 1) for i in range(it["params"]))
         body = "%s(%s); return 0;" % (it["cname"], call) if it["void"] \
             else "return %s(%s);" % (it["cname"], call)
-        out.append("__declspec(dllexport) uint64_t br_test_%x(%s) { %s }"
+        out.append("BR_EXPORT uint64_t br_test_%x(%s) { %s }"
                    % (it["addr"], args, body))
         out.append("")
     return "\n".join(out)
@@ -337,9 +342,11 @@ def build_harness(items: Sequence[dict], workdir: str, cc: str) -> str:
     csrc = os.path.join(workdir, "diff_harness.c")
     with open(csrc, "w", encoding="utf-8") as f:
         f.write(harness_source(items))
-    dll = os.path.join(workdir, "diff_harness.dll")
-    cmd = cc.split() + ["-std=gnu11", "-O1", "-shared", "-o", dll, "-I", workdir, csrc]
-    if "zig" in cc:
+    suffix = ".dll" if os.name == "nt" else ".so"
+    dll = os.path.join(workdir, "diff_harness" + suffix)
+    cmd = cc.split() + ["-std=gnu11", "-O1", "-shared", "-fPIC", "-o", dll,
+                        "-I", workdir, csrc]
+    if "zig" in cc and os.name == "nt":
         pos = cmd.index("cc") + 1
         cmd[pos:pos] = ["-target", "x86_64-windows-gnu"]
     p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
@@ -566,6 +573,13 @@ def main(argv: Sequence[str]) -> int:
 
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=int(args.base, 0))
+    host_fmt = "PE" if sys.platform == "win32" else "ELF"
+    if d.image.fmt != host_fmt:
+        raise SystemExit(
+            "differ: %s is %s, but this host can only load %s; run the "
+            "comparison on a %s machine or pick a matching target"
+            % (os.path.basename(args.file), d.image.fmt, host_fmt,
+               "Windows" if d.image.fmt == "PE" else "Linux"))
     if d.image.truncated and not args.ignore_truncated:
         raise SystemExit("differ: %s is truncated: section data runs past the "
                          "end of the file (pass --ignore-truncated to continue)"
