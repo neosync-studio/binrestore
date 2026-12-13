@@ -177,7 +177,7 @@ class FunctionFinder:
                                     worklist.append(arm)
                     break
 
-                if m in ("ret", "retf", "iret", "iretq", "hlt", "ud2", "int3"):
+                if m in ("ret", "retf", "iret", "iretq", "hlt", "ud2"):
                     break
 
                 addr = insn.end
