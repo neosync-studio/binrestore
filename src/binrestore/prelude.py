@@ -585,6 +585,64 @@ static inline br_u128 __v_pcmpgtd(br_u128 a, br_u128 b)
     return x.q;
 }
 
+static inline br_u128 __v_pcmpeqw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    for (int i = 0; i < 8; ++i) x.w[i] = (x.w[i] == y.w[i]) ? 0xFFFFu : 0u;
+    return x.q;
+}
+
+static inline br_u128 __v_andnps(br_u128 a, br_u128 b) /* dst = ~dst & src */
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.q = ~x.q & y.q;
+    return x.q;
+}
+
+static inline br_u128 __v_cmpunordss(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.d[0] = (x.f[0] != x.f[0] || y.f[0] != y.f[0]) ? 0xFFFFFFFFu : 0u;
+    return x.q;
+}
+
+/* ------------------------------------------------------------------ *
+ * 2.8b saturating and packing lane arithmetic
+ * ------------------------------------------------------------------ */
+static inline br_u128 __v_pminub(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    for (int i = 0; i < 16; ++i) x.b[i] = (x.b[i] < y.b[i]) ? x.b[i] : y.b[i];
+    return x.q;
+}
+
+static inline br_u128 __v_pminsw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    for (int i = 0; i < 8; ++i) x.w[i] = (x.sw[i] < y.sw[i]) ? x.w[i] : y.w[i];
+    return x.q;
+}
+
+static inline br_u128 __v_psubusw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    for (int i = 0; i < 8; ++i)
+        x.w[i] = (x.w[i] > y.w[i]) ? (uint16_t)(x.w[i] - y.w[i]) : 0u;
+    return x.q;
+}
+
+static inline br_u128 __v_packuswb(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 8; ++i) {
+        int v = x.sw[i];
+        r.b[i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        v = y.sw[i];
+        r.b[8 + i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+    return r.q;
+}
+
 /* ------------------------------------------------------------------ *
  * 2.9  unpack / interleave
  * ------------------------------------------------------------------ */
@@ -686,6 +744,40 @@ static inline br_u128 __v_punpckhqdq(br_u128 a, br_u128 b)
     br_vec x = {.q = a}, y = {.q = b}, r;
     r.qw[0] = x.qw[1]; r.qw[1] = y.qw[1];
     return r.q;
+}
+
+/* ------------------------------------------------------------------ *
+ * 2.9b lane insert and mask extraction
+ * ------------------------------------------------------------------ */
+static inline br_u128 __v_pinsrw(br_u128 a, uint32_t v, uint32_t i)
+{
+    br_vec x = {.q = a};
+    x.w[i & 7u] = (uint16_t)v;
+    return x.q;
+}
+
+static inline uint32_t __v_pmovmskb(br_u128 a)
+{
+    br_vec x = {.q = a};
+    uint32_t r = 0;
+    for (int i = 0; i < 16; ++i) r |= (uint32_t)((x.b[i] >> 7) & 1u) << i;
+    return r;
+}
+
+static inline uint32_t __v_movmskps(br_u128 a)
+{
+    br_vec x = {.q = a};
+    uint32_t r = 0;
+    for (int i = 0; i < 4; ++i) r |= (uint32_t)((x.d[i] >> 31) & 1u) << i;
+    return r;
+}
+
+static inline uint32_t __v_movmskpd(br_u128 a)
+{
+    br_vec x = {.q = a};
+    uint32_t r = 0;
+    for (int i = 0; i < 2; ++i) r |= (uint32_t)((x.qw[i] >> 63) & 1u) << i;
+    return r;
 }
 
 static inline br_u128 __v_movlhps(br_u128 a, br_u128 b) /* dst high <- src low */

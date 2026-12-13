@@ -459,7 +459,7 @@ class Lifter:
             elif (m == "add" and len(ops) == 2 and ops[0].kind == "reg"
                     and canon_reg(ops[0].reg) == "RSP" and ops[1].kind == "imm"):
                 rsp_delta -= ops[1].imm
-            if m not in ("mov", "movaps", "movups") or len(ops) != 2:
+            if m not in ("mov", "movaps", "movups", "movapd", "movupd") or len(ops) != 2:
                 continue
             dst, src = ops
             if dst.kind == "mem" and src.kind == "reg" and canon_reg(src.reg) in win_args:
@@ -506,7 +506,8 @@ class Lifter:
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
                 if (i == 0 and m not in self.FP_COMPARE
-                        and m not in self.FP_ARITH and m not in self.FP_MINMAX):
+                        and m not in self.FP_ARITH and m not in self.FP_MINMAX
+                        and m != "pinsrw"):
                     return None
                 return n
         return None
@@ -1229,7 +1230,8 @@ class Lifter:
         "paddb", "paddw", "paddd", "paddq",
         "psubb", "psubw", "psubd", "psubq",
         "pmullw", "pmuludq", "pandn", "pavgb", "pavgw",
-        "pcmpeqb", "pcmpeqd", "pcmpgtb", "pcmpgtd",
+        "pcmpeqb", "pcmpeqd", "pcmpeqw", "pcmpgtb", "pcmpgtd",
+        "pminub", "pminsw", "psubusw", "packuswb", "andnps", "cmpunordss",
         "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
         "punpcklbw", "punpckhbw", "punpcklwd", "punpckhwd",
         "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
@@ -1247,6 +1249,10 @@ class Lifter:
 
     PACKED_EXTRACT = {
         "pextrb", "pextrw", "pextrd", "pextrq",
+    }
+
+    PACKED_INSERT = {
+        "pinsrw",
     }
 
     def _ends_noreturn(self, stmts: List[Stmt]) -> bool:
@@ -1335,9 +1341,17 @@ class Lifter:
             call = Call(target=self.FP_MINMAX[m], args=[dst, src], width=w)
             return self._write_fp(ops[0], call, w, insn)
 
+        if m in ("pmovmskb", "movmskps", "movmskpd") and len(ops) == 2:
+            src = self._vec_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            return self._write_operand(
+                ops[0], Call(target="__v_" + m, args=[src], width=32), insn)
+
         if (m in self.PACKED_UNARY or m in self.PACKED_SHIFT
                 or m in self.PACKED_BIN or m in self.PACKED_IMM_BIN
-                or m in self.PACKED_UNARY_IMM or m in self.PACKED_EXTRACT):
+                or m in self.PACKED_UNARY_IMM or m in self.PACKED_EXTRACT
+                or m in self.PACKED_INSERT):
             return self._packed(insn, m, ops)
 
         if m in ("movntps", "movntpd", "movntdq", "movntq", "movnti") and len(ops) == 2:
@@ -1562,8 +1576,8 @@ class Lifter:
                 return [Assign(dst=self._xmm_var(ops[0].reg), src=self._simplify(v))]
             return self._write_operand(ops[0], self._simplify(v), insn)
 
-        if m in ("mov", "movabs", "movups", "movaps", "movdqu", "movdqa", "movq",
-                 "movss", "movsd"):
+        if m in ("mov", "movabs", "movups", "movaps", "movapd", "movupd",
+                 "movdqu", "movdqa", "movq", "movss", "movsd"):
             if len(ops) != 2:
                 return out
             if ops[0].kind == "reg" and ops[0].reg.startswith("XMM"):
@@ -1843,6 +1857,16 @@ class Lifter:
 
         dst = self._xmm_var(dst_reg.reg)
         self._note_write(dst_reg.reg, 128)
+        if m in self.PACKED_INSERT:
+            if len(ops) != 3 or ops[2].kind != "imm":
+                return self._asm(insn)
+            src = self._read_operand(ops[1], insn)
+            if src is None:
+                return self._asm(insn)
+            value = Call(target="__v_" + m,
+                         args=[dst, Cast(arg=src, width=16, signed=False),
+                               Const(ops[2].imm, 8)], width=128)
+            return [Assign(dst=dst, src=value)]
         if m in self.PACKED_SHIFT:
             if len(ops) != 2 or ops[1].kind != "imm":
                 return self._asm(insn)
