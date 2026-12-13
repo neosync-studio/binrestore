@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-13
+
+Defect release for the three issues found during the 0.4.0 acceptance pass.
+Default output stays byte-identical for the 293-file `notepad` baseline.
+
+### Fixed
+- `minsd`, `maxsd`, `minss` and `maxss` are modelled as lane helpers, so
+  `--strict` no longer aborts on them and the floating-point return value is
+  preserved. `scripts/verify_0_4_1.py` compares 2304 operand pairs against the
+  intrinsics, including NaN, signed zero and equal operands (#1).
+- A non-padding `int3` no longer ends a function scan; the instructions after
+  the trap are lifted instead of being dropped silently (#2).
+- Batch `--out` names are unique by construction and the run prints the number
+  of files actually written, so a duplicate name can no longer replace an
+  earlier file (#3).
+
+### Added
+- `scripts/verify_0_4_1.py` covers the three defects end to end.
+
 ## [0.4.0] - 2026-12-12
 
 Optional readability and optimization baseline. Both new switches are off by

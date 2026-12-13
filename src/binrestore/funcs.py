@@ -133,7 +133,7 @@ class FunctionFinder:
                 insn = self.dis.decode_one(addr)
                 if insn is None:
                     break
-                if insn.mnem == "int3" and self._padding_ahead(addr):
+                if insn.mnem == "int3" and self._padding_ahead(addr, 2):
                     break
 
                 self.claimed.add(addr)

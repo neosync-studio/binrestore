@@ -1,8 +1,7 @@
 # Known issues in 0.4.0
 
-Status: recorded during the 0.4.0 acceptance pass, not fixed. Two of the three
-reproduce on the tagged tree; the third is reported with its observed symptoms
-and a code-level explanation, not a minimal reproducer.
+Status: recorded during the 0.4.0 acceptance pass. All three are fixed in
+0.4.1; the reproduction steps below are kept as the historical record.
 
 ## 1. SSE scalar min/max are unmodeled
 
@@ -51,12 +50,22 @@ They matter for binaries that use scalar min/max, traps inside a body, or many
 same-named symbols, which is exactly the kind of input an acceptance pass is
 supposed to find.
 
-Fixes are planned for 0.4.1, one commit per issue, with a regression sample
-each:
+## Resolution in 0.4.1
 
-- scalar min/max: a prelude helper plus a differential check against the
-  intrinsics, including the NaN operands;
-- `int3`: keep scanning past a non-padding trap, warn with the dropped range,
-  and make `--strict` treat it as a defect;
-- batch output: unique paths by construction and a written-file count that is
-  compared with the result count.
+One commit per issue, with a regression sample each:
+
+- scalar min/max: `fix(lift): model scalar min/max SSE instructions` adds the
+  four helpers and a handler that keeps both operands alive. `--strict` now
+  exits 0, the signature keeps `double` / `float`, and
+  `scripts/verify_0_4_1.py` compares 2304 operand pairs against the intrinsics,
+  including NaN, signed zero and equal operands.
+- `int3`: `fix(funcs): keep scanning past int3` drops it from the terminator
+  list, and `fix(funcs): stop at int3 runs, not single traps` keeps the
+  alignment case working by requiring two adjacent padding bytes. A trap inside
+  a body no longer truncates, while an `int3` run between functions still ends
+  the scan and is no longer counted as an instruction.
+- batch output: `fix(cli): give batch outputs unique paths` adds a shared path
+  helper with a numeric suffix on collision and prints the number of files
+  actually written. The same script drives colliding labels directly and checks
+  the reported count against the files on disk.
+
