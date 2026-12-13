@@ -425,8 +425,10 @@ class Emitter:
                     and not isinstance(e.right, Const)
                     and self._is_unsigned(e.left) != self._is_unsigned(e.right)):
                 w = max(self._static_width(e.left), self._static_width(e.right))
-                left = Cast(arg=e.left, width=w, signed=True)
-                right = Cast(arg=e.right, width=w, signed=True)
+                left = (e.left if isinstance(e.left, Cast) and e.left.signed
+                        and e.left.width >= w else Cast(arg=e.left, width=w, signed=True))
+                right = (e.right if isinstance(e.right, Cast) and e.right.signed
+                         and e.right.width >= w else Cast(arg=e.right, width=w, signed=True))
                 return self.expr(Binary(op=e.op, left=left, right=right,
                                         width=e.width), parent_prec)
             if (e.op in ("<", ">=") and isinstance(e.left, Cast) and e.left.signed
@@ -495,8 +497,10 @@ class Emitter:
             a, b = e.a, e.b
             if a is not None and b is not None and self._is_unsigned(a) != self._is_unsigned(b):
                 w = max(self._static_width(a), self._static_width(b))
-                a = Cast(arg=a, width=w, signed=True)
-                b = Cast(arg=b, width=w, signed=True)
+                a = (a if isinstance(a, Cast) and a.signed and a.width >= w
+                     else Cast(arg=a, width=w, signed=True))
+                b = (b if isinstance(b, Cast) and b.signed and b.width >= w
+                     else Cast(arg=b, width=w, signed=True))
             text = "{c} ? {a} : {b}".format(
                 c=self.expr(e.cond, SELECT_PREC),
                 a=self.expr(a, SELECT_PREC),
