@@ -32,7 +32,14 @@ byte-identical to `v0.3.0mt11`.
   function with all reasons that applied. It answers why a corpus produced few
   eligible functions without changing the screen itself.
 - `scripts/verify_cli_edges.py` covers empty and unmapped `dis` addresses,
-  `strings --max-len` truncation and the `differ --explain` output.
+  `strings --max-len` truncation, a batch limit of zero, a negative limit, the
+  lower-case unsupported-container message and the `differ --explain` output.
+- `scripts/verify_simd_unpack.py` compares the eight `__v_punpck*` helpers with
+  the matching intrinsics and checks that the lifter reaches for them.
+- `punpcklbw`, `punpckhbw`, `punpcklwd`, `punpckhwd`, `punpckldq`, `punpckhdq`,
+  `punpcklqdq` and `punpckhqdq` are modelled as lane helpers, so integer
+  interleaves no longer fall back to an asm comment. `sse_case_1` drops from 36
+  unmodeled instructions to none.
 - `scripts/verify_limits.py` covers the truncation refusal, the override, and a
   timeout that really stops the structurer.
 - `scripts/smoke.py --installed` runs the same matrix against the installed
@@ -40,6 +47,12 @@ byte-identical to `v0.3.0mt11`.
   imported so a mis-resolved environment cannot pass silently.
 
 ### Changed
+- `funcs -n 0` lists no function instead of every function, and a negative
+  limit is rejected with exit code 2.
+- `xref` on an address outside the image reports
+  `address is not mapped in this image` and exits 1.
+- A container binrestore cannot parse reports `error: unsupported file format`
+  in the same lower-case style as the other messages.
 - `Decompiler.decompile()` accepts optional `string_comments` and
   `opt_copy_prop` keywords. Both default to `False`; existing API callers keep
   their previous output.
