@@ -382,6 +382,12 @@ class Emitter:
             if (e.op in ("/", "%") and isinstance(e.right, Const)
                     and e.right.value == 0 and not self._is_fp(e.left)):
                 right = "br_zero()"
+            elif (e.op in ("/", "%") and isinstance(e.right, Const)
+                    and 0x80000000 <= e.right.value <= 0xFFFFFFFF
+                    and e.right.width <= 32
+                    and isinstance(e.left, Cast) and e.left.signed
+                    and e.left.width >= 64):
+                right = f"{right} /* divisor sign unverified */"
             text = f"{left} {e.op} {right}"
             return f"({text})" if parent_prec > prec else text
 

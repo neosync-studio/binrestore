@@ -78,6 +78,9 @@ byte-identical to `v0.3.0mt11`.
   `0x7fffffffffffffff + 1`.
 - `dec --timeout` rejects a negative value instead of truncating output under a
   negative budget.
+- A 64-bit signed division by a 32-bit constant in `0x80000000..0xffffffff` now
+  keeps a `divisor sign unverified` comment, because the literal may have been
+  zero-extended from a negative value such as -1.
 
 ### Compatibility
 - Both new flags are off by default. Default C output stays byte-identical:
