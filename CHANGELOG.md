@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-14
+
+Correctness fixes found by the Linux stress, edge and dangerous-translation
+passes. Default C output changes for 11 of the 292 `notepad` functions; those
+changes are signedness casts that keep `gcc -Wall -Wextra -Werror` quiet.
+
+### Fixed
+- A function larger than the discovery cap was silently cut at 20000
+  instructions and emitted as an empty body. The cap is now 500000 and a
+  function that still hits it is marked `truncated`; decompiling it fails with
+  `function scan truncated after N instructions without a terminator`.
+  The 74235-byte `unrolled` sample now emits 99444 lines instead of 3.
+- `movsxd rsi, esi` and `div`/`idiv`/`mul` with an aliased first operand were
+  treated as pure writes, so the incoming parameter was dropped (`d_div`
+  emitted `rsi = 0`). Same-register reads are now kept and the implicit
+  dividend is seeded; `d_div` has both parameters again.
+- An indirect call through a computed slot emitted the target as `0`. The
+  address expression is preserved, yielding
+  `(*(br_fn*)(uintptr_t)(a1 + (int64_t)(int32_t)a2 * 8))(...)`.
+- `--timeout` only checked the structurizer every 8 regions. The lifter now
+  checks a monotonic deadline every 64 instructions and converts expiry into
+  a comment body. The 99444-line `unrolled` case drops from 28.8 s to 15.5 s
+  at `--timeout 0.2`; discovery is still outside the budget.
+- An ELF whose section or `PT_LOAD` data ran past EOF only produced a warning
+  and later failed with `function not found`. Such images are now loaded as
+  truncated and refused unless `--ignore-truncated` is passed.
+- `binrestore differ` could not run on Linux: the harness used
+  `__declspec(dllexport)` and tried to `dlopen` the PE input. The harness now
+  exports with `__attribute__((visibility("default")))`, builds `diff_harness.so`
+  with `-fPIC`, and refuses a PE input on an ELF host (and the reverse).
+  `danger_O0.so -n 30 --rounds 8 --cc gcc`: 10 eligible, 9 exact, 0 mismatch.
+- The `-Werror` gate failed on 110 of 2610 libc files. Builtin collisions
+  (`dcgettext`, `putchar_unlocked`, `signbit`, `execv`, ...), missing
+  parentheses under `&`, unsigned `< 0` checks and signed/unsigned
+  comparisons in ternaries and comparisons have been fixed. The same gate now
+  fails on 4 files (0.15%): two `unused-but-set-parameter` and two
+  `type-limits` cases where a 16/8-bit local is compared with a wider literal.
+
+### Added
+- `Function.truncated`, `Image.truncated` for ELF, and `Lifter.deadline`.
+- `docs/release-0.5.1.md`.
+
 ## [0.5.0] - 2026-12-14
 
 SSE lane coverage. Default C output changes only for functions that use the
