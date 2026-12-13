@@ -505,7 +505,8 @@ class Lifter:
             for i, op in enumerate(insn.ops):
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
-                if i == 0 and m not in self.FP_COMPARE and m not in self.FP_ARITH:
+                if (i == 0 and m not in self.FP_COMPARE
+                        and m not in self.FP_ARITH and m not in self.FP_MINMAX):
                     return None
                 return n
         return None
@@ -1199,6 +1200,11 @@ class Lifter:
         "addss": "+", "subss": "-", "mulss": "*", "divss": "/",
     }
 
+    FP_MINMAX = {
+        "minsd": "__v_minsd", "maxsd": "__v_maxsd",
+        "minss": "__v_minss", "maxss": "__v_maxss",
+    }
+
     FP_BITWISE = {
         "xorps", "xorpd", "pxor", "andps", "andpd", "pand",
         "orps", "orpd", "por",
@@ -1321,6 +1327,13 @@ class Lifter:
             dst = self._fp_operand(ops[0], insn, w)
             src = self._fp_operand(ops[1], insn, w)
             return self._write_fp(ops[0], Binary(self.FP_ARITH[m], dst, src, w), w, insn)
+
+        if m in self.FP_MINMAX and len(ops) == 2 and self._has_xmm(ops):
+            w = 32 if m.endswith("ss") else 64
+            dst = self._fp_operand(ops[0], insn, w)
+            src = self._fp_operand(ops[1], insn, w)
+            call = Call(target=self.FP_MINMAX[m], args=[dst, src], width=w)
+            return self._write_fp(ops[0], call, w, insn)
 
         if (m in self.PACKED_UNARY or m in self.PACKED_SHIFT
                 or m in self.PACKED_BIN or m in self.PACKED_IMM_BIN

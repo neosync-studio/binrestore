@@ -426,6 +426,37 @@ static inline br_u128 __v_divpd(br_u128 a, br_u128 b)
     return x.q;
 }
 
+/* MIN(SRC1, SRC2) is defined as (SRC1 < SRC2) ? SRC1 : SRC2, so an unordered
+   pair and an equal pair both yield SRC2, which is what MINSD/MINSS do. The
+   upper lanes keep SRC1, and -0.0 against +0.0 therefore returns +0.0. */
+static inline br_u128 __v_minsd(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.df[0] = (x.df[0] < y.df[0]) ? x.df[0] : y.df[0];
+    return x.q;
+}
+
+static inline br_u128 __v_maxsd(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.df[0] = (x.df[0] > y.df[0]) ? x.df[0] : y.df[0];
+    return x.q;
+}
+
+static inline br_u128 __v_minss(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.f[0] = (x.f[0] < y.f[0]) ? x.f[0] : y.f[0];
+    return x.q;
+}
+
+static inline br_u128 __v_maxss(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.f[0] = (x.f[0] > y.f[0]) ? x.f[0] : y.f[0];
+    return x.q;
+}
+
 /* ------------------------------------------------------------------ *
  * 2.7  packed integer arithmetic
  * ------------------------------------------------------------------ */
