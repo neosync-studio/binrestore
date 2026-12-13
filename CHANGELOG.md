@@ -129,6 +129,17 @@ byte-identical to `v0.3.0mt11`.
   loop-carried and expression-folding opportunities, and is nearly inert on
   optimized PE files.
 
+### Known issues
+- `minsd` / `maxsd` / `minss` / `maxss` are not modeled, so `--strict` aborts
+  and non-strict output loses the floating-point return value.
+- `int3` ends a function scan even when it is not padding, and the dropped
+  instructions are not reported.
+- `dec --all --out` does not enforce unique file names, so same-named functions
+  can overwrite each other.
+
+See `docs/known-issues-0.4.0.md` and issues #1, #2, #3. Fixes are planned for
+0.4.1.
+
 ## [0.3.0mt11] - 2026-12-12
 
 Measurement-times build 11. The public tag is `v0.3.0mt11`; the Python
