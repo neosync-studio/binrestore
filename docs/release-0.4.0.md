@@ -328,6 +328,12 @@ pass has broader corpus coverage.
 - [x] `smoke --portable`：10/10。
 - [x] notepad `--all --min-size 0`：293 条，默认基线逐字节一致。
 - [x] 压力 DLL 编译门：26 个文件，0 failed。
+- [x] 大样本编译门 `big_o0`：510 个文件，0 failed，252.8s。
+- [x] switch 压力编译门：349 个文件，0 failed，153.5s。
+- [x] `verify_simd_unpack`：3/3，`punpck*` 八个 lane helper 对照 intrinsic
+  1600 组 0 mismatch。
+- [x] `verify_cli_edges`：23/23，覆盖 `funcs -n 0`、负数上限、未映射
+  `xref` 和容器错误文案。
 - [x] 整数差分：15/15 exact，64 rounds/function。
 - [x] 浮点/SSE 采样：5 个函数 × 35 输入，175 组，0 mismatch。
 - [x] 加 `--opt-copy-prop` 的 notepad 输出全部过编译门。
@@ -353,11 +359,11 @@ pass has broader corpus coverage.
 - [x] 截断镜像默认 rc=1 拒载，`--ignore-truncated` 可放行；`--timeout`
   覆盖整个反编译过程，超时函数仍产出可编译的 C。`scripts/verify_limits.py`
   15/15。
-- [x] 记录产物：wheel 140,773 字节，SHA256
-  `5c0769b36df79eecb44edde7c680422894a3b895afaf9059309c91832d21fb53`；
-  sdist 294,156 字节，SHA256
-  `456727fd9e1c51dbb3e99949e5b22a1b30e34ab773033d1d15a74f9366d7ee1c`。
-- [ ] 提交并推送 `main`。
+- [x] 记录产物：wheel 142,645 字节，SHA256
+  `fe3c6760f498400c73c10f42f8b63ab30201ca21eb1813ac791a86ec245a1112`；
+  sdist 300,824 字节，SHA256
+  `b462d4d50f0280bdeaec6310468cd0cbb7294549de4a22c5d4d6b317070dd00e`。
+- [x] 提交并推送 `main`：远端 HEAD `e134bbc`。
 
 `smoke.py --installed` 会先打印子进程实际导入的 `binrestore.__file__`；如果它仍
 指向仓库 `src`，脚本直接拒绝运行，所以这个门不能被误用成自测。
@@ -386,7 +392,8 @@ pass has broader corpus coverage.
 - switch 内联只接受严格单块 case；fall-through、多块 case、嵌套 switch
   仍输出 `goto` / `Switch`。
 - `Switch.default` 仍为空；default 分支由 switch 前的 guard `If` 表达。
-- `sse_case_1` 仍有 36 条未建模指令；175 组采样通过不等于完整 SSE 语义。
+- `sse_case_1` 的未建模指令已降到 0：`punpck*` 八个变体走 lane helper，
+  1600 组对照 0 mismatch。但这只是那八条指令的语义，AVX、x87、MMX 仍未建模。
 - 优化 Pass 只覆盖直线列表中的原子常量/复制，跨块和循环携带值不处理。
 - 生成 C 依赖 GCC/Clang；`__int128` 使 MSVC 不可用。
 - notepad 是当前唯一全量基线，不能代表所有编译器、优化级别和二进制布局。
