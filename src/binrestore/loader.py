@@ -167,8 +167,8 @@ class BadImage(ValueError):
     """Raised when a header is damaged beyond what the fallbacks can repair."""
 
 
-UNSUPPORTED_FORMAT = ("Error: Unsupported file format. binrestore only supports "
-                      "PE, ELF, and Raw binaries.")
+UNSUPPORTED_FORMAT = ("error: unsupported file format; binrestore only supports "
+                      "PE, ELF, and Raw binaries")
 
 
 class UnsupportedFormat(ValueError):

@@ -93,6 +93,9 @@ def cmd_info(args) -> int:
 
 def cmd_funcs(args) -> int:
     """List the discovered functions with address, size and kind."""
+    if args.limit < 0:
+        print("error: --limit must be zero or positive", file=sys.stderr)
+        return 2
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
                    base=_hex(args.base))
     _loader_warnings(d.image)
@@ -103,12 +106,12 @@ def cmd_funcs(args) -> int:
     print(f"{'address':>18}  {'size':>6}  {'insn':>5}  {'kind':<6}  name")
     shown = 0
     for f in fns:
+        if args.limit is not None and shown >= args.limit:
+            break
         if args.min_size and f.size < args.min_size:
             continue
         print(f"0x{f.start:016x}  {f.size:>6}  {len(f.insns):>5}  {f.kind:<6}  {f.name}")
         shown += 1
-        if args.limit and shown >= args.limit:
-            break
     return 0
 
 
@@ -332,6 +335,10 @@ def cmd_xref(args) -> int:
                    base=_hex(args.base))
     d.analyze()
     target = _hex(args.addr)
+    if d.image.section_of(target) is None:
+        print(f"no references at 0x{target:x}: address is not mapped in this "
+              f"image", file=sys.stderr)
+        return 1
     hits = d.xrefs(target)
     want_data = args.data or not d.image.is_executable(target)
     data = d.data_xrefs().get(target, {}) if want_data else {}

@@ -1,11 +1,12 @@
 """
 CLI edge checks.
 
-Two shapes that used to fail silently: disassembling an address that is not
-inside an executable section returned success with no output, and `strings`
-printed read-only blobs at full length, so a 5 KB literal produced a 5 KB
-terminal line. This script pins both behaviors and keeps the short-string path
-unchanged.
+Shapes that used to fail silently: disassembling or cross-referencing an
+address outside the image returned success, `strings` printed read-only blobs
+at full length, a batch limit of zero meant "no limit", and a bad container was
+reported with a capitalised `Error:` while every other message is lower case.
+Each case is pinned here, together with the short-string path that must not
+change.
 """
 
 from __future__ import annotations
@@ -111,6 +112,24 @@ def main() -> int:
                        for row in explain.stdout.splitlines())))
     checks.append(("explain documented",
                    "--explain" in run_cli(["differ", "--help"]).stdout))
+
+    junk = OUT / "junk.bin"
+    junk.write_bytes(b"\x00" * 8)
+    bad = run_cli(["funcs", str(junk)])
+    checks.append(("bad format is an error", bad.returncode == 2))
+    checks.append(("bad format lowercase", bad.stderr.startswith("error: ")))
+
+    none = run_cli(["funcs", dll, "-n", "0"])
+    rows = [line for line in none.stdout.splitlines() if line.startswith("0x")]
+    checks.append(("limit zero lists nothing",
+                   none.returncode == 0 and not rows))
+    neg_limit = run_cli(["funcs", dll, "--limit", "-1"])
+    checks.append(("negative limit rejected", neg_limit.returncode == 2))
+
+    unmapped = run_cli(["xref", dll, "--addr", "0x1"])
+    checks.append(("unmapped xref fails", unmapped.returncode == 1))
+    checks.append(("unmapped xref explains",
+                   "address is not mapped" in unmapped.stderr))
 
     failures = 0
     for label, passed in checks:
