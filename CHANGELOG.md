@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-14
+
+SSE lane coverage. Default C output changes only for functions that use the
+newly modelled instructions. The `notepad` baseline keeps all 292 `.c` files
+byte-identical; only `binrestore_prelude.h` changes.
+
+### Added
+- Lane helpers and lift rules for `pinsrw`, `pmovmskb`, `movmskps`,
+  `movmskpd`, `pcmpeqw`, `pminub`, `pminsw`, `psubusw`, `packuswb`,
+  `andnps` and `cmpunordss`. `movapd` and `movupd` are modelled as full
+  128-bit pass-through, including ABI evidence.
+- `scripts/verify_sse_lanes.py`: 22 checks covering helper-vs-intrinsic
+  bit equality, an assembly fixture that forces all nine lane instructions
+  through the pipeline, and 4956 differential pairs over the five
+  float/SSE stress functions. 22 passed / 0 failed.
+
+### Changed
+- `big_o0` unmodelled instruction count drops from 818 to 472; every SSE
+  lane mnemonic in that corpus is now modelled. Remaining top groups are
+  x87 (`fstp`, `fld`, `fxch`) and integer (`bsr`, `shld`, `shrd`, `tzcnt`,
+  `ud2`).
+- `sse_case_1` was recorded as having 36 unmodelled instructions in the
+  0.4.0 planning note. Re-measurement in 0.5.0 shows `unmodeled=0` and
+  `--strict` rc=0 for all five float/SSE stress functions; the old number
+  was stale.
+
 ## [0.4.1] - 2026-12-13
 
 Defect release for the three issues found during the 0.4.0 acceptance pass.
