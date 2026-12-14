@@ -53,6 +53,7 @@ class DecompiledFunction:
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
     data_refs: List[DataRef] = field(default_factory=list)
     timed_out: bool = False
+    error: str = ""
 
 
 class Decompiler:
@@ -246,6 +247,7 @@ class Decompiler:
                 out.append(DecompiledFunction(
                     fn=fn, cfg=CFG(self.image, self.dis), lifted=None,
                     body=[], code=f"/* decompilation failed: {exc} */",
+                    error=str(exc) or exc.__class__.__name__,
                 ))
             if len(out) >= limit:
                 break

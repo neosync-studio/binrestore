@@ -248,6 +248,16 @@ def cmd_dec(args) -> int:
              "Semantic accuracy may be degraded. Use --strict to abort on "
              "unknown instructions.")
 
+    failed = [r for r in results if getattr(r, "error", "")]
+    if failed:
+        first = failed[0]
+        more = "" if len(failed) == 1 else f" (first: 0x{first.fn.start:x} {first.fn.name})"
+        reasons = sorted({r.error for r in failed})
+        warn(f"{len(failed)} of {len(results)} function(s) could not be "
+             f"decompiled{more}: {reasons[0]}")
+        warn("those files hold a comment, not code; they are not recovered "
+             "functions")
+
     overrun = [r for r in results if getattr(r, "timed_out", False)]
     if overrun:
         names = ", ".join(r.fn.name or f"0x{r.fn.start:x}" for r in overrun[:3])
@@ -301,7 +311,7 @@ def cmd_dec(args) -> int:
                     "file the link fails\n")
             f.write('#include "' + PRELUDE_NAME + '"\n\n')
             raw_order = {shown: raw for raw, shown in d.image.display_globals.items()}
-            for name in sorted(externs, key=lambda n: raw_order.get(n, n)):
+            for name in sorted(set(externs), key=lambda n: raw_order.get(n, n)):
                 f.write(f"uint64_t {name};\n")
         if written != len(results):
             warn(f"wrote {written} file(s) for {len(results)} function(s)")

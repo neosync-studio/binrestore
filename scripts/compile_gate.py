@@ -151,6 +151,13 @@ def main(argv) -> int:
                   % os.path.basename(binary))
         for f in files:
             obj = os.path.join(root, "_obj.o")
+            with open(f, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read(8192)
+            if "decompilation failed:" in text:
+                bad += 1
+                print("  FAIL %s: placeholder, the function itself was not recovered"
+                      % os.path.basename(f))
+                continue
             cmd = cc.split() + flags + ["-I", outdir, "-c", "-o", obj, f]
             p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
             if p.returncode != 0:

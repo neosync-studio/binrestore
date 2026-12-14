@@ -69,6 +69,21 @@ def main() -> int:
     else:
         print("SKIP gate pass-case: %s not built" % LIB.name)
 
+    stub_dir = OUT / "stub_cwd"
+    stub_out = stub_dir / "gate_out" / JUNK.stem
+    stub_out.mkdir(parents=True, exist_ok=True)
+    (stub_out / "gone.c").write_text(
+        '#include "binrestore_prelude.h"\n\n/* decompilation failed: '
+        'function scan truncated after 40 instructions */\n', encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "src")
+    stub = subprocess.run([sys.executable, str(GATE), str(JUNK), "--no-emit",
+                           "--keep"], cwd=str(stub_dir), capture_output=True,
+                          text=True, env=env)
+    check("a placeholder file is not a pass",
+          stub.returncode != 0 and "placeholder" in stub.stdout,
+          (stub.stdout or stub.stderr)[-300:])
+
     print("\nresult: %d checks, %d failure(s)" % (checks, failures))
     return 1 if failures else 0
 
