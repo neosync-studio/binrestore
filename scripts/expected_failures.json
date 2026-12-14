@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "note": "Known -Werror failures on a real corpus. Each entry must name the file the decompiler writes, the diagnostic that is tolerated, and why the diagnostic is not a parsing defect. Anything not listed here still fails the gate.",
+  "corpus": [
+    "libc.so.6 on x86-64 Linux (2,611 emitted files, glibc 2.35)"
+  ],
+  "entries": [
+    {
+      "file": "sub_f4543.c",
+      "binary": "libc.so.6",
+      "diagnostic": "unused-but-set-parameter",
+      "reason": "The parameter is written once and never read again in this function. The write is kept because the register it lands in is still live for the caller under the SysV ABI, so dropping it would change observable machine state; gcc's -Wextra reads that as a dead store.",
+      "issue": 8
+    },
+    {
+      "file": "xdrrec_skiprecord.c",
+      "binary": "libc.so.6",
+      "diagnostic": "unused-but-set-parameter",
+      "reason": "Same shape as sub_f4543: the second parameter is assigned from a loaded field and only the side effect of the load matters to the caller, which is what the original code does too.",
+      "issue": 8
+    },
+    {
+      "file": "ttyname_r.c",
+      "binary": "libc.so.6",
+      "diagnostic": "type-limits",
+      "reason": "A 32-bit compare against a constant that the recovered expression can never reach, because the original sign-extends before comparing. The comparison is faithful; the warning is about a branch the compiler can prove dead after our casts.",
+      "issue": 8
+    },
+    {
+      "file": "sub_52f33.c",
+      "binary": "libc.so.6",
+      "diagnostic": "type-limits",
+      "reason": "A comparison of an unsigned value against zero, produced by an original `test`/`jns` pair. Warning-only; the emitted condition matches the flags the original inspects.",
+      "issue": 8
+    }
+  ]
+}

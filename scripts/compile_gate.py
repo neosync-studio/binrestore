@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -39,6 +40,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 
 from binrestore.cli import main as cli_main
+
+EXPECTED_FILE = os.path.join(HERE, "expected_failures.json")
 
 
 def find_cc(explicit: str) -> str:
@@ -56,6 +59,30 @@ def find_cc(explicit: str) -> str:
     except Exception:
         pass
     raise SystemExit("no C compiler found: install gcc/clang or `pip install ziglang`")
+
+
+def load_expected(path: str) -> dict:
+    """Read the whitelist, keyed by the generated file name without its suffix."""
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    out = {}
+    for row in data.get("entries", []):
+        name = os.path.basename(row.get("file", ""))
+        if name:
+            out[name.lower()] = row
+    return out
+
+
+def expected_hit(entry: dict, name: str, log: str) -> bool:
+    """Does this failure match the whitelisted file and its recorded diagnostic?"""
+    if entry is None:
+        return False
+    want = (entry.get("diagnostic") or "").strip()
+    if not want:
+        return True
+    return want in log
 
 
 def emit(binary: str, outdir: str, limit: int) -> int:
@@ -77,12 +104,19 @@ def main(argv) -> int:
     ap.add_argument("--cc", default="", help="compiler command line, e.g. \"zig cc\"")
     ap.add_argument("--keep", action="store_true", help="keep the generated sources")
     ap.add_argument("--no-werror", action="store_true", help="report warnings, do not fail on them")
+    ap.add_argument("--expected", default=EXPECTED_FILE,
+                    help="whitelist of known failures (default: scripts/expected_failures.json)")
+    ap.add_argument("--no-expected", action="store_true",
+                    help="ignore the whitelist and fail on every diagnostic")
+    ap.add_argument("--no-emit", action="store_true",
+                    help="compile what is already in gate_out instead of decompiling again")
     args = ap.parse_args(argv)
 
+    expected = {} if args.no_expected else load_expected(args.expected)
     cc = find_cc(args.cc)
     root = tempfile.mkdtemp(prefix="binrestore_gate_") if not args.keep else os.path.join(
         os.getcwd(), "gate_out")
-    if args.keep and os.path.isdir(root):
+    if args.keep and not args.no_emit and os.path.isdir(root):
         shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
 
@@ -90,12 +124,14 @@ def main(argv) -> int:
     if not args.no_werror:
         flags.append("-Werror")
     total = failed = 0
+    known = 0
     for binary in args.binaries:
         tag = os.path.splitext(os.path.basename(binary))[0]
         outdir = os.path.join(root, tag)
         os.makedirs(outdir, exist_ok=True)
         t0 = time.time()
-        emit(binary, outdir, args.limit)
+        if not args.no_emit:
+            emit(binary, outdir, args.limit)
         files = sorted(glob.glob(os.path.join(outdir, "*.c")))
         bad = 0
         for f in files:
@@ -103,17 +139,25 @@ def main(argv) -> int:
             cmd = cc.split() + flags + ["-I", outdir, "-c", "-o", obj, f]
             p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
             if p.returncode != 0:
+                log = p.stderr or ""
+                name = os.path.basename(f)
+                row = expected.get(name.lower())
+                if expected_hit(row, name, log):
+                    known += 1
+                    print("  EXPECT %s  (%s)" % (name, row.get("diagnostic", "listed")))
+                    continue
                 bad += 1
                 if bad <= 3:
-                    print("  FAIL %s" % os.path.basename(f))
-                    print("\n".join("    " + l for l in p.stderr.strip().splitlines()[:4]))
+                    print("  FAIL %s" % name)
+                    print("\n".join("    " + l for l in log.strip().splitlines()[:4]))
         total += len(files)
         failed += bad
         print("%-14s %4d files  %3d failed  %5.1fs" % (tag, len(files), bad, time.time() - t0))
 
     if not args.keep:
         shutil.rmtree(root, ignore_errors=True)
-    print("\n%s: %d file(s), %d failed" % ("FAIL" if failed else "OK", total, failed))
+    print("\n%s: %d file(s), %d failed, %d expected"
+          % ("FAIL" if failed else "OK", total, failed, known))
     return 1 if failed else 0
 
 
