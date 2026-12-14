@@ -275,7 +275,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   python scripts/compile_gate.py t64.so t32.so -n 500
   ```
 
-  为走到 0 共修掉十三类真问题，归成五组：
+  为走到 0 共修掉十五类真问题，归成六组：
 
   - 与 C 库重名的符号：定义或导入叫 `sqrt`、`strspn`、`isalnum` 会和编译器内建冲突，
     `strspn(a, b, c)` 这种多传一个寄存器参数的调用直接编译失败；统一改名为 `imp_*`，真名留在
@@ -286,7 +286,16 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
     全部符号逐个声明成 `unsigned long long NAME()`，gcc 判成内建的那些留下来（归一化后 512
     个）；同一轮还让调用 `setjmp` 的函数把局部变量声明成 `volatile`，这正是 `-Wclobbered`
     要的存储类。两件事由 `scripts/verify_compile_names.py` 盯着。
-  - 局部变量零初始化：原来存在未初始化读取的 UB。
+  - 局部变量零初始化：原来存在未初始化读取的 UB。调用 `setjmp` 的函数还差另一半：
+    在调用之后写、在 `longjmp` 跳回来之后读的局部变量正是 `-Wclobbered` 报的那种，
+    `volatile` 才是让「重新从内存读」成真的存储类。`/bin/ls` 里只有 `sub_de60` 一个文件
+    挂在这上面。
+  - 悬空标志与布局：`sub rcx, rdx; jle L; add eax, 10; jmp M; L: jns M` 是两路比较的
+    正常输出。`jns` 读的是 `sub` 设的符号位，而 `L` 上面那一支以 `jmp` 结尾，`L` 根本不是
+    它的 fallthrough——以前只按地址相邻就当作 fallthrough，于是不还原比较状态，`jns` 变成
+    被丢掉的分支。`a == b` 时反编译结果返回 101，而二进制返回 1。现在 fallthrough 看终结
+    指令，带过来的比较也保留自己的宽度，不再沿用它前一个块留下的宽度。这是
+    `msvcrt.dll --all` 里最后三条未建模指令。
   - 一个槽位一个宽度：分析按指令宽度读寄存器，同一槽位会以 `uint32_t` 和 `uint64_t` 同时
     出现。现在局部变量按最宽的那次使用声明，而不是第一次：64 位比较撞上 32 位声明会变成
     「恒假」，`uint32_t v; v << 32` 在 C 里是 UB 也不是机器算出的值（操作数加宽）。
