@@ -162,6 +162,11 @@ class LiftedFunction:
     stack_note: str = ""
 
 
+def sar_mask(width: int) -> int:
+    """Bits the hardware masks a shift count with: 5, or 6 for 64-bit operands."""
+    return 0x3F if width == 64 else 0x1F
+
+
 class Lifter:
     def __init__(self, image: Image, dis: Disassembler, bits: int = 64,
                  strict: bool = False, abi: str = "auto",
@@ -1337,6 +1342,21 @@ class Lifter:
                                  site=insn.addr, indirect=indirect,
                                  target_expr=target_expr)))
 
+    @staticmethod
+    def _shift(m: str, dst: Expr, count: Expr, width: int) -> Expr:
+        """
+        Expression for one shift instruction.
+
+        `sar` shifts the sign bit in, and every value here is typed `uint64_t`,
+        so `x >> n` would shift zero in and lose the sign: signed division by a
+        constant is a `sar` of the sign mask away from being right, which is how
+        `/ 7` came out two low. The width-specific helper does the sign
+        extension without giving the expression a signed C type.
+        """
+        if m == "sar":
+            return Call(target=f"__sar{width}", args=[dst, count], width=width)
+        return Binary(Lifter.BIN_MAP[m], dst, count, width)
+
     BIN_MAP = {
         "add": "+", "sub": "-", "imul": "*", "mul": "*",
         "and": "&", "or": "|", "xor": "^",
@@ -1602,8 +1622,8 @@ class Lifter:
             w = ops[0].width or width or 64
             dst = self._read_operand(ops[0], insn)
             count = self._read_operand(ops[1], insn)
-            masked = self._simplify(Binary("&", count, Const(w - 1, 64), 64))
-            nv = self._simplify(Binary(self.BIN_MAP[m], dst, masked, w))
+            masked = self._simplify(Binary("&", count, Const(sar_mask(w), 64), 64))
+            nv = self._simplify(self._shift(m, dst, masked, w))
             self._track_carry(m, dst, masked, nv, w)
             return self._write_operand(ops[0], nv, insn)
 
@@ -1618,7 +1638,7 @@ class Lifter:
                           width=width)
                 pre.append(Assign(dst=pin, src=self._simplify(dst)))
                 dst = pin
-            val = Binary(self.BIN_MAP[m], dst, src, width)
+            val = self._shift(m, dst, src, width)
             nv = self._simplify(val)
             self._track_carry(m, dst, src, nv, width)
             pre.extend(self._write_operand(ops[0], nv, insn))

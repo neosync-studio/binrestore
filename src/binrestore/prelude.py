@@ -936,9 +936,9 @@ static inline uint8_t __mulhi_u8(uint8_t a, uint8_t b)
     return (uint8_t)(((uint16_t)a * (uint16_t)b) >> 8);
 }
 
-static inline int8_t __mulhi_s8(int8_t a, int8_t b)
+static inline uint8_t __mulhi_s8(int8_t a, int8_t b)
 {
-    return (int8_t)(((int16_t)a * (int16_t)b) >> 8);
+    return (uint8_t)(((int16_t)a * (int16_t)b) >> 8);
 }
 
 static inline uint16_t __mulhi_u16(uint16_t a, uint16_t b)
@@ -946,9 +946,9 @@ static inline uint16_t __mulhi_u16(uint16_t a, uint16_t b)
     return (uint16_t)(((uint32_t)a * (uint32_t)b) >> 16);
 }
 
-static inline int16_t __mulhi_s16(int16_t a, int16_t b)
+static inline uint16_t __mulhi_s16(int16_t a, int16_t b)
 {
-    return (int16_t)(((int32_t)a * (int32_t)b) >> 16);
+    return (uint16_t)(((int32_t)a * (int32_t)b) >> 16);
 }
 
 static inline uint32_t __mulhi_u32(uint32_t a, uint32_t b)
@@ -956,9 +956,9 @@ static inline uint32_t __mulhi_u32(uint32_t a, uint32_t b)
     return (uint32_t)(((uint64_t)a * (uint64_t)b) >> 32);
 }
 
-static inline int32_t __mulhi_s32(int32_t a, int32_t b)
+static inline uint32_t __mulhi_s32(int32_t a, int32_t b)
 {
-    return (int32_t)(((int64_t)a * (int64_t)b) >> 32);
+    return (uint32_t)(((int64_t)a * (int64_t)b) >> 32);
 }
 
 static inline uint64_t __mulhi_u64(uint64_t a, uint64_t b)
@@ -966,10 +966,39 @@ static inline uint64_t __mulhi_u64(uint64_t a, uint64_t b)
     return (uint64_t)(((br_u128)a * (br_u128)b) >> 64);
 }
 
-static inline int64_t __mulhi_s64(int64_t a, int64_t b)
+static inline uint64_t __mulhi_s64(int64_t a, int64_t b)
 {
     __int128 p = (__int128)a * (__int128)b;
-    return (int64_t)(p >> 64);
+    return (uint64_t)(p >> 64);
+}
+
+/* ------------------------------------------------------------------ *
+ * 3.y  arithmetic shift right
+ *
+ * `sar` is not `>>` on a value the lifter types `uint64_t`: the instruction
+ * shifts in the sign bit and the C operator shifts in zero. One helper per
+ * width keeps the result unsigned, so nothing downstream sees a signed type;
+ * the count is the raw register value because the caller has already applied
+ * the hardware mask.
+ * ------------------------------------------------------------------ */
+static inline uint64_t __sar8(uint64_t v, uint64_t n)
+{
+    return (uint64_t)(int64_t)((int8_t)v >> (n & 0x1fu));
+}
+
+static inline uint64_t __sar16(uint64_t v, uint64_t n)
+{
+    return (uint64_t)(int64_t)((int16_t)v >> (n & 0x1fu));
+}
+
+static inline uint64_t __sar32(uint64_t v, uint64_t n)
+{
+    return (uint64_t)(int64_t)((int32_t)v >> (n & 0x1fu));
+}
+
+static inline uint64_t __sar64(uint64_t v, uint64_t n)
+{
+    return (uint64_t)((int64_t)v >> (n & 0x3fu));
 }
 
 /* no `#pragma GCC diagnostic pop` on purpose: the diagnostics silenced at the
@@ -1025,7 +1054,7 @@ static inline int br_x87_unordered(long double a, long double b)
 
 HELPER_NAMES = frozenset(
     name for name in __import__("re").findall(
-        r"__v_[a-z0-9]+|__mulhi_[su][0-9]+|br_[a-z0-9_]+", PRELUDE)
+        r"__v_[a-z0-9]+|__mulhi_[su][0-9]+|__sar[0-9]+|br_[a-z0-9_]+", PRELUDE)
 )
 
 
