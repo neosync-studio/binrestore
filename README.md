@@ -441,7 +441,7 @@ zig cc -target x86-linux-musl   -O1 -shared -fPIC t.c -o t32.so
 python scripts/compile_gate.py t64.so t32.so -n 500
 ```
 
-Reaching zero found thirteen real defects. They fall into five groups:
+Reaching zero found fifteen real defects. They fall into six groups:
 
 - names the C library owns. A definition or import called `sqrt`, `strspn`
   or `isalnum` clashes with the compiler's builtin, and `strspn(a, b, c)` — which
@@ -460,6 +460,19 @@ Reaching zero found thirteen real defects. They fall into five groups:
   asking for. `scripts/verify_compile_names.py` pins both.
 - uninitialised locals. `uint64_t v5;` read on a path the analysis could not
   prove dead was a warning and undefined behaviour at once; locals start at zero.
+  A function that calls `setjmp` needed the other half of the same story: a local
+  written after the call and read after the `longjmp` back into it is what
+  `-Wclobbered` reports, and `volatile` is the storage class that makes the
+  reload real. `sub_de60` in `/bin/ls` was the only file failing on it.
+- pending flags and layout. `sub rcx, rdx; jle L; add eax, 10; jmp M; L: jns M`
+  is ordinary output for a two-way comparison. The `jns` reads the flags the
+  `sub` set, but the arm above `L` ends in `jmp`, so `L` is not its fallthrough
+  — and layout adjacency used to be enough to skip restoring the comparison,
+  which left the `jns` as a dropped branch. For `a == b` the lifted code
+  returned 101 where the binary returns 1. Fallthrough is decided by the
+  terminator now, and the carried comparison keeps its width instead of
+  inheriting the previous block's. This was the last three unmodeled
+  instructions in `msvcrt.dll --all`.
 - one width per slot. The analysis reads a register at whatever width the
   instruction asked for, so the same slot shows up as `uint32_t` and `uint64_t`
   in one function. A local is now declared at its widest use, not its first:
