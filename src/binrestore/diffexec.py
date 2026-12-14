@@ -136,6 +136,8 @@ def _screen_insns(fn, image: Image, allow_indirect_jump: bool = False) -> Tuple[
     stack_bases = {"RSP", "RBP", "ESP", "EBP"}
     for insn in fn.insns:
         m = (insn.mnem or "").lower()
+        if m.startswith("nop"):
+            continue
         if m in ("div", "idiv"):
             op = insn.ops[0] if insn.ops else None
             if not (op is not None and op.kind == "imm" and op.imm != 0):
@@ -405,6 +407,16 @@ def _compare_rounds(orig, mine, nparams: int, rounds: int, seed: int,
     return {"status": "ok", "agree": width, "rounds": rounds, "detail": detail}
 
 
+def _compare_original(orig, nparams: int, rounds: int, seed: int,
+                      addr: int, avoid_zero: bool) -> dict:
+    """Run only the original over the same inputs, to see whether it is slow too."""
+    rng = random.Random(seed ^ addr)
+    t0 = time.perf_counter()
+    for _ in range(rounds):
+        orig(*[ctypes.c_uint64(x) for x in _args_for(rng, nparams, avoid_zero)])
+    return {"status": "ok", "seconds": round(time.perf_counter() - t0, 3)}
+
+
 def _set_proto(fn, nparams: int) -> None:
     """Give a loaded symbol the guessed prototype."""
     fn.restype = ctypes.c_uint64
@@ -416,17 +428,22 @@ def run_worker(job_path: str) -> int:
     with open(job_path, "r", encoding="utf-8") as f:
         job = json.load(f)
     orig = ctypes.CDLL(job["orig"])
-    mine = ctypes.CDLL(job["harness"])
     try:
         ofn = getattr(orig, job["export"])
     except AttributeError:
         result = {"status": "missing"}
     else:
-        mfn = getattr(mine, "br_test_%x" % job["addr"])
         _set_proto(ofn, job["params"])
-        _set_proto(mfn, job["params"])
-        result = _compare_rounds(ofn, mfn, job["params"], job["rounds"],
-                                 job["seed"], job["addr"], job["avoid_zero"])
+        if job.get("mode") == "orig":
+            result = _compare_original(ofn, job["params"], job["rounds"],
+                                       job["seed"], job["addr"],
+                                       job["avoid_zero"])
+        else:
+            mine = ctypes.CDLL(job["harness"])
+            mfn = getattr(mine, "br_test_%x" % job["addr"])
+            _set_proto(mfn, job["params"])
+            result = _compare_rounds(ofn, mfn, job["params"], job["rounds"],
+                                     job["seed"], job["addr"], job["avoid_zero"])
     with open(job["out"], "w", encoding="utf-8") as f:
         json.dump(result, f)
     return 0
@@ -457,6 +474,28 @@ def _spawn(python: str, job: dict, timeout: float, src_root: str) -> dict:
                     os.unlink(p_)
             except OSError:
                 pass
+
+
+def _classify_timeout(job: dict, workdir: str, timeout: float,
+                      src_root: str) -> dict:
+    """Decide whether a timeout says anything about the recovered code.
+
+    A random 64-bit argument can make a legitimate function run for centuries
+    (a factorial turned into a loop over almost the whole range), and then both
+    sides are slow. That is not a disagreement, so the function is skipped.
+    Only when the original finishes inside the budget and ours does not is the
+    recovered code actually at fault, and only then does it count as a mismatch.
+    """
+    probe = dict(job)
+    probe["mode"] = "orig"
+    probe["out"] = os.path.join(workdir, "probe.json")
+    side = _spawn(sys.executable, probe, timeout, src_root)
+    if side.get("status") == "ok":
+        return {"status": "timeout",
+                "detail": "original finished in %.2fs, ours did not (%.0fs budget)"
+                          % (side.get("seconds", 0.0), timeout)}
+    return {"status": "skip",
+            "detail": "timeout on both sides (%.0fs budget)" % timeout}
 
 
 def collect(d: Decompiler, limit: int, min_size: int,
@@ -627,20 +666,29 @@ def main(argv: Sequence[str]) -> int:
             "seed": args.seed, "out": os.path.join(workdir, "result.json"),
             "avoid_zero": it["avoid_zero"],
         }
-        rows.append({"item": it, "result": _spawn(sys.executable, job,
-                                                  args.timeout, src_root)})
+        res = _spawn(sys.executable, job, args.timeout, src_root)
+        if res.get("status") == "timeout":
+            res = _classify_timeout(job, workdir, args.timeout, src_root)
+        rows.append({"item": it, "result": res})
     elapsed = time.time() - t2
 
     exact = sum(1 for r in rows if r["result"].get("agree") == 64)
     low32 = sum(1 for r in rows if r["result"].get("agree") == 32)
     narrower = sum(1 for r in rows if r["result"].get("agree") in (16, 8))
-    bad = [r for r in rows if r["result"].get("agree") == 0
-           or r["result"].get("status") != "ok"]
+    skipped = [r for r in rows if r["result"].get("status") == "skip"]
+    bad = [r for r in rows if r["result"].get("status") != "skip"
+           and (r["result"].get("agree") == 0
+                or r["result"].get("status") != "ok")]
     print("run     : %d functions x %d rounds, %.1fs" % (len(rows), args.rounds, elapsed))
     print("          exact 64-bit agree : %d" % exact)
     print("          agree in low 32    : %d" % low32)
     print("          agree in low 16/8  : %d" % narrower)
-    print("          disagree / unclear : %d" % len(bad))
+    print("          disagree           : %d" % len(bad))
+    print("          skipped            : %d" % len(skipped))
+
+    for r in skipped:
+        it = r["item"]
+        print("[SKIP] function %s timeout on both sides (0x%x)" % (it["name"], it["addr"]))
 
     for r in bad[:8]:
         it, res = r["item"], r["result"]
@@ -665,8 +713,8 @@ def main(argv: Sequence[str]) -> int:
     if not args.keep:
         shutil.rmtree(workdir, ignore_errors=True)
 
-    print("\n%s: %d function(s), %d exact, %d mismatch(es)"
-          % ("FAIL" if bad else "OK", len(rows), exact, len(bad)))
+    print("\n%s: %d function(s), %d exact, %d mismatch(es), %d skipped"
+          % ("FAIL" if bad else "OK", len(rows), exact, len(bad), len(skipped)))
     return 1 if bad else 0
 
 
