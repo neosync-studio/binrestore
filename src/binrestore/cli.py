@@ -588,6 +588,11 @@ def main(argv: List[str] | None = None) -> int:
         return 2
     except KeyboardInterrupt:
         return 130
+    except MemoryError:
+        print("error: MemoryError: out of memory during decompilation. "
+              "Try reducing --max-funcs or processing smaller files.",
+              file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
         if os.environ.get("BINRESTORE_DEBUG"):
