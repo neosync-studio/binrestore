@@ -316,9 +316,9 @@ msvcrt 这一列最能说明问题：1652 个函数、138633 行输出，只剩 
 
 这张表整体只覆盖 PE。同一条命令打在 glibc 的 ELF 上不是零，而且「仅注释兜底」这一列
 根本看不到它：lifter 没有模型的指令输出成 `// [WARN] Unmodeled instruction:`，
-数字打到 stderr。`binrestore dec /bin/ls --all` 报 `113 unmodeled instructions found`，
-落在 176 个函数里的 4 个：108 条 x87，其余是 `jo`/`jno`/`hlt`；`/bin/cat --all` 是 59 个
-函数里 1 条。那个 0 该读作「两个 PE 模块的整数与 SSE 子集」，不是 ELF 的覆盖率声明。
+数字打到 stderr。`binrestore dec /bin/ls --all` 报 `108 unmodeled instructions found`，
+落在 176 个函数里的 2 个，全是 x87；`/bin/cat --all` 的 59 个函数里一条都不剩。
+那个 0 该读作「两个 PE 模块的整数与 SSE 子集」，不是 ELF 的覆盖率声明。
 
 `goto` 这一列是上一条的代价：结构器证明不了形状的边，一律写成显式跳转，
 因为悄悄丢边能换来更短更漂亮但算错的代码。能控制的是跳转周围的噪音：
@@ -436,10 +436,11 @@ skipped :
 - 跳转表 `switch` 里表基址无法证明的情况、SEH / C++ 异常表、TLS 回调。
 - 节头被剥掉的 ELF 没有符号名：`PT_LOAD` 兜底保得住地址，保不住名字。
 - 把真实的 glibc ELF 反得像 PE 那样干净。上面那个 0 条注释是 Windows 的结果：
-  `/bin/ls --all` 在 176 个函数里的 4 个留下 113 条未建模指令 —— 108 条 x87
-  （`fld`/`fstp`/`fxch`/`fild`/`fistp`/`fadd`/`fmul`/`fsubr`/`fdivp`/`fmulp`/`fdivrp`/
-  `fcomi`/`fcompi`/`fucomi`/`fucompi`），加上 `jo`、`jno` 和一条 `hlt`；`/bin/cat --all`
-  是 59 个函数里 1 条。`--strict` 会把其中任何一条变成拒载，所以它不是默认。
+  `/bin/ls --all` 在 176 个函数里的 2 个留下 108 条未建模指令，全部是 x87
+  （`fstp`/`fld`/`fxch`/`fild`/`fistp`/`fadd`/`fmul`/`fsubr`/`fdivp`/`fmulp`/`fdivrp`/
+  `fcomi`/`fcompi`/`fucomi`/`fucompi`）。整数部分已经补完：乘后的 `jo`/`jno` 和 `hlt`
+  现在都能建模，`/bin/cat --all` 的 59 个函数一条不剩。`--strict` 会把剩下的任何一条
+  变成拒载，所以它不是默认。
 - 加壳、OLLVM 混淆、VMProtect 虚拟化 —— 得先脱壳。
 - ARM64 语义（目前只有基础反汇编）。
 - MSVC 编不了生成的 C：寄存器桶用的是 `unsigned __int128`，MSVC 没有这个类型；请用

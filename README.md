@@ -504,9 +504,9 @@ the same run produced 280 comments, almost all of them SSE.
 That whole table is PE. The same command on a glibc ELF binary is not zero, and
 the `// asm:` column does not show it: an instruction the lifter has no model for
 prints as `// [WARN] Unmodeled instruction:` and is tallied on stderr instead.
-`binrestore dec /bin/ls --all` reports `113 unmodeled instructions found` across
-4 of 176 functions — 108 x87, the rest `jo`/`jno`/`hlt` — and `/bin/cat --all`
-reports 1 across 59. Read the zero column as "the integer and SSE subset of two
+`binrestore dec /bin/ls --all` reports `108 unmodeled instructions found` across
+2 of 176 functions, all of them x87, and `/bin/cat --all` reports none across 59.
+Read the zero column as "the integer and SSE subset of two
 PE modules", not as a coverage claim for ELF.
 
 The `goto` column is the honest cost of that last point. Every edge the
@@ -653,12 +653,13 @@ checked properly, which is more than a compile gate ever says.
 - Recover ELF symbol names when the section headers were stripped; the
   `PT_LOAD` fallback keeps the code addressable but not the names.
 - Cover a real glibc ELF binary as cleanly as a PE one. The zero-comment column
-  above is a Windows result. `/bin/ls --all` leaves 113 unmodeled instructions
-  across 4 of 176 functions — 108 of them x87 (`fld`/`fstp`/`fxch`/`fild`/
+  above is a Windows result. `/bin/ls --all` leaves 108 unmodeled instructions
+  across 2 of 176 functions, every one of them x87 (`fstp`/`fld`/`fxch`/`fild`/
   `fistp`/`fadd`/`fmul`/`fsubr`/`fdivp`/`fmulp`/`fdivrp`/`fcomi`/`fcompi`/
-  `fucomi`/`fucompi`), plus `jo`, `jno` and one `hlt`. `/bin/cat --all` leaves 1
-  across 59. `--strict` turns any of them into a refusal, which is why it is not
-  the default.
+  `fucomi`/`fucompi`). The integer gaps in that binary are closed: `jo`/`jno`
+  after a multiply and `hlt` lift now, and `/bin/cat --all` leaves nothing
+  across 59 functions. `--strict` still turns any remaining gap into a refusal,
+  which is why it is not the default.
 - See through packers, OLLVM obfuscation or VMProtect virtualisation — unpack first.
 - Full ARM64 semantics (ARM64 currently gets basic disassembly only).
 - MSVC cannot build the output: the register bucket is `unsigned __int128`.

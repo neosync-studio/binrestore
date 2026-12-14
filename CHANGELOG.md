@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF
+  for `imul` now come from the high half of the product, compared against the
+  sign extension of the truncated result (`imul r64, r/m64`, the one-operand
+  `imul r/m64` form and the three-operand form all set them). When the
+  destination is a materialised register the lifter now copies it into a
+  `pre_*` temporary first, so the predicate cannot end up multiplying the
+  product a second time; flags also survive the non-flag-writing instructions
+  (`mov` and friends) that used to shield the branch from the multiply.
+- `hlt` printed as `// [WARN] Unmodeled instruction: hlt`. It is a trap, so it
+  now lifts to `br_fastfail(0xd)` and terminates the function body.
+- `scripts/verify_unmodeled.py` pins both: six assembly fixtures are lifted
+  under `--strict`, compiled with `-Werror`, and the multiply ones are executed
+  against the original code over 669 edge and random inputs each.
+
 ### Documentation
 - The `notepad` counts in the 0.5.1 entries mixed two different numbers. 298 is
   what discovery finds on `notepad.exe` with `--min-size 0`, including thunks and
@@ -15,9 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `binrestore_prelude.h`. The entries now say which one they mean.
 - The "0 lines kept only as comments" column in `README.md` is a PE result. The
   same command on a glibc ELF binary leaves instructions the lifter has no model
-  for: `/bin/ls --all` reports 113 across 4 of 176 functions, 108 of them x87,
-  and `/bin/cat --all` reports 1 across 59. Both READMEs now say so, next to the
-  table and in the limits list.
+  for: `/bin/ls --all` reports 108 across 2 of 176 functions, all of them x87,
+  and `/bin/cat --all` reports none across 59. Both READMEs now say so, next to
+  the table and in the limits list.
 
 ## [0.5.2] - 2026-12-14
 
