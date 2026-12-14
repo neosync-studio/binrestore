@@ -128,6 +128,20 @@ def c_name(name: str) -> str:
     return name
 
 
+SETJMP_CALL = re.compile(r"[A-Za-z0-9_]*setjmp\s*\(")
+
+
+def _calls_setjmp(lines: Sequence[str]) -> bool:
+    """True when the rendered body calls a `returns_twice` function.
+
+    The name is not always plain `setjmp`: the PE side routes the call through
+    the prelude (`intrinsic_setjmp`), and `x_`-prefixed symbols appear once the
+    name is reserved. Anything whose identifier ends in `setjmp` counts, which
+    covers every one of those spellings.
+    """
+    return any(SETJMP_CALL.search(line) for line in lines)
+
+
 def is_library(name: str) -> bool:
     """True for names the prelude defines or the compiler provides."""
     return (name in LIBRARY_NAMES or name.startswith("__builtin_")
@@ -710,8 +724,17 @@ class Emitter:
                     if not getattr(node, "indirect", "") and not is_library(node.target):
                         self.used_funcs.add(node.target)
 
-    def declare_locals(self, stmts: List[Stmt]) -> List[str]:
-        """Declare the locals the body uses."""
+    def declare_locals(self, stmts: List[Stmt],
+                       volatile: bool = False) -> List[str]:
+        """Declare the locals the body uses.
+
+        `volatile` is set when the body calls `setjmp`: a local that is written
+        after the call and read after a `longjmp` back into it is exactly what
+        `-Wclobbered` reports, and the storage class is the honest answer -- the
+        value really can be reloaded from memory instead of a register. Without
+        it `sub_de60` from `/bin/ls` fails the `-Werror` gate on a warning about
+        the shape of the original program, not about the lift.
+        """
         self.note_refs(stmts)
 
         def sort_key(v: Var):
@@ -748,7 +771,9 @@ class Emitter:
             name = self.var_name(v)
             if name in params:
                 continue
-            decls.append(f"    {type_of(self.var_width.get(key, v.width))} {name} = 0;")
+            storage = "volatile " if volatile else ""
+            decls.append(f"    {storage}{type_of(self.var_width.get(key, v.width))} "
+                         f"{name} = 0;")
         return decls
 
     def extern_decls(self) -> List[str]:
@@ -806,7 +831,7 @@ class Emitter:
             lines.extend(externs)
             lines.append("")
         lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params, param_widths, param_fp)} {{")
-        decls = self.declare_locals(body)
+        decls = self.declare_locals(body, volatile=_calls_setjmp(stmt_lines))
         if decls:
             lines.extend(decls)
             lines.append("")

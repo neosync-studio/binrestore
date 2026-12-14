@@ -87,7 +87,96 @@ for goto if inline int long register restrict return short signed sizeof
 static struct switch typedef union unsigned void volatile while
 """.split())
 
-RESERVED_NAMES = C_KEYWORDS | frozenset("""
+GCC_BUILTIN_NAMES = frozenset("""
+Exit abort abs acos acosf acosh
+acoshf acoshl acosl aligned_alloc alloca asin
+asinf asinh asinhf asinhl asinl atan
+atan2 atan2f atan2l atanf atanh atanhf
+atanhl atanl bcmp bcopy builtin_constant_p builtin_object_size
+bzero cabs cabsf cabsl cacos cacosf
+cacosh cacoshf cacoshl cacosl calloc carg
+cargf cargl casin casinf casinh casinhf
+casinhl casinl catan catanf catanh catanhf
+catanhl catanl cbrt cbrtf cbrtl ccos
+ccosf ccosh ccoshf ccoshl ccosl ceil
+ceilf ceilf128 ceilf32 ceilf32x ceilf64 ceilf64x
+ceill cexp cexpf cexpl cimag cimagf
+cimagl clog clog10 clog10f clog10l clogf
+clogl conj conjf conjl copysign copysignf
+copysignf128 copysignf32 copysignf32x copysignf64 copysignf64x copysignl
+cos cosf cosh coshf coshl cosl
+cpow cpowf cpowl cproj cprojf cprojl
+creal crealf creall csin csinf csinh
+csinhf csinhl csinl csqrt csqrtf csqrtl
+ctan ctanf ctanh ctanhf ctanhl ctanl
+cyg_profile_func_enter cyg_profile_func_exit dcgettext dgettext drem dremf
+dreml erf erfc erfcf erfcl erff
+erfl execl execle execlp execv execve
+execvp exit exp exp10 exp10f exp10l
+exp2 exp2f exp2l expf expl expm1
+expm1f expm1l fabs fabsf fabsf128 fabsf32
+fabsf32x fabsf64 fabsf64x fabsl fdim fdimf
+fdiml feclearexcept fegetenv fegetexceptflag fegetround feholdexcept
+feraiseexcept fesetenv fesetexceptflag fesetround fetestexcept feupdateenv
+ffs ffsl ffsll finite finitef finitel
+floor floorf floorf128 floorf32 floorf32x floorf64
+floorf64x floorl fma fmaf fmaf128 fmaf32
+fmaf32x fmaf64 fmaf64x fmal fmax fmaxf
+fmaxf128 fmaxf32 fmaxf32x fmaxf64 fmaxf64x fmaxl
+fmin fminf fminf128 fminf32 fminf32x fminf64
+fminf64x fminl fmod fmodf fmodl fork
+fprintf fprintf_chk fputc fputc_unlocked fputs fputs_unlocked
+free frexp frexpf frexpl fscanf fwrite
+fwrite_unlocked gamma gammaf gammal gettext hypot
+hypotf hypotl ilogb ilogbf ilogbl imaxabs
+index isalnum isalpha isascii isblank iscntrl
+isdigit isgraph isinf isinff isinfl islower
+isnan isnanf isnanl isprint ispunct isspace
+isupper iswalnum iswalpha iswblank iswcntrl iswdigit
+iswgraph iswlower iswprint iswpunct iswspace iswupper
+iswxdigit isxdigit j0 j0f j0l j1
+j1f j1l jn jnf jnl labs
+ldexp ldexpf ldexpl lgamma lgamma_r lgammaf
+lgammaf_r lgammal lgammal_r llabs llrint llrintf
+llrintl llround llroundf llroundl log log10
+log10f log10l log1p log1pf log1pl log2
+log2f log2l logb logbf logbl logf
+logl lrint lrintf lrintl lround lroundf
+lroundl malloc memchr memcmp memcpy memcpy_chk
+memmove memmove_chk mempcpy mempcpy_chk memset memset_chk
+modf modff modfl nan nanf nanf128
+nanf32 nanf32x nanf64 nanf64x nanl nearbyint
+nearbyintf nearbyintf128 nearbyintf32 nearbyintf32x nearbyintf64 nearbyintf64x
+nearbyintl nextafter nextafterf nextafterl nexttoward nexttowardf
+nexttowardl posix_memalign pow pow10 pow10f pow10l
+powf powl printf printf_chk putc putc_unlocked
+putchar putchar_unlocked puts realloc remainder remainderf
+remainderl remquo remquof remquol rindex rint
+rintf rintf128 rintf32 rintf32x rintf64 rintf64x
+rintl round roundeven roundevenf roundevenf128 roundevenf32
+roundevenf32x roundevenf64 roundevenf64x roundevenl roundf roundf128
+roundf32 roundf32x roundf64 roundf64x roundl scalb
+scalbf scalbl scalbln scalblnf scalblnl scalbn
+scalbnf scalbnl scanf significand significandf significandl
+sin sincos sincosf sincosl sinf sinh
+sinhf sinhl sinl snprintf snprintf_chk sprintf
+sprintf_chk sqrt sqrtf sqrtf128 sqrtf32 sqrtf32x
+sqrtf64 sqrtf64x sqrtl sscanf stpcpy stpcpy_chk
+stpncpy stpncpy_chk strcasecmp strcat strcat_chk strchr
+strcmp strcpy strcpy_chk strcspn strdup strfmon
+strftime strlen strncasecmp strncat strncat_chk strncmp
+strncpy strncpy_chk strndup strnlen strpbrk strrchr
+strspn strstr tan tanf tanh tanhf
+tanhl tanl tgamma tgammaf tgammal toascii
+tolower toupper towlower towupper trunc truncf
+truncf128 truncf32 truncf32x truncf64 truncf64x truncl
+vfprintf vfprintf_chk vfscanf vprintf vprintf_chk vscanf
+vsnprintf vsnprintf_chk vsprintf vsprintf_chk vsscanf y0
+y0f y0l y1 y1f y1l yn
+ynf ynl
+""".split())
+
+RESERVED_NAMES = C_KEYWORDS | GCC_BUILTIN_NAMES | frozenset("""
 main printf scanf sprintf fprintf exit abort malloc free calloc realloc
 memcpy memset memmove memcmp strlen strcmp strcpy strncpy abs labs sqrt fabs
 terminate throw new delete this class namespace template operator friend
