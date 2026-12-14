@@ -58,9 +58,10 @@ class DecompiledFunction:
 class Decompiler:
     def __init__(self, path: str, mode: str = "auto", base: int = 0x1000,
                  bits: int = 64, arch: str = "x64", max_funcs: int = 4000,
-                 abi: str = "auto", lang: str = "c"):
+                 abi: str = "auto", lang: str = "c", strict_pe: bool = False):
         """Load the image and build the disassembler and function finder."""
-        self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch)
+        self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch,
+                                 strict_pe=strict_pe)
         self.image.display_globals = self._build_display_globals()
         self.dis = Disassembler(self.image)
         self.finder = FunctionFinder(self.image, self.dis)

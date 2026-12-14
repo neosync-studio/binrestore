@@ -407,6 +407,15 @@ def _run_loader_cases(tmpdir: str) -> tuple[int, int]:
         note("unusable NT header mapped flat",
              img.loader == "pe-flat" and img.sections and img.sections[0].executable,
              f"{img.loader} {img.warnings[:2]}")
+        from .loader import StrictRejection
+        try:
+            load(path, strict_pe=True)
+        except StrictRejection as exc:
+            strict = "unusable" in str(exc) and "--strict-pe" in str(exc)
+        else:
+            strict = False
+        note("strict refusal on the same file", strict,
+             "StrictRejection naming the reason and the flag")
     except Exception as exc:
         print(f"  FAIL PE hardening: {type(exc).__name__}: {exc}")
         fail += 1

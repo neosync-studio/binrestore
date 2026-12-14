@@ -167,6 +167,10 @@ class BadImage(ValueError):
     """Raised when a header is damaged beyond what the fallbacks can repair."""
 
 
+class StrictRejection(ValueError):
+    """Raised when --strict-pe refuses a damaged header instead of salvaging it."""
+
+
 UNSUPPORTED_FORMAT = ("error: unsupported file format; binrestore only supports "
                       "PE, ELF, and Raw binaries")
 
@@ -484,13 +488,20 @@ def _load_pe_flat(path: str, blob: bytes, reason: str) -> Image:
                  loader="pe-flat")
 
 
-def _load_pe(path: str) -> Image:
+def _load_pe(path: str, strict: bool = False) -> Image:
     """Parse a PE image: sections, imports, exports and base relocations."""
     with open(path, "rb") as f:
         blob = f.read()
     try:
         info = _pe_header(blob)
     except BadImage as exc:
+        if strict:
+            raise StrictRejection(
+                f"{os.path.basename(path)} has an MZ signature but its PE headers "
+                f"are unusable ({exc}). --strict-pe refuses to map it as a flat "
+                f"image, because the recovered code would be mostly zero fill. "
+                f"Drop the flag to load the whole file as one blob at 0x400000"
+            ) from None
         return _load_pe_flat(path, blob, str(exc))
     warnings: List[str] = []
     try:
@@ -868,7 +879,7 @@ def _require_x64(image: Image) -> Image:
 
 
 def load(path: str, mode: str = "auto", base: int = 0x1000,
-         bits: int = 64, arch: str = "x64") -> Image:
+         bits: int = 64, arch: str = "x64", strict_pe: bool = False) -> Image:
     """mode: auto / pe / elf / raw"""
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
@@ -876,7 +887,7 @@ def load(path: str, mode: str = "auto", base: int = 0x1000,
         with open(path, "rb") as f:
             head = f.read(4)
         if mode in ("auto", "pe") and head[:2] == b"MZ":
-            return _require_x64(_load_pe(path))
+            return _require_x64(_load_pe(path, strict=strict_pe))
         if mode in ("auto", "elf") and head == b"\x7fELF":
             return _require_x64(_load_elf(path))
         raise UnsupportedFormat(UNSUPPORTED_FORMAT)

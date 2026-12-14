@@ -24,7 +24,7 @@ from typing import List
 
 from . import __version__
 from .lift import UnmodeledInstruction
-from .loader import BadImage, UnsupportedFormat
+from .loader import BadImage, StrictRejection, UnsupportedFormat
 from .pipeline import Decompiler
 from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
 
@@ -77,7 +77,7 @@ def _reject_truncated(image, ignore: bool) -> bool:
 
 def cmd_info(args) -> int:
     """Print sections, entry point, imports and exports."""
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     _loader_warnings(d.image)
     if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
@@ -96,7 +96,7 @@ def cmd_funcs(args) -> int:
     if args.limit < 0:
         print("error: --limit must be zero or positive", file=sys.stderr)
         return 2
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     _loader_warnings(d.image)
     if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
@@ -117,7 +117,7 @@ def cmd_funcs(args) -> int:
 
 def cmd_dis(args) -> int:
     """Disassemble a range around an address."""
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     start = _hex(args.addr)
     insns = d.dis.decode_range(start, args.count * 8 + 16)
@@ -199,7 +199,7 @@ def cmd_dec(args) -> int:
             print("error: --llm needs a key. Set BINRESTORE_API_KEY "
                   "(or OPENAI_API_KEY) and try again.", file=sys.stderr)
             return 2
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base), max_funcs=args.max_funcs,
                    abi=getattr(args, "abi", "auto"), lang=lang)
     _loader_warnings(d.image)
@@ -335,7 +335,7 @@ def cmd_dec(args) -> int:
 
 def cmd_strings(args) -> int:
     """Print the strings found in the data sections."""
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     strings = d.strings(min_len=args.min)
     if args.max_len < 0:
@@ -352,7 +352,7 @@ def cmd_strings(args) -> int:
 
 def cmd_xref(args) -> int:
     """Print who references an address."""
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     d.analyze()
     target = _hex(args.addr)
@@ -376,7 +376,7 @@ def cmd_xref(args) -> int:
 
 def cmd_graph(args) -> int:
     """Write the CFG of one function as Graphviz dot."""
-    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
+    d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch, strict_pe=getattr(args, "strict_pe", False),
                    base=_hex(args.base))
     fns = d.analyze()
     query = args.func or (fns[0].name if fns else "")
@@ -430,6 +430,8 @@ def cmd_differ(args) -> int:
         argv.append("--explain")
     if getattr(args, "ignore_truncated", False):
         argv.append("--ignore-truncated")
+    if getattr(args, "strict_pe", False):
+        argv.append("--strict-pe")
     return differ_main(argv)
 
 
@@ -462,6 +464,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--arch", default="x64")
         sp.add_argument("--ignore-truncated", action="store_true",
                         help="decompile an image whose section data is cut short")
+        sp.add_argument("--strict-pe", action="store_true",
+                        help="refuse a PE whose headers are unusable instead of "
+                             "mapping the whole file as a flat image")
 
     sp = sub.add_parser("info", help="file structure overview")
     common(sp)
@@ -577,6 +582,9 @@ def main(argv: List[str] | None = None) -> int:
     except UnsupportedFormat as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    except StrictRejection as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except BadImage as exc:
         print(f"Error: damaged image header: {exc}", file=sys.stderr)
         return 3

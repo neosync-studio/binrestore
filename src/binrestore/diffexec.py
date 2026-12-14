@@ -595,6 +595,9 @@ def main(argv: Sequence[str]) -> int:
                     help="list each skipped function with its reasons")
     ap.add_argument("--ignore-truncated", action="store_true",
                     help="compare against an image whose section data is cut short")
+    ap.add_argument("--strict-pe", action="store_true",
+                    help="refuse a PE whose headers are unusable instead of "
+                         "mapping it as a flat image")
     ap.add_argument("--mode", default="auto", choices=["auto", "pe", "elf", "raw"])
     ap.add_argument("--bits", type=int, default=64, choices=[32, 64])
     ap.add_argument("--arch", default="x64")
@@ -611,7 +614,7 @@ def main(argv: Sequence[str]) -> int:
         raise SystemExit("differential execution needs a 64-bit target and a 64-bit Python")
 
     d = Decompiler(args.file, mode=args.mode, bits=args.bits, arch=args.arch,
-                   base=int(args.base, 0))
+                   base=int(args.base, 0), strict_pe=args.strict_pe)
     host_fmt = "PE" if sys.platform == "win32" else "ELF"
     if d.image.fmt != host_fmt:
         raise SystemExit(
