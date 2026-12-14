@@ -87,6 +87,12 @@ def main() -> int:
     checks.append(("analyze with room finds functions", len(fns) >= 1))
     checks.append(("discovery timing recorded", d.analyze_time > 0))
 
+    fresh = Decompiler(str(TARGET), max_funcs=4000)
+    fresh_fns = fresh.analyze(timeout=30)
+    checks.append(("retry after a timeout matches a fresh run",
+                   [(f.name, f.size) for f in fns]
+                   == [(f.name, f.size) for f in fresh_fns]))
+
     if fns:
         hit = [f for f in fns if f.name.lower().startswith("wide_switch")]
         hit = hit or [f for f in fns if f.size > 100]

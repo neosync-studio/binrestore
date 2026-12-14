@@ -135,11 +135,20 @@ class Decompiler:
         hundred-megabyte blob can cost more than every later stage together.
         Once it is spent the scan stops with DiscoveryTimeout instead of
         continuing quietly and only honouring the budget during lifting.
+
+        A scan that gave up has already claimed addresses it never finished
+        reading, so the finder is replaced before the exception leaves. Without
+        that, a second analyze() on the same instance would walk a half-claimed
+        image and report a fraction of the functions.
         """
         t0 = time.time()
         self.finder.deadline = (t0 + timeout) if timeout else None
         try:
             self.functions = self.finder.discover(max_funcs=self.max_funcs)
+        except DiscoveryTimeout:
+            self.functions = []
+            self.finder = FunctionFinder(self.image, self.dis)
+            raise
         finally:
             self.finder.deadline = None
         self.analyze_time = time.time() - t0
