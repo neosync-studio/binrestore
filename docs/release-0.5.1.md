@@ -29,8 +29,9 @@ Windows, `D:\2x\.venv\Scripts\python.exe` (Python 3.14.8):
   280.9 s.
 - `compile_gate.py out\stress\switch_stress_w.dll ... -n 10000`: 349 files,
   0 failed, 150.3 s.
-- `notepad.exe --all --min-size 0`: 291 `.c` + prelude + globals; 11 of 292
-  hashes change, all due to signed casts. Baseline refreshed.
+- `notepad.exe --all --min-size 0`: 291 function `.c` + `binrestore_globals.c`
+  + prelude; 11 of 293 file hashes change, all due to signed casts. Baseline
+  refreshed.
 
 Linux, `./.venv/bin/python` (Python 3.12.11, gcc 11.4):
 

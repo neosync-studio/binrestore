@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Documentation
+- The `notepad` counts in the 0.5.1 entries mixed two different numbers. 298 is
+  what discovery finds on `notepad.exe` with `--min-size 0`, including thunks and
+  bodies under 16 bytes; `--all` writes 289 function files at the default
+  minimum, 291 at `--min-size 0`, plus `binrestore_globals.c`, plus
+  `binrestore_prelude.h`. The entries now say which one they mean.
+- The "0 lines kept only as comments" column in `README.md` is a PE result. The
+  same command on a glibc ELF binary leaves instructions the lifter has no model
+  for: `/bin/ls --all` reports 113 across 4 of 176 functions, 108 of them x87,
+  and `/bin/cat --all` reports 1 across 59. Both READMEs now say so, next to the
+  table and in the limits list.
+
 ## [0.5.2] - 2026-12-14
 
 The five defects the 0.5.1 test report listed, one GitHub issue each. No
@@ -60,8 +74,8 @@ to be salvaged quietly and a `--timeout` that now also covers discovery.
 ## [0.5.1] - 2026-12-14
 
 Correctness fixes found by the Linux stress, edge and dangerous-translation
-passes. Default C output changes for 11 of the 292 `notepad` functions; those
-changes are signedness casts that keep `gcc -Wall -Wextra -Werror` quiet.
+passes. Default C output changes for 11 of the 291 `notepad` function files;
+those changes are signedness casts that keep `gcc -Wall -Wextra -Werror` quiet.
 
 ### Fixed
 - A function larger than the discovery cap was silently cut at 20000
@@ -236,7 +250,7 @@ byte-identical to `v0.3.0mt11`.
 
 ### Compatibility
 - Both new flags are off by default. Default C output stays byte-identical:
-  the 292 function files and `binrestore_globals.c` of the `notepad` baseline
+  the 291 function files plus `binrestore_globals.c` of the `notepad` baseline
   match `v0.3.0mt11`, and only `binrestore_prelude.h` changes because of the two
   new inline helpers.
 - `--all` ignores `--string-comments`; `--out` writes unchanged files even when
