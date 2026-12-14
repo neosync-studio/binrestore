@@ -76,6 +76,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adjacent: `sub; jle; ...; jns`, lifted under `--strict` and executed against
   the original over the three arms. Before the fix `xbf(5, 5)` returned 101
   instead of 1.
+- `sar` was lifted as `>>` on a value typed `uint64_t`, so it filled with zeros
+  where the instruction fills with the sign bit. Signed division by a constant is
+  the shape that exposes it: `movabs $M,%rdx; imul %rdx; sar %rdx; sar $0x3f,%rdi;
+  sub %rdi,%rax` came out as `(__mulhi_s64(a, M) >> 1) - (a >> 63)`, and the
+  correction then had the wrong sign for every negative input -- `-1 / 7` lifted
+  to `-2`, off by two, exactly what `differ` on a fixture reported. `sar` now goes
+  through `__sar8`..`__sar64`, one helper per width that sign-extends without
+  giving the expression a signed C type, and a shift count is masked with the
+  hardware mask (0x1f, or 0x3f for a 64-bit operand) instead of `width - 1`,
+  which was wrong for the sub-word forms.
+- The other half of the same shape: `__mulhi_s8`..`__mulhi_s64` returned a signed
+  type, so `shr` of the high half shifted the sign in. LLVM's `/ 7` reads
+  `shr $63` on the high half and adds it, and with the signed return the result
+  was `-2` again -- the opposite direction from the bug above, on the other
+  compiler. The high half of a multiply has no signedness, so those helpers now
+  return the unsigned type of their width; `_mul_overflow` already cast it.
+- `binrestore_globals.c` repeated a global once per function that mentioned it
+  (`uint64_t g_4020;` three times). Repeated tentative definitions are legal C,
+  but the file is meant to be read.
+- `scripts/verify_sar.py` pins all of it: signed divide, signed modulo, an
+  arithmetic shift, a 32-bit `sar`, `shl` and `shr`, each lifted under `--strict`,
+  compiled with `-Werror` and executed through ctypes against the original
+  library on inputs that include `-1`, `-7`, `INT64_MIN` and `INT32_MIN`.
+- A function that hit the discovery ceiling (`MAX_INSNS`) or failed to lift was
+  written as `/* decompilation failed: ... */` and counted as a recovered file.
+  `Function.truncated` was set in three places in `funcs.py` and read nowhere, so
+  a body cut off at 500k instructions looked exactly like a complete one; the
+  placeholder is a comment, it compiles, and the run ended with `wrote 3 file(s)`
+  and nothing on stderr. `decompile_all` records the reason, the CLI warns
+  `N of M function(s) could not be decompiled: <reason>` and says the file holds
+  a comment rather than code, and `compile_gate.py` counts a placeholder as a
+  failure instead of a pass.
+- `scripts/verify_truncated_scan.py` pins it with the limit lowered to 40
+  instructions: the scan flags the function, `decompile` refuses it, the CLI
+  warns, and the same function still lifts whole at the real limit.
 - `scripts/verify_compile_names.py` pins both. The fixture defines `mempcpy`,
   `stpcpy` and `stpncpy` in inline assembly -- a C compiler refuses to define
   them -- plus a `setjmp`/`longjmp` function; it is lifted, the emitted names
