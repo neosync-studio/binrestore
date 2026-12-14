@@ -7,7 +7,7 @@ Five disclaimers, ordered by how badly they can hurt you:
 1. The scope is x86-64 C. Rust, C++ and Go binaries lose their runtime semantics
    (Result discriminants, panic paths, vtables, RTTI) before this tool sees them,
    so do not expect a working program back.
-2. Anything outside the instruction model — AVX, AVX-512, x87, MMX, exception
+2. Anything outside the instruction model — AVX, AVX-512, MMX, exception
    handling, TLS — becomes a comment plus an unknown value. The output still
    compiles, and it is still wrong.
 3. Optimised builds recover better than debug ones. The `-O0` short-circuit guard
@@ -409,7 +409,10 @@ strings, either in the `referenced globals` footer or inline with
 
 With `--lang rust` or `--lang py`, `--out` writes `.rs`/`.py` files instead.
 Those are structured pseudo-code: pointer arithmetic and casts keep the C
-expressions, and no prelude/globals file is emitted.
+expressions, and no prelude/globals file is emitted. x87 is modelled for the C
+backend only: neither language has an 80-bit float, so the other two keep the
+`// [WARN] Unmodeled instruction:` comment rather than emit something that
+compiles and computes a rounded-down answer.
 
 A compile gate decompiles a binary and compiles every emitted file with
 `-Wall -Wextra -Werror`; a warning counts as a failure on purpose. Four Windows
@@ -501,13 +504,14 @@ three comments left, all of them conditional jumps whose flags are set in a
 different block (`jns`, `jle`) or a `sbb` without a known borrow. One round ago
 the same run produced 280 comments, almost all of them SSE.
 
-That whole table is PE. The same command on a glibc ELF binary is not zero, and
-the `// asm:` column does not show it: an instruction the lifter has no model for
-prints as `// [WARN] Unmodeled instruction:` and is tallied on stderr instead.
-`binrestore dec /bin/ls --all` reports `108 unmodeled instructions found` across
-2 of 176 functions, all of them x87, and `/bin/cat --all` reports none across 59.
-Read the zero column as "the integer and SSE subset of two
-PE modules", not as a coverage claim for ELF.
+That whole table is PE. The same command on a glibc ELF binary is not enforced
+the same way, and the `// asm:` column does not show it: an instruction the
+lifter has no model for prints as `// [WARN] Unmodeled instruction:` and is
+tallied on stderr instead. `binrestore dec /bin/ls --all` and
+`/bin/cat --all` currently report no unmodeled instructions across their 176 and
+59 functions; that is a result for those two binaries, not a coverage claim.
+Read the zero column as "the integer, SSE and x87 subset of the binaries that
+were measured".
 
 The `goto` column is the honest cost of that last point. Every edge the
 structurer cannot express as an `if` or a loop is written out, because silently
@@ -653,12 +657,15 @@ checked properly, which is more than a compile gate ever says.
 - Recover ELF symbol names when the section headers were stripped; the
   `PT_LOAD` fallback keeps the code addressable but not the names.
 - Cover a real glibc ELF binary as cleanly as a PE one. The zero-comment column
-  above is a Windows result. `/bin/ls --all` leaves 108 unmodeled instructions
-  across 2 of 176 functions, every one of them x87 (`fstp`/`fld`/`fxch`/`fild`/
-  `fistp`/`fadd`/`fmul`/`fsubr`/`fdivp`/`fmulp`/`fdivrp`/`fcomi`/`fcompi`/
-  `fucomi`/`fucompi`). The integer gaps in that binary are closed: `jo`/`jno`
-  after a multiply and `hlt` lift now, and `/bin/cat --all` leaves nothing
-  across 59 functions. `--strict` still turns any remaining gap into a refusal,
+  above is a Windows result. x87 is modelled now: `/bin/ls --all` and
+  `/bin/cat --all` leave no unmodeled instructions across their 176 and 59
+  functions, and `scripts/verify_x87.py` pins the semantics by running the
+  lifted code against the original over 348 argument sets. What is left of x87
+  is deliberate: the status-word compare (`fcom` / `fcomp` + `fnstsw` + `sahf`)
+  stays a comment because the lifter does not model the x87 status word, and
+  `fistp` is assumed to run under a "round toward zero" control word, which is
+  what compilers set before a C cast and not what a program that selects another
+  rounding mode gets. `--strict` still turns any remaining gap into a refusal,
   which is why it is not the default.
 - See through packers, OLLVM obfuscation or VMProtect virtualisation — unpack first.
 - Full ARM64 semantics (ARM64 currently gets basic disassembly only).

@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- x87 is modelled. `ST(i)` becomes a `long double` variable, which on x86-64 is
+  the same 80-bit format the hardware uses, so `fld` / `fstp` move values
+  unchanged and `fadd` / `fmul` round exactly once. Covered: `fld`, `fild`,
+  `fst`, `fstp`, `fist`, `fistp`, `fxch`, the arithmetic family with its
+  reversed (`fsubr` / `fdivr`) and popping (`faddp` / `fmulp` / ...) forms,
+  `fcomi` / `fcomip` / `fucomi` / `fucomip` (and Capstone's `fcompi` /
+  `fucompi` spelling), `fabs`, `fchs`, `fsqrt`, `fld1`, `fldz`, `fldpi`.
+  `fcomi` sets the integer flags, so `ja` / `jb` / `jae` / `jbe` / `je` / `jne`
+  after an x87 compare are predicates rather than comments; `jp` becomes an
+  unordered check.
+- The register stack survives block boundaries. A forward data flow computes the
+  depth at every block entry and refuses to trust a merge whose paths disagree;
+  a merge with one agreed depth gets named slots (`st0`..`st7`) that every
+  predecessor writes before it jumps. A predecessor that cannot write them
+  demotes that merge to "unknown stack", which is re-run in a second walk, so a
+  value from the wrong path never reaches the output. On `/bin/ls` this took the
+  x87 backlog from 108 instructions across 2 of 176 functions to none.
+- `scripts/verify_x87.py`: eleven inline-assembly fixtures are lifted under
+  `--strict`, recompiled with `-Werror`, and executed against the original
+  library over 348 argument sets, plus two fixtures that must stay unmodeled
+  (the status-word compare).
+- The C backend only. `--lang rust` and `--lang py` have no 80-bit type, so
+  those backends keep their comments; `Lifter(x87=...)` is off for them.
+
+### Fixed
+- `fnstcw` / `stmxcsr` to a stack slot dereferenced the slot's *value* instead
+  of its address (`*(uint16_t*)((uintptr_t)v3) = fpucw`), which crashed at
+  address zero in any function that saved the control word. They now emit
+  `*(uint16_t*)&v3`. This is what made `fistp` under a "round toward zero"
+  control word -- the shape compilers emit for a C cast -- liftable at all.
+- A stack slot that receives an 80-bit float store is declared `long double`
+  (16 bytes), so a later integer read or write of the same slot now goes
+  through `*(uint64_t*)&slot` instead of `slot | mask`, which did not compile.
+  Found by `scripts/verify_expected_failures.py`: the clean-corpus gate had two
+  files that no longer compiled.
+
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF
   for `imul` now come from the high half of the product, compared against the
@@ -30,9 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `binrestore_prelude.h`. The entries now say which one they mean.
 - The "0 lines kept only as comments" column in `README.md` is a PE result. The
   same command on a glibc ELF binary leaves instructions the lifter has no model
-  for: `/bin/ls --all` reports 108 across 2 of 176 functions, all of them x87,
-  and `/bin/cat --all` reports none across 59. Both READMEs now say so, next to
-  the table and in the limits list.
+  for: `/bin/ls --all` reported 108 across 2 of 176 functions, all of them x87,
+  and `/bin/cat --all` none across 59. Both READMEs now say so, next to the
+  table and in the limits list, and record that x87 is modelled now: the same
+  two binaries report no unmodeled instructions, with the status-word compare
+  and the `fistp` rounding assumption named as the parts that stay out.
 
 ## [0.5.2] - 2026-12-14
 
