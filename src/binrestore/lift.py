@@ -261,6 +261,8 @@ class Lifter:
         self.cmp_width = None
         self.carry = None
         self.overflow = None
+        self.mul_flags = False
+        self.nxt_cc = ""
         self.df = False
         self.uses_fp = False
         self._wb_seq = 0
@@ -690,6 +692,7 @@ class Lifter:
             self._record_regs(insn, lb)
             m = self._mnem(insn)
             self._unsigned_cmp = None
+            self.mul_flags = False
             if table is not None and insn.addr == table.load_addr:
                 subject = self.regs.get(table.index_reg)
             if table is not None and table.load_addr <= insn.addr < table.jmp_addr:
@@ -704,6 +707,7 @@ class Lifter:
                     nxt_cc = self._mnem(blk.insns[idx + 1])
                 elif blk.term == "jcc":
                     nxt_cc = self._mnem(insn)
+            self.nxt_cc = self._forward_cc(blk, idx)
 
             if self._handle_frame(insn):
                 continue
@@ -713,6 +717,12 @@ class Lifter:
                 continue
             if m == "cld":
                 self.df = False
+                continue
+
+            if m == "hlt":
+                lb.stmts.append(CallStmt(call=Call(
+                    target="br_fastfail", args=[Const(0x0d, 32)],
+                    width=64, addr=0, site=insn.addr)))
                 continue
 
             if m in JCC_MNEMS:
@@ -764,7 +774,9 @@ class Lifter:
             out.extend(self._spill_registers(changed, []))
 
             if m in FLAG_WRITE_MNEMS:
-                if m in ZF_MNEMS and insn.ops and insn.ops[0].kind == "reg":
+                if m in ("imul", "mul") and self.mul_flags:
+                    self.cmp = None
+                elif m in ZF_MNEMS and insn.ops and insn.ops[0].kind == "reg":
                     dst = insn.ops[0]
                     if nxt_is_jcc:
                         self._writeback_flags_result(dst, out, nxt_cc)
@@ -957,9 +969,26 @@ class Lifter:
         if self.overflow is None:
             return None
         if m in ("jo", "jno"):
-            ov = self._simplify(Binary("!=", self.overflow, Const(0, 64), 64))
+            ov = self._simplify(self.overflow)
+            if not self._boolish(ov):
+                ov = self._simplify(Binary("!=", ov, Const(0, 64), 64))
             return ov if m == "jo" else self._simplify(Unary("!", ov, 64))
         return None
+
+    @staticmethod
+    def _boolish(e: Optional[Expr]) -> bool:
+        """
+        True when an expression already is a 0/1 predicate, so that wrapping it
+        in `!= 0` only adds noise. The multiply-overflow tests come back as a
+        `?:` over two comparisons and read better without the extra layer.
+        """
+        if isinstance(e, Select):
+            return True
+        if isinstance(e, Unary):
+            return e.op == "!"
+        if isinstance(e, Binary):
+            return e.op in COMPARE_OPS
+        return False
 
     def _parity_condition(self, m: str) -> Optional[Expr]:
         """
@@ -1476,10 +1505,17 @@ class Lifter:
                 return self._asm(insn)
             dst = self._read_operand(ops[0], insn)
             src = self._read_operand(ops[1], insn)
+            pre: List[Stmt] = []
+            if self._pin_before_inplace(insn, ops[0], dst, width):
+                pin = Var(key=f"pre:{insn.addr}", name=f"pre_{insn.addr:x}",
+                          width=width)
+                pre.append(Assign(dst=pin, src=self._simplify(dst)))
+                dst = pin
             val = Binary(self.BIN_MAP[m], dst, src, width)
             nv = self._simplify(val)
             self._track_carry(m, dst, src, nv, width)
-            return self._write_operand(ops[0], nv, insn)
+            pre.extend(self._write_operand(ops[0], nv, insn))
+            return pre
 
         if m in ("sbb", "adc") and len(ops) == 2:
             dst = self._read_operand(ops[0], insn)
@@ -1522,10 +1558,16 @@ class Lifter:
                 src = pinned_b
             out.extend(self._store_reg_value(
                 "RAX", self._simplify(Binary("*", rax, src, w))))
-            out.extend(self._store_reg_value(
-                "RDX", Call(target=f"__mulhi_{'s' if m == 'imul' else 'u'}{w}",
-                            args=[self._simplify(rax), self._simplify(src)],
-                            width=w)))
+            hi = Call(target=f"__mulhi_{'s' if m == 'imul' else 'u'}{w}",
+                      args=[self._simplify(rax), self._simplify(src)], width=w)
+            out.extend(self._store_reg_value("RDX", hi))
+            ovf = self._mul_overflow(rax, src,
+                                     self._simplify(Binary("*", rax, src, w)), w,
+                                     m == "imul")
+            self.cmp = None
+            self.overflow = ovf
+            self.carry = ovf
+            self.mul_flags = ovf is not None
             return out
 
         if m == "int" and ops and ops[0].kind == "imm":
@@ -1564,7 +1606,20 @@ class Lifter:
         if m == "imul" and len(ops) == 3:
             a = self._read_operand(ops[1], insn)
             b = self._read_operand(ops[2], insn)
-            return self._write_operand(ops[0], self._simplify(Binary("*", a, b, width)), insn)
+            w = ops[0].width or width
+            pre: List[Stmt] = []
+            if self._pin_before_inplace(insn, ops[0], a, w):
+                pin = Var(key=f"pre:{insn.addr}", name=f"pre_{insn.addr:x}", width=w)
+                pre.append(Assign(dst=pin, src=self._simplify(a)))
+                a = pin
+            res = self._simplify(Binary("*", a, b, w))
+            ovf = self._mul_overflow(a, b, res, w, True)
+            self.cmp = None
+            self.overflow = ovf
+            self.carry = ovf
+            self.mul_flags = ovf is not None
+            pre.extend(self._write_operand(ops[0], res, insn))
+            return pre
 
         if m == "cmpxchg" and len(ops) == 2:
             old = self._read_operand(ops[0], insn)
@@ -2046,6 +2101,44 @@ class Lifter:
         key = f"op:{insn.addr:x}:{tag}"
         return Var(key, f"{tag}_{insn.addr:x}", width)
 
+    def _forward_cc(self, blk: Block, idx: int) -> str:
+        """
+        The condition code a later branch in this block will consume.
+
+        Flags outlive instructions that do not write them, so a multiply can be
+        followed by a `mov` and only then by `jo`. Anything that does write
+        flags (or is a compare) shields the branch from this instruction, so
+        the search stops there.
+        """
+        for j in range(idx + 1, len(blk.insns)):
+            m = self._mnem(blk.insns[j])
+            if m in JCC_MNEMS:
+                return m
+            if m in FLAG_WRITE_MNEMS or m in CMP_MNEMS:
+                return ""
+        return ""
+
+    def _pin_before_inplace(self, insn: Insn, op: Operand, dst: Expr,
+                            width: int) -> bool:
+        """
+        True when a flag expression would read a register after it is rewritten.
+
+        `imul rdx, rax` puts the product in rdx, and the `jo` that follows tests
+        CF/OF against that same register. Without copying rdx into a temporary
+        first, the emitted predicate multiplies the product by rax again. Only
+        a materialised destination needs the copy: symbolic values are already
+        snapshots because writing the register rebinds the expression.
+        """
+        cc = self.nxt_cc[1:] if self.nxt_cc.startswith("j") else self.nxt_cc
+        if cc not in ("o", "no"):
+            return False
+        if op.kind != "reg" or not op.reg:
+            return False
+        canon = canon_reg(op.reg)
+        if canon not in self.materialize:
+            return False
+        return isinstance(dst, Var) and dst.key == self._reg_var(canon).key
+
     def _track_carry(self, m: str, dst: Expr, src: Expr, res: Expr, width: int) -> None:
         """Keep expressions for CF and OF so that `sbb` / `jo` have something to test."""
         if m == "sub":
@@ -2056,6 +2149,11 @@ class Lifter:
         elif m == "add":
             self.carry = self._simplify(Binary("<", res, dst, width))
             self.overflow = self._of_expr(dst, src, res, width, "add")
+        elif m == "imul":
+            ovf = self._mul_overflow(dst, src, res, width, True)
+            self.overflow = ovf
+            self.carry = ovf
+            self.mul_flags = ovf is not None
         elif m in ("and", "or", "xor"):
             self.carry = Const(0, width)
             self.overflow = Const(0, width)
@@ -2083,6 +2181,34 @@ class Lifter:
         else:
             bits = Binary("&", Binary("^", a, b, width), Binary("^", a, res, width), width)
         return self._simplify(Binary("&", Binary(">>", bits, top, width), Const(1, width), width))
+
+    def _mul_overflow(self, a: Expr, b: Expr, res: Expr, width: int,
+                      signed: bool) -> Optional[Expr]:
+        """
+        CF/OF of a multiply, as a bit predicate: the product does not fit the
+        destination, i.e. the high half of the 2*width product is not just the
+        sign (or zero, unsigned) extension of the truncated result. `imul` sets
+        both CF and OF to this value, which is what a trailing `jo` tests.
+        """
+        if width not in (8, 16, 32, 64):
+            return None
+        a = self._as_width(a, width, signed)
+        b = self._as_width(b, width, signed)
+        res = self._as_width(res, width, signed)
+        if a is None or b is None or res is None:
+            return None
+        hi = Call(target=f"__mulhi_{'s' if signed else 'u'}{width}",
+                  args=[a, b], width=width)
+        if not signed:
+            return self._simplify(Binary("!=", hi, Const(0, width), width))
+        hi_u = Cast(arg=hi, width=width, signed=False)
+        sign = Binary("&", res, Const(1 << (width - 1), width), width)
+        negative = Binary("!=", sign, Const(0, width), width)
+        return self._simplify(Unary("!", Select(
+            cond=negative,
+            a=Binary("==", hi_u, Const((1 << width) - 1, width), width),
+            b=Binary("==", hi_u, Const(0, width), width),
+            width=width), width))
 
     def _read_operand(self, op: Operand, insn: Insn) -> Expr:
         """Read any operand kind into an expression."""
