@@ -427,6 +427,11 @@ modules and two ELF shared objects, 4141 files, 0 failures:
 | ELF64 `.so` (zig, musl) | 6 | 7 | 0 | 2 s |
 | ELF32 `.so` (zig, musl) | 9 | 10 | 0 | 3 s |
 
+Two glibc binaries clear the same bar by hand: `dec /bin/ls --all` writes 177
+files and `dec /bin/cat --all` writes 60, and every one of them compiles with
+`-Wall -Wextra -Werror`. Before the reserved-name pass, five of the first and
+two of the second did not.
+
 The ELF pair is produced by the same compiler that runs the gate, so both
 container formats the loader supports are covered by a real end-to-end build:
 
@@ -444,7 +449,15 @@ Reaching zero found thirteen real defects. They fall into five groups:
   rejected outright ("too many arguments to function call"). Reserved names are
   emitted as `imp_strspn`; the original name stays in the file header. An ELF
   binary that really defines `vsprintf` hits the same wall, which is why the
-  table now also covers the varargs half of `<stdio.h>` and `<wchar.h>`.
+  table now also covers the varargs half of `<stdio.h>` and `<wchar.h>`. That
+  shortlist was still incomplete: `mempcpy`, `stpcpy` and `stpncpy` are builtins
+  too, and a glibc binary that defines them failed with
+  `-Wbuiltin-declaration-mismatch`. The names are no longer guessed — every
+  symbol of glibc's `libc`, `libm` and `pthread` was declared as
+  `unsigned long long NAME()` and the ones gcc answers that way were kept (512
+  after normalisation) — and the same pass made a function that calls `setjmp`
+  declare its locals `volatile`, which is the storage class `-Wclobbered` is
+  asking for. `scripts/verify_compile_names.py` pins both.
 - uninitialised locals. `uint64_t v5;` read on a path the analysis could not
   prove dead was a warning and undefined behaviour at once; locals start at zero.
 - one width per slot. The analysis reads a register at whatever width the

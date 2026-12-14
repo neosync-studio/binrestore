@@ -43,6 +43,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through `*(uint64_t*)&slot` instead of `slot | mask`, which did not compile.
   Found by `scripts/verify_expected_failures.py`: the clean-corpus gate had two
   files that no longer compiled.
+- A function whose symbol name is also a compiler builtin did not compile.
+  `uint64_t mempcpy()` is not a legal redeclaration, and gcc answers
+  `-Wbuiltin-declaration-mismatch`, which `-Werror` turns into a hard failure.
+  The reserved-name table was a hand-written shortlist (20-odd libc names), so
+  `naming.py` now carries `GCC_BUILTIN_NAMES`: every symbol of glibc's `libc`,
+  `libm` and `pthread` was declared as `unsigned long long NAME()` and the ones
+  gcc calls a builtin were kept -- 513 measured, 512 after the same underscore
+  normalisation `c_ident` applies. `/bin/ls --all` went from 5 failures in 177
+  files to 0, `/bin/cat --all` from 2 in 60 to 0.
+- A function that calls `setjmp` failed `-Wclobbered` on a local written after
+  the call and read after the matching `longjmp` (`sub_de60` in `/bin/ls`).
+  Locals are now declared `volatile` when the rendered body calls a
+  `returns_twice` function: that is the storage class which makes the reload
+  real rather than a register the longjmp path never stored.
+- `scripts/verify_compile_names.py` pins both. The fixture defines `mempcpy`,
+  `stpcpy` and `stpncpy` in inline assembly -- a C compiler refuses to define
+  them -- plus a `setjmp`/`longjmp` function; it is lifted, the emitted names
+  are asserted to be `x_`-prefixed, and every generated file is compiled with
+  `-Wall -Wextra -Werror`. 27 checks, 0 failures on Windows and on Linux.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

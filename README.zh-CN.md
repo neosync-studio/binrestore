@@ -258,6 +258,10 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   | ELF64 `.so`（zig + musl） | 6 | 7 | 0 | 2 s |
   | ELF32 `.so`（zig + musl） | 9 | 10 | 0 | 3 s |
 
+  两个 glibc 二进制也按同一把尺子手工过了一遍：`dec /bin/ls --all` 写出 177 个文件、
+  `dec /bin/cat --all` 写出 60 个，全部能过 `-Wall -Wextra -Werror`。补保留名之前，
+  前者 5 个、后者 2 个过不去。
+
 - `--lang rust` 或 `--lang py` 时，`--out` 改写 `.rs`/`.py`。这些是结构化伪代码：
   指针运算和强制转换保留 C 表达式，也不生成 prelude/globals 文件。x87 只对 C 后端建模：
   这两种语言都没有 80 位浮点，所以它们继续输出 `// [WARN] Unmodeled instruction:` 注释，
@@ -276,7 +280,12 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   - 与 C 库重名的符号：定义或导入叫 `sqrt`、`strspn`、`isalnum` 会和编译器内建冲突，
     `strspn(a, b, c)` 这种多传一个寄存器参数的调用直接编译失败；统一改名为 `imp_*`，真名留在
     文件头注释里。ELF 里真的定义了 `vsprintf` 也是同一堵墙，所以冲突表补齐了
-    `<stdio.h>` / `<wchar.h>` 的 varargs 家族。
+    `<stdio.h>` / `<wchar.h>` 的 varargs 家族。那张短名单还是漏的：`mempcpy`、`stpcpy`、
+    `stpncpy` 同样是内建名，glibc 里定义了它们的二进制直接报
+    `-Wbuiltin-declaration-mismatch`。现在不再靠手写猜——把 glibc 的 `libc`/`libm`/`pthread`
+    全部符号逐个声明成 `unsigned long long NAME()`，gcc 判成内建的那些留下来（归一化后 512
+    个）；同一轮还让调用 `setjmp` 的函数把局部变量声明成 `volatile`，这正是 `-Wclobbered`
+    要的存储类。两件事由 `scripts/verify_compile_names.py` 盯着。
   - 局部变量零初始化：原来存在未初始化读取的 UB。
   - 一个槽位一个宽度：分析按指令宽度读寄存器，同一槽位会以 `uint32_t` 和 `uint64_t` 同时
     出现。现在局部变量按最宽的那次使用声明，而不是第一次：64 位比较撞上 32 位声明会变成
