@@ -86,6 +86,8 @@ ZF_MNEMS = {
 
 STACK_MNEMS = {"push", "pop", "leave", "enter", "endbr64", "endbr32", "nop", "cld", "std"}
 
+FALLTHROUGH_TERMS = ("jcc", "fall")
+
 IGNORE_MNEMS = {"int3", "pause", "lfence", "sfence", "mfence",
                 "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta",
                 "prefetchw", "prefetchwt1", "vzeroupper", "vzeroall"}
@@ -347,7 +349,7 @@ class Lifter:
                                      width=64, is_param=True)))
 
         lifted: Dict[int, LiftedBlock] = {}
-        flags_out: Dict[int, Tuple[Optional[Expr], Optional[Expr], Optional[Expr]]] = {}
+        flags_out: Dict[int, Tuple] = {}
         out_state: Dict[int, Dict[str, Expr]] = {}
         x87_out: Dict[int, List[Optional[Expr]]] = {}
         prev = None
@@ -355,7 +357,8 @@ class Lifter:
             blk = cfg.blocks[va]
             if prev is not None:
                 single = (blk.pred == [prev.id])
-                fallthrough = (prev.end == blk.start)
+                fallthrough = (prev.end == blk.start
+                               and prev.term in FALLTHROUGH_TERMS)
                 if not single or not fallthrough:
                     self._rsp_valid = False
                 if not single:
@@ -369,12 +372,14 @@ class Lifter:
                     self.rsp_rel = 0
                     if not fallthrough:
                         agreed = self._flags_agreed(blk, flags_out)
-                        self.cmp, self.carry, self.overflow = agreed
+                        self.cmp, self.carry, self.overflow, \
+                            self.cmp_width, self.cmp_fp = agreed
                 self._carry_state(blk, out_state, fallthrough)
                 self._x87_carry(blk, x87_out, single)
             lifted[blk.id] = self._lift_block(blk)
             self._x87_pin_exit(lifted[blk.id], blk)
-            flags_out[blk.id] = (self.cmp, self.carry, self.overflow)
+            flags_out[blk.id] = (self.cmp, self.carry, self.overflow,
+                                 self.cmp_width, self.cmp_fp)
             out_state[blk.id] = dict(self.regs)
             x87_out[blk.id] = list(self.x87)
             prev = blk
@@ -638,17 +643,21 @@ class Lifter:
         return need
 
     @staticmethod
-    def _flags_agreed(blk: Block, flags_out: Dict[int, Tuple[Optional[Expr], Optional[Expr],
-                                                            Optional[Expr]]]):
-        """Adopt the incoming flags if every predecessor ends with the same ones."""
+    def _flags_agreed(blk: Block, flags_out: Dict[int, Tuple]):
+        """Adopt the incoming flags if every predecessor ends with the same ones.
+
+        The width travels with the operands: a block entered through a 64-bit
+        `sub` must not be read at the width of a 32-bit compare left over from
+        the block that happened to be lifted before it.
+        """
         vals = [flags_out.get(p) for p in blk.pred]
         vals = [v for v in vals if v is not None and v[0] is not None]
         if not vals or len(vals) != len(blk.pred):
-            return (None, None, None)
+            return (None, None, None, None, False)
         first = vals[0]
         if all(v == first for v in vals[1:]):
             return first
-        return (None, None, None)
+        return (None, None, None, None, False)
 
     def _loop_carried(self, cfg: CFG, lifted: Dict[int, LiftedBlock]) -> Set[str]:
         """Registers both written and read inside a loop -- i.e. loop variables."""

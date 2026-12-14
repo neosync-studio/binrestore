@@ -57,11 +57,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Locals are now declared `volatile` when the rendered body calls a
   `returns_twice` function: that is the storage class which makes the reload
   real rather than a register the longjmp path never stored.
+- A conditional jump whose flags were set in another block was dropped. The
+  lifter restores the pending comparison from the predecessor's flags, but only
+  for a block it did not take to be a fallthrough -- and "fallthrough" was
+  decided by layout adjacency alone (`prev.end == blk.start`), even when the
+  block above ended in an unconditional `jmp` and control could never arrive
+  that way. Compilers emit exactly this shape:
+  `sub rcx, rdx; jle L; add eax, 10; jmp M; L: jns M`. At `L` the pending
+  comparison belonged to the arm above it, so `jns` printed as
+  `// [WARN] Unmodeled instruction:` and the jump was dropped -- a wrong answer,
+  not a missing nicety. Fallthrough now needs a terminator that falls through
+  (`jcc`/`fall`), and the adopted flags carry their width: a 64-bit `sub` in the
+  predecessor was being read at the 32-bit width of an earlier compare. On
+  `msvcrt.dll --all` these were the last three unmodeled instructions -- the two
+  jumps, and an `sbb eax, eax` that only needed the carry the dropped block was
+  supposed to bring along -- and the count is 0 now.
+- `scripts/verify_cross_block_flags.py` pins it in assembly, with nothing
+  adjacent: `sub; jle; ...; jns`, lifted under `--strict` and executed against
+  the original over the three arms. Before the fix `xbf(5, 5)` returned 101
+  instead of 1.
 - `scripts/verify_compile_names.py` pins both. The fixture defines `mempcpy`,
   `stpcpy` and `stpncpy` in inline assembly -- a C compiler refuses to define
   them -- plus a `setjmp`/`longjmp` function; it is lifted, the emitted names
   are asserted to be `x_`-prefixed, and every generated file is compiled with
   `-Wall -Wextra -Werror`. 27 checks, 0 failures on Windows and on Linux.
+- `scripts/compile_gate.py` reported `OK: 0 file(s), 0 failed` on a target it
+  had just refused. Two ways to be refused -- a 32-bit image, a truncated
+  section, a file that is not an executable -- both end with an empty output
+  folder, and the gate counted that as nothing to fail. It now reads the CLI
+  status (raised `SystemExit` or returned code) and treats an empty folder as a
+  failure in its own right: `FAIL: 0 file(s), 1 failed`, exit 1. It is the tool
+  the release numbers are taken with, so a green line there has to mean the
+  files were compiled. `scripts/verify_gate_status.py` pins it from both sides.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF
