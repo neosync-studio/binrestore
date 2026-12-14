@@ -976,6 +976,50 @@ static inline int64_t __mulhi_s64(int64_t a, int64_t b)
  * top of the file are the ones the generated code triggers, see the long
  * comment there */
 
+/* ------------------------------------------------------------------ *
+ * 4.  x87 support
+ *
+ * ST(i) lives in a `long double`, which on x86-64 GCC and Clang is the same
+ * 80-bit extended format the hardware uses, so `fld`/`fstp` move values without
+ * touching them and `fadd`/`fmul` round exactly once, like the instruction.
+ *
+ * `fistp` truncates. The instruction rounds by the current x87 control word,
+ * and compilers set that word to "toward zero" right before a `fistp` that
+ * implements a C cast, which is the case this model is aimed at. A program that
+ * deliberately selects another rounding mode keeps it in a `fldcw` this
+ * decompiler does not replay.
+ * ------------------------------------------------------------------ */
+static inline int64_t br_x87_fistp_64(long double x)
+{
+    if (!(x >= -9223372036854775807.0L - 1.0L && x < 9223372036854775808.0L))
+        return (int64_t)(-9223372036854775807LL - 1);
+    return (int64_t)x;
+}
+
+static inline int32_t br_x87_fistp_32(long double x)
+{
+    if (!(x >= -2147483648.0L && x < 2147483648.0L))
+        return (int32_t)(-2147483647 - 1);
+    return (int32_t)x;
+}
+
+static inline int16_t br_x87_fistp_16(long double x)
+{
+    if (!(x >= -32768.0L && x < 32768.0L))
+        return (int16_t)(-32767 - 1);
+    return (int16_t)x;
+}
+
+static inline long double br_x87_pi(void)
+{
+    return 3.14159265358979323846264338327950288L;
+}
+
+static inline int br_x87_unordered(long double a, long double b)
+{
+    return !(a == a) || !(b == b);
+}
+
 #endif /* BINRESTORE_PRELUDE_H */
 """
 

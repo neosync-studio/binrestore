@@ -189,7 +189,8 @@ class Decompiler:
         try:
             lifted = Lifter(self.image, self.dis, self.image.bits,
                             strict=strict, abi=self.abi,
-                            deadline=deadline).lift_function(fn, cfg)
+                            deadline=deadline,
+                            x87=(self.lang or "c").lower() == "c").lift_function(fn, cfg)
         except TimeoutError as exc:
             note = (f"/* {fn.name} @ 0x{fn.start:x}: {exc}; "
                     "body omitted to keep the output valid */")

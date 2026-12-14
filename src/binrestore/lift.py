@@ -90,6 +90,37 @@ IGNORE_MNEMS = {"int3", "pause", "lfence", "sfence", "mfence",
                 "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta",
                 "prefetchw", "prefetchwt1", "vzeroupper", "vzeroall"}
 
+X87_MNEMS = {
+    "fld", "fild", "fst", "fstp", "fist", "fistp", "fxch",
+    "fadd", "faddp", "fsub", "fsubp", "fsubr", "fsubrp",
+    "fmul", "fmulp", "fdiv", "fdivp", "fdivr", "fdivrp",
+    "fcom", "fcomp", "fcomi", "fcomip", "fcompi", "fucom", "fucomp", "fucomi",
+    "fucomip", "fucompi",
+    "fabs", "fchs", "fsqrt", "fld1", "fldz", "fldpi",
+}
+
+X87_ARITH = {
+    "fadd": ("+", False, False), "faddp": ("+", False, True),
+    "fsub": ("-", False, False), "fsubp": ("-", False, True),
+    "fsubr": ("-", True, False), "fsubrp": ("-", True, True),
+    "fmul": ("*", False, False), "fmulp": ("*", False, True),
+    "fdiv": ("/", False, False), "fdivp": ("/", False, True),
+    "fdivr": ("/", True, False), "fdivrp": ("/", True, True),
+}
+
+X87_CMP = {"fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"}
+X87_CMP_POP = {"fcomip", "fcompi", "fucomip", "fucompi"}
+X87_CMP_SW = {"fcom", "fcomp", "fucom", "fucomp"}
+
+X87_WIDTH = 80
+
+X87_PUSH_MNEMS = {"fld", "fild", "fld1", "fldz", "fldpi"}
+
+X87_POP_MNEMS = {
+    "fstp", "fistp", "faddp", "fsubp", "fsubrp", "fmulp", "fdivp", "fdivrp",
+    "fcomp", "fucomp", "fcomip", "fcompi", "fucomip", "fucompi",
+}
+
 
 class UnmodeledInstruction(Exception):
     """Raised in strict mode on the first instruction the lifter cannot model."""
@@ -132,7 +163,7 @@ class LiftedFunction:
 class Lifter:
     def __init__(self, image: Image, dis: Disassembler, bits: int = 64,
                  strict: bool = False, abi: str = "auto",
-                 deadline: Optional[float] = None):
+                 deadline: Optional[float] = None, x87: bool = True):
         """Bind the image and remember which calling convention to assume."""
         self.image = image
         self.dis = dis
@@ -140,6 +171,7 @@ class Lifter:
         self.strict = strict
         self.abi_choice = abi
         self.deadline = deadline
+        self.x87_enabled = x87
         self.unmodeled: List[Tuple[int, str, str]] = []
         self.abi = resolve(abi, image.fmt) or WIN64
 
@@ -168,16 +200,17 @@ class Lifter:
         self._stack_param_widths: Dict[int, int] = {}
         self._stack_param_fp: Dict[int, int] = {}
         self._stack_fp: Dict[int, int] = {}
+        self._fp_slot_keys: set = set()
         self._stack_note = ""
         self._rsp_valid = True
         self._insn_pos = 0
 
-        lifted = self._pass(cfg)
+        lifted = self._lift_passes(cfg)
         carried = self._loop_carried(cfg, lifted) | self._merge_regs(cfg)
         if carried:
             self.materialize = carried
             self.regvars = {}
-            lifted = self._pass(cfg)
+            lifted = self._lift_passes(cfg)
 
         self._fix_float_returns(lifted)
         ret_expr = self._last_return(lifted)
@@ -263,6 +296,11 @@ class Lifter:
         self.overflow = None
         self.mul_flags = False
         self.nxt_cc = ""
+        self.x87: List[Optional[Expr]] = []
+        self.x87_ok = True
+        self.cmp_fp = False
+        self._x87_failed_pins: set = set()
+        self._x87_plan(cfg)
         self.df = False
         self.uses_fp = False
         self._wb_seq = 0
@@ -278,6 +316,7 @@ class Lifter:
         self._stack_param_widths = {}
         self._stack_param_fp = {}
         self._stack_fp = {}
+        self._fp_slot_keys = set()
         self._stack_note = ""
         self._rsp_valid = True
         self._insn_pos = 0
@@ -310,6 +349,7 @@ class Lifter:
         lifted: Dict[int, LiftedBlock] = {}
         flags_out: Dict[int, Tuple[Optional[Expr], Optional[Expr], Optional[Expr]]] = {}
         out_state: Dict[int, Dict[str, Expr]] = {}
+        x87_out: Dict[int, List[Optional[Expr]]] = {}
         prev = None
         for va in cfg.order:
             blk = cfg.blocks[va]
@@ -331,14 +371,44 @@ class Lifter:
                         agreed = self._flags_agreed(blk, flags_out)
                         self.cmp, self.carry, self.overflow = agreed
                 self._carry_state(blk, out_state, fallthrough)
+                self._x87_carry(blk, x87_out, single)
             lifted[blk.id] = self._lift_block(blk)
+            self._x87_pin_exit(lifted[blk.id], blk)
             flags_out[blk.id] = (self.cmp, self.carry, self.overflow)
             out_state[blk.id] = dict(self.regs)
+            x87_out[blk.id] = list(self.x87)
             prev = blk
         if self._seed_assigns and lifted:
             first = lifted[cfg.blocks[cfg.order[0]].id]
             first.stmts[:0] = self._seed_assigns
         return lifted
+
+    def _x87_carry(self, blk: Block, x87_out: Dict[int, List[Optional[Expr]]],
+                   single: bool) -> None:
+        """
+        Carry the x87 register stack across a block boundary.
+
+        The stack is part of the machine state, but unlike the integer registers
+        it has no fixed names: a value pushed in one block is read by `faddp` in
+        the next one. A single predecessor hands its stack over verbatim. With
+        two or more predecessors the depth may differ per path, so the slots are
+        kept but their values become unknown -- an instruction that reads one of
+        them then prints as unmodeled instead of computing with a value from the
+        wrong path.
+        """
+        if not self.x87_enabled:
+            return
+        preds = blk.pred
+        depth = self._x87_pin_depth.get(blk.id)
+        if depth is not None:
+            self.x87 = [self._st_var(i) for i in range(depth)]
+            return
+        if len(preds) == 1:
+            state = x87_out.get(preds[0])
+            if state is not None:
+                self.x87 = list(state)
+                return
+        self.x87 = [None] * len(self.x87)
 
     def _carry_state(self, blk: Block, out_state: Dict[int, Dict[str, Expr]],
                      fallthrough: bool) -> None:
@@ -681,6 +751,7 @@ class Lifter:
         last_idx = len(blk.insns) - 1
         table = blk.jump_table
         subject: Optional[Expr] = None
+        self._x87_pin(lb)
         for idx, insn in enumerate(blk.insns):
             if self.deadline is not None and (idx & 0x3F) == 0 \
                     and time.monotonic() > self.deadline:
@@ -724,6 +795,12 @@ class Lifter:
                     target="br_fastfail", args=[Const(0x0d, 32)],
                     width=64, addr=0, site=insn.addr)))
                 continue
+
+            if m in X87_MNEMS and self.x87_enabled:
+                x87_stmts = self._handle_x87(insn)
+                if x87_stmts is not None:
+                    lb.stmts.extend(x87_stmts)
+                    continue
 
             if m in JCC_MNEMS:
                 lb.cond = self._build_condition(insn)
@@ -1001,6 +1078,13 @@ class Lifter:
         a, b = self.cmp
         if a is None or b is None:
             return None
+        if self.cmp_fp:
+            call = Call(target="br_x87_unordered", args=[self._simplify(a),
+                                                         self._simplify(b)],
+                        width=32)
+            odd = Binary("!=", call, Const(0, 32), 32)
+            return self._simplify(odd if m in ("jp", "p")
+                                  else Unary("!", odd, 32))
         w = self.cmp_width or 64
         res = self._simplify(Binary("-", self._simplify(a), self._simplify(b), w))
         low = Cast(arg=res, width=8, signed=False)
@@ -1022,6 +1106,7 @@ class Lifter:
         """Turn a compare or test into the pending condition the next jcc consumes."""
         if len(insn.ops) < 2:
             return
+        self.cmp_fp = False
         if insn.mnem in ("ucomiss", "ucomisd", "comiss", "comisd"):
             w = 32 if insn.mnem.endswith("ss") else 64
             a = self._fp_operand(insn.ops[0], insn, w)
@@ -1064,6 +1149,18 @@ class Lifter:
         a, b = self.cmp
         if a is None or b is None:
             return None
+        if self.cmp_fp:
+            a = self._simplify(a)
+            b = self._simplify(b)
+            if op in ("==", "!="):
+                unordered = Call(target="br_x87_unordered", args=[a, b],
+                                 width=32)
+                odd = Binary("!=", unordered, Const(0, 32), 32)
+                equal = Binary("==", a, b, X87_WIDTH)
+                either = Binary("||", equal, odd, 32)
+                cond = either if op == "==" else Unary("!", either, 32)
+                return self._simplify(cond)
+            return self._simplify(Binary(op, a, b, X87_WIDTH))
         a = self._simplify(a)
         b = self._simplify(b)
         width = self.cmp_width or getattr(a, "width", 64) or 64
@@ -1428,7 +1525,8 @@ class Lifter:
                 target = self._address_of(ops[0].mem, insn)
                 if target is not None:
                     w = 32 if m.endswith("mxcsr") else (ops[0].width or 16)
-                    return [Assign(dst=Load(addr=target, width=w), src=reg)]
+                    return [Assign(dst=Load(addr=self._fp_addr(target), width=w),
+                                   src=reg)]
             if m == "fnstsw" and ops[0].kind == "reg":
                 return self._write_operand(ops[0], reg, insn)
             return self._asm(insn)
@@ -1980,6 +2078,380 @@ class Lifter:
             return self._asm(insn)
         return [Assign(dst=dst, src=Call(target="__v_" + m, args=[dst, src], width=128))]
 
+    def _lift_passes(self, cfg: CFG) -> Dict[int, LiftedBlock]:
+        """
+        Lift the blocks, repeating the walk while a merge reads a stale slot.
+
+        A merge can only be trusted with named slots when every predecessor
+        actually wrote them. That is not known before the walk reaches the
+        predecessor, and a predecessor may itself be a merge whose entry was
+        unknown, so the walk runs again with the offending merges demoted to
+        "unknown stack". Three rounds is enough for the shapes real code has.
+        """
+        lifted: Dict[int, LiftedBlock] = {}
+        self._x87_bad = set()
+        for _ in range(3):
+            lifted = self._pass(cfg)
+            if not self.x87_enabled:
+                break
+            failed = self._x87_failed_pins
+            by_id = {blk.id: blk for blk in cfg.blocks.values()}
+            bad = {bid for bid in self._x87_pin_depth
+                   if any(p in failed for p in by_id[bid].pred)}
+            if not bad - self._x87_bad:
+                break
+            self._x87_bad |= bad
+        return lifted
+
+    def _x87_delta(self, blk: Block) -> int:
+        """Net change in x87 stack depth caused by one block."""
+        delta = 0
+        for insn in blk.insns:
+            m = self._mnem(insn)
+            if m in X87_PUSH_MNEMS:
+                delta += 1
+            elif m in X87_POP_MNEMS:
+                delta -= 1
+        return delta
+
+    def _x87_plan(self, cfg: CFG) -> None:
+        """
+        Depth of the x87 stack at every block entry, and which merges get slots.
+
+        The depth is a forward data flow with a conflict rule: two paths that
+        arrive with different depths make the entry unknown, and unknown spreads
+        to everything it feeds, so a block is only ever trusted when every path
+        to it agrees.
+        """
+        self._x87_pin_depth: Dict[int, int] = {}
+        self._x87_entry_depth: Dict[int, int] = {}
+        if not self.x87_enabled:
+            return
+        by_id = {blk.id: blk for blk in cfg.blocks.values()}
+        delta = {bid: self._x87_delta(blk) for bid, blk in by_id.items()}
+        depth: Dict[int, int] = {by_id[cfg.blocks[cfg.order[0]].id].id: 0}
+        bad: set = set()
+        for _ in range(8):
+            changed = False
+            for va in cfg.order:
+                bid = cfg.blocks[va].id
+                if bid in bad or bid not in depth:
+                    continue
+                out = depth[bid] + delta[bid]
+                if out < 0 or out > 8:
+                    depth.pop(bid, None)
+                    bad.add(bid)
+                    changed = True
+                    continue
+                for succ in by_id[bid].succ:
+                    if succ in bad or succ not in by_id:
+                        continue
+                    if succ not in depth:
+                        depth[succ] = out
+                        changed = True
+                    elif depth[succ] != out:
+                        depth.pop(succ, None)
+                        bad.add(succ)
+                        changed = True
+            if not changed:
+                break
+        self._x87_entry_depth = dict(depth)
+        pos = {cfg.blocks[va].id: i for i, va in enumerate(cfg.order)}
+        for bid, d in depth.items():
+            if not (0 < d <= 8) or bid in self._x87_bad:
+                continue
+            preds = by_id[bid].pred
+            if len(preds) > 1:
+                self._x87_pin_depth[bid] = d
+            elif len(preds) == 1 and pos.get(preds[0], -1) > pos[bid]:
+                self._x87_pin_depth[bid] = d
+
+    def _x87_pin_exit(self, lb: LiftedBlock, blk: Block) -> None:
+        """Write the named slots a merge reads, just before the jump to it."""
+        if not self.x87_enabled or not self._x87_pin_depth:
+            return
+        need = 0
+        for succ in blk.succ:
+            depth = self._x87_pin_depth.get(succ)
+            if depth is not None and depth > need:
+                need = depth
+        if not need:
+            return
+        for i in range(need):
+            var = self._st_var(i)
+            value = self.x87[i] if i < len(self.x87) else None
+            if value is None:
+                self._x87_failed_pins.add(blk.id)
+                return
+            if isinstance(value, Var) and value.key == var.key:
+                continue
+            lb.stmts.append(Assign(dst=var, src=self._simplify(value)))
+
+    def _x87_pin(self, lb: LiftedBlock) -> None:
+        """
+        Give every live x87 slot a name at the start of a block.
+
+        A value pushed in one block is read by `faddp` in the next, so the stack
+        has to survive a block boundary. Naming the slots at the entry makes
+        that explicit in the output, and stops an expression from pointing at a
+        stack variable that a later block overwrites.
+        """
+        if not self.x87_enabled or not self.x87:
+            return
+        pinned: List[Optional[Expr]] = []
+        for i, e in enumerate(self.x87):
+            if e is None or (isinstance(e, Var) and e.key.startswith("x87:")):
+                pinned.append(e)
+                continue
+            var = self._st_var(i)
+            lb.stmts.append(Assign(dst=var, src=self._simplify(e)))
+            pinned.append(var)
+        self.x87 = pinned
+
+    @staticmethod
+    def _st_var(i: int) -> Var:
+        """The named slot that holds ST(i) across a block boundary."""
+        return Var(key=f"x87:{i}", name=f"st{i}", width=X87_WIDTH)
+
+    @staticmethod
+    def _st_index(op: Operand) -> Optional[int]:
+        """Register number of an `st(i)` operand, or None for anything else."""
+        if op.kind != "reg" or not op.reg:
+            return None
+        name = op.reg.strip().upper()
+        if not (name.startswith("ST(") and name.endswith(")")):
+            return None
+        try:
+            return int(name[3:-1])
+        except ValueError:
+            return None
+
+    def _x87_top(self, i: int = 0) -> Optional[Expr]:
+        """Value of ST(i), or None when it is not known to be live."""
+        if i < 0 or i >= len(self.x87):
+            return None
+        return self.x87[i]
+
+    def _x87_push(self, value: Optional[Expr]) -> None:
+        """Push a value, giving up on the whole function when the stack overflows."""
+        if value is None:
+            self.x87_ok = False
+            return
+        if len(self.x87) >= 8:
+            self.x87_ok = False
+            self.x87 = [None] * 8
+            return
+        self.x87.insert(0, value)
+
+    def _x87_pop(self) -> Optional[Expr]:
+        """Pop the top of the stack, giving up when it is empty."""
+        if not self.x87:
+            self.x87_ok = False
+            return None
+        return self.x87.pop(0)
+
+    def _x87_mem(self, op: Operand, insn: Insn, fp: bool) -> Optional[Expr]:
+        """Memory operand of an x87 instruction, as a load of the right width."""
+        if op.kind != "mem" or op.mem is None:
+            return None
+        width = op.width or 0
+        if fp:
+            if width not in (32, 64, X87_WIDTH):
+                return None
+            target = self._address_of(op.mem, insn, fp_width=width)
+        else:
+            if width not in (16, 32, 64):
+                return None
+            target = self._address_of(op.mem, insn)
+        if target is None:
+            return None
+        return Load(addr=self._fp_addr(target), width=width, fp=fp)
+
+    def _handle_x87(self, insn: Insn) -> Optional[List[Stmt]]:
+        """Lift one x87 instruction, or return None so it prints as unmodeled."""
+        m = insn.mnem
+        if not self.x87_ok:
+            return None
+        if m in ("fld", "fild"):
+            return self._x87_load(insn)
+        if m in ("fst", "fstp", "fist", "fistp"):
+            return self._x87_store(insn)
+        if m == "fxch":
+            return self._x87_fxch(insn)
+        if m in X87_ARITH:
+            return self._x87_arith(insn)
+        if m in X87_CMP or m in X87_CMP_SW:
+            return self._x87_compare(insn)
+        return self._x87_simple(insn)
+
+    def _x87_load(self, insn: Insn) -> Optional[List[Stmt]]:
+        """`fld` and `fild`: push a value, widening it to 80-bit on the way."""
+        m = insn.mnem
+        if not insn.ops:
+            return None
+        op = insn.ops[0]
+        idx = self._st_index(op)
+        if idx is not None:
+            value = self._x87_top(idx)
+            if value is None:
+                return None
+            self._x87_push(value)
+            return []
+        value = self._x87_mem(op, insn, fp=(m == "fld"))
+        if value is None:
+            return None
+        if m == "fild":
+            signed = Cast(arg=value, width=value.width, signed=True)
+            value = Cast(arg=signed, width=X87_WIDTH, fp=True)
+        elif value.width != X87_WIDTH:
+            value = Cast(arg=value, width=X87_WIDTH, fp=True)
+        self._x87_push(self._simplify(value))
+        return []
+
+    def _x87_store(self, insn: Insn) -> Optional[List[Stmt]]:
+        """`fst`/`fstp`/`fist`/`fistp`: write the top of the stack somewhere."""
+        m = insn.mnem
+        if not insn.ops:
+            return None
+        op = insn.ops[0]
+        value = self._x87_top(0)
+        if value is None:
+            return None
+        pop = m.endswith("p")
+        idx = self._st_index(op)
+        if idx is not None:
+            if idx >= len(self.x87):
+                return None
+            self.x87[idx] = value
+            if pop:
+                self._x87_pop()
+            return []
+        out: List[Stmt]
+        if m in ("fist", "fistp"):
+            target = self._x87_mem(op, insn, fp=False)
+            if target is None:
+                return None
+            call = Call(target=f"br_x87_fistp_{target.width}", args=[value],
+                        width=target.width)
+            out = [Assign(dst=target, src=call)]
+        else:
+            target = self._x87_mem(op, insn, fp=True)
+            if target is None:
+                return None
+            src = value if target.width == X87_WIDTH else Cast(
+                arg=value, width=target.width, fp=True)
+            out = [Assign(dst=target, src=self._simplify(src))]
+        if pop:
+            self._x87_pop()
+        return out
+
+    def _x87_fxch(self, insn: Insn) -> Optional[List[Stmt]]:
+        """`fxch`: swap the top with ST(i). The stack is symbolic, so nothing prints."""
+        if not insn.ops:
+            return None
+        idx = self._st_index(insn.ops[-1])
+        if idx is None:
+            return None
+        if idx == 0:
+            return []
+        if idx >= len(self.x87):
+            return None
+        top, other = self.x87[0], self.x87[idx]
+        if top is None or other is None:
+            return None
+        self.x87[0], self.x87[idx] = other, top
+        return []
+
+    def _x87_arith(self, insn: Insn) -> Optional[List[Stmt]]:
+        """Add, subtract, multiply and divide, including the reversed and popping forms."""
+        op, reverse, pop = X87_ARITH[insn.mnem]
+        mem = [o for o in insn.ops if o.kind == "mem"]
+        if mem:
+            rhs = self._x87_mem(mem[0], insn, fp=True)
+            top = self._x87_top(0)
+            if rhs is None or top is None:
+                return None
+            if rhs.width != X87_WIDTH:
+                rhs = Cast(arg=rhs, width=X87_WIDTH, fp=True)
+            left, right = (rhs, top) if reverse else (top, rhs)
+            self.x87[0] = self._simplify(Binary(op, left, right, X87_WIDTH))
+            return []
+        regs = [i for i in (self._st_index(o) for o in insn.ops) if i is not None]
+        if not regs:
+            if not pop:
+                return None
+            dst_i, src_i = 1, 0
+        elif len(regs) == 1:
+            dst_i, src_i = (regs[0], 0) if pop else (0, regs[0])
+        else:
+            dst_i, src_i = regs[0], regs[1]
+        if pop and dst_i == 0:
+            return None
+        dst = self._x87_top(dst_i)
+        src = self._x87_top(src_i)
+        if dst is None or src is None:
+            return None
+        left, right = (src, dst) if reverse else (dst, src)
+        self.x87[dst_i] = self._simplify(Binary(op, left, right, X87_WIDTH))
+        if pop:
+            self._x87_pop()
+        return []
+
+    def _x87_compare(self, insn: Insn) -> Optional[List[Stmt]]:
+        """
+        `fcomi`/`fucomi` and their popping forms: set the integer flags.
+
+        `fcom`/`fcomp` write the x87 status word instead, and reading it back
+        needs `fnstsw` + `sahf`, which this lifter does not model, so those stay
+        unmodeled rather than pretending the flags are valid.
+        """
+        m = insn.mnem
+        idx = 0
+        if insn.ops:
+            got = self._st_index(insn.ops[0])
+            if got is None:
+                return None
+            idx = got
+        if m in X87_CMP_SW:
+            return None
+        a = self._x87_top(0)
+        b = self._x87_top(idx)
+        if a is None or b is None:
+            return None
+        self.cmp = (self._simplify(a), self._simplify(b))
+        self.cmp_width = X87_WIDTH
+        self.cmp_fp = True
+        self.carry = self._simplify(Binary("<", a, b, X87_WIDTH))
+        self.overflow = Const(0, 64)
+        self.mul_flags = False
+        if m in X87_CMP_POP:
+            self._x87_pop()
+        return []
+
+    def _x87_simple(self, insn: Insn) -> Optional[List[Stmt]]:
+        """The unary and constant-push forms that need no other operand."""
+        m = insn.mnem
+        if m in ("fld1", "fldz"):
+            self._x87_push(Cast(arg=Const(1 if m == "fld1" else 0, 32),
+                                width=X87_WIDTH, fp=True))
+            return []
+        if m == "fldpi":
+            self._x87_push(Call(target="br_x87_pi", args=[], width=X87_WIDTH))
+            return []
+        top = self._x87_top(0)
+        if top is None:
+            return None
+        if m == "fchs":
+            self.x87[0] = self._simplify(Unary("-", top, X87_WIDTH))
+            return []
+        if m == "fabs":
+            self.x87[0] = Call(target="__builtin_fabsl", args=[top], width=X87_WIDTH)
+            return []
+        if m == "fsqrt":
+            self.x87[0] = Call(target="__builtin_sqrtl", args=[top], width=X87_WIDTH)
+            return []
+        return None
+
     def _note_unmodeled(self, insn: Insn) -> str:
         """Record an instruction the model cannot express, and return its text."""
         text = f"{insn.mnem} {insn.op_str}".strip()
@@ -2222,6 +2694,8 @@ class Lifter:
             if isinstance(addr, Global):
                 return addr
             if self._is_stack_var(addr):
+                if addr.key in self._fp_slot_keys:
+                    return Load(addr=AddrOf(target=addr), width=op.width or 64)
                 return addr
             return Load(addr=addr, width=op.width)
         return Const(0)
@@ -2279,7 +2753,13 @@ class Lifter:
             target = self._address_of(op.mem, insn)
             if target is None:
                 return []
-            if isinstance(target, Global) or self._is_stack_var(target):
+            if isinstance(target, Global):
+                return [Assign(dst=target, src=self._simplify(value))]
+            if self._is_stack_var(target):
+                if target.key in self._fp_slot_keys:
+                    return [Assign(dst=Load(addr=AddrOf(target=target),
+                                            width=op.width or 64),
+                                   src=self._simplify(value))]
                 return [Assign(dst=target, src=self._simplify(value))]
             return [Assign(dst=Load(addr=target, width=op.width), src=self._simplify(value))]
         return []
@@ -2543,6 +3023,9 @@ class Lifter:
         if var is None:
             var = Var(key=key, name=f"v_{abs(off):x}", width=width_bits or 64)
             self.stackvars[key] = var
+        if (fp_width is not None and fp_width > 64) or (width_bits or 0) > 64:
+            var.width = max(var.width, 80)
+            self._fp_slot_keys.add(key)
         first_access = off not in self._stack_access
         if is_read is not None:
             self._stack_access.setdefault(off, is_read)

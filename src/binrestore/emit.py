@@ -136,6 +136,8 @@ def is_library(name: str) -> bool:
 
 def type_of(width: int, signed: bool = False, fp: bool = False) -> str:
     """C type for a storage width, signed or floating point."""
+    if width == 80:
+        return "long double"
     if fp:
         return "float" if width <= 32 else "double"
     if width > 64:
