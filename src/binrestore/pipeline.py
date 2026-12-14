@@ -15,7 +15,7 @@ from .cfg import CFG
 from .disasm import Disassembler
 from .emit import annotate_string_comments
 from .lang import render
-from .funcs import Function, FunctionFinder
+from .funcs import DiscoveryTimeout, Function, FunctionFinder
 from .ir import (
     AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, For, Global, If,
     Load, Return, Select, Stmt, Switch, Unary, While, walk_expr,
@@ -128,10 +128,20 @@ class Decompiler:
             i += 1
         return out
 
-    def analyze(self) -> List[Function]:
-        """Run function discovery and remember how long it took."""
+    def analyze(self, timeout: float | None = None) -> List[Function]:
+        """Run function discovery and remember how long it took.
+
+        `timeout` is a wall-clock budget for discovery itself, which on a
+        hundred-megabyte blob can cost more than every later stage together.
+        Once it is spent the scan stops with DiscoveryTimeout instead of
+        continuing quietly and only honouring the budget during lifting.
+        """
         t0 = time.time()
-        self.functions = self.finder.discover(max_funcs=self.max_funcs)
+        self.finder.deadline = (t0 + timeout) if timeout else None
+        try:
+            self.functions = self.finder.discover(max_funcs=self.max_funcs)
+        finally:
+            self.finder.deadline = None
         self.analyze_time = time.time() - t0
         self._data_xrefs = None
         return self.functions

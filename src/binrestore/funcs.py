@@ -14,6 +14,7 @@ This way a stripped release build still yields most real function boundaries.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -23,6 +24,11 @@ from .naming import c_ident
 from .switches import resolve
 
 MAX_INSNS = 500000
+DEADLINE_STRIDE = 64
+
+
+class DiscoveryTimeout(TimeoutError):
+    """Raised when function discovery runs past the caller's budget."""
 
 
 @dataclass
@@ -60,6 +66,19 @@ class FunctionFinder:
         self.functions: Dict[int, Function] = {}
         self._call_targets: Set[int] = set()
         self._symbol_starts: Set[int] = set()
+        self.deadline: Optional[float] = None
+        self._steps = 0
+
+    def _tick(self) -> None:
+        """Count one step and stop the scan once the budget is gone."""
+        if self.deadline is None:
+            return
+        self._steps += 1
+        if self._steps % DEADLINE_STRIDE:
+            return
+        if time.time() > self.deadline:
+            self._steps = 0
+            raise DiscoveryTimeout("timeout exceeded during function discovery")
 
     def discover(self, max_funcs: int = 4000, heuristics: bool = True) -> List[Function]:
         """Run every discovery pass and return the functions in address order."""
@@ -73,12 +92,14 @@ class FunctionFinder:
         )
         seeds = self._collect_seeds()
         for addr, name, kind in seeds:
+            self._tick()
             if len(self.functions) >= max_funcs:
                 break
             self._descend(addr, name, kind)
 
         if heuristics:
             for target in sorted(self._call_targets):
+                self._tick()
                 if len(self.functions) >= max_funcs:
                     break
                 if target in self.functions or not self.image.is_executable(target):
@@ -86,6 +107,7 @@ class FunctionFinder:
                 self._descend(target, "", "func", guess=True)
 
             for start in self._prologue_scan():
+                self._tick()
                 if len(self.functions) >= max_funcs:
                     break
                 if start in self.functions or start in self.claimed:
@@ -139,6 +161,7 @@ class FunctionFinder:
 
                 self.claimed.add(addr)
                 fn.insns.append(insn)
+                self._tick()
 
                 m = insn.mnem
                 if m == "call":

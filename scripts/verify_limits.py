@@ -97,10 +97,9 @@ def main() -> int:
 
     tight = run_cli(["dec", str(TARGET), "--func", "many_cases",
                      "--timeout", "1e-9"])
-    checks.append(("budget stop reported", tight.returncode == 0
-                   and "budget was exhausted" in tight.stderr))
-    checks.append(("budget stop marked", "time budget exhausted" in tight.stdout))
-    checks.append(("budget stop drops body", tight.stdout.count("case 0x") == 0))
+    checks.append(("discovery budget stops the run", tight.returncode == 1))
+    checks.append(("discovery budget names the stage",
+                   "timeout exceeded during function discovery" in tight.stderr))
 
     roomy = run_cli(["dec", str(TARGET), "--func", "many_cases",
                      "--timeout", "30"])
@@ -116,13 +115,13 @@ def main() -> int:
         for f in outdir.iterdir():
             f.unlink()
     written = run_cli(["dec", str(TARGET), "--func", "many_cases",
-                       "--timeout", "1e-9", "--out", str(outdir)])
+                       "--timeout", "30", "--out", str(outdir)])
     produced = sorted(outdir.glob("many_cases*.c"))
-    checks.append(("truncated file written", written.returncode == 0
+    checks.append(("whole file written", written.returncode == 0
                    and len(produced) == 1))
     if produced:
         rc, log = compiles(produced[0], outdir)
-        checks.append(("truncated file compiles", rc == 0))
+        checks.append(("written file compiles", rc == 0))
         if rc != 0:
             print("    " + log.splitlines()[0] if log else "    no compiler log")
 

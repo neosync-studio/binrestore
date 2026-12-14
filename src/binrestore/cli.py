@@ -25,7 +25,7 @@ from typing import List
 from . import __version__
 from .lift import UnmodeledInstruction
 from .loader import BadImage, StrictRejection, UnsupportedFormat
-from .pipeline import Decompiler
+from .pipeline import Decompiler, DiscoveryTimeout
 from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
 
 
@@ -205,7 +205,7 @@ def cmd_dec(args) -> int:
     _loader_warnings(d.image)
     if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
         return 1
-    fns = d.analyze()
+    fns = d.analyze(timeout=args.timeout or None)
 
     if args.all:
         targets = [f for f in fns if f.kind != "thunk" and f.size >= args.min_size]
@@ -583,6 +583,9 @@ def main(argv: List[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     except StrictRejection as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except DiscoveryTimeout as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except BadImage as exc:
