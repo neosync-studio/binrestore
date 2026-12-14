@@ -5,6 +5,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-14
+
+The five defects the 0.5.1 test report listed, one GitHub issue each. No
+default output of `dec` changes: the two behaviour changes are a PE that used
+to be salvaged quietly and a `--timeout` that now also covers discovery.
+
+### Fixed
+- A `MemoryError` carries no message, so the generic handler printed
+  `error: MemoryError:` and stopped at the colon. It is caught separately now:
+  `error: MemoryError: out of memory during decompilation. Try reducing
+  --max-funcs or processing smaller files.` (#4)
+- `differ` counted a function that ran past the budget on both sides as a
+  mismatch and exited 1, even though every comparable input agreed. The
+  original is now run alone over the same inputs first: when it also times out
+  the function prints `[SKIP] function NAME timeout on both sides`, lands under
+  `skipped`, and leaves the exit code alone. Only one-sided slowness still
+  fails. The instruction screen also stops reading `nop` alignment padding as
+  a memory access, which used to exclude every padded loop. (#5)
+- A PE whose NT header cannot be read was mapped as one flat blob at 0x400000
+  with a loader warning and a successful exit. Default behaviour is unchanged,
+  but `--strict-pe` now refuses it: `error: ...` on stderr, exit code 1, and no
+  output directory. (#6)
+- `--timeout` never covered function discovery. On the 348930-instruction
+  sample, 13 of 14.9 seconds were spent scanning before the budget was
+  consulted once. The clock now starts at `analyze()`, `FunctionFinder` ticks a
+  deadline every 64 recorded instructions and every discovery pass, and an
+  overrun stops the run with
+  `error: timeout exceeded during function discovery` and exit code 1. A scan
+  that gives up also drops its half-claimed finder, so a retry on the same
+  `Decompiler` matches a fresh one function for function. (#7)
+- The `-Werror` compile gate treated four libc files as fresh regressions on
+  every run. `scripts/expected_failures.json` lists them together with the
+  tolerated diagnostic; the gate prints `EXPECT <file> (<diagnostic>)` and
+  reports them on the `expected` line of the summary. Anything unlisted still
+  fails, and `--no-expected` ignores the file entirely. (#8)
+
+### Changed
+- `--timeout` now bounds discovery as well, so a budget smaller than the scan
+  aborts the run instead of producing a comment body.
+  `scripts/verify_limits.py` was updated for the new stop point.
+- `scripts/compile_gate.py` gains `--no-emit` (compile what is already in
+  `gate_out`) and no longer deletes `gate_out` when it emits nothing.
+
+### Added
+- `scripts/verify_memory_error.py` (6 checks),
+  `scripts/verify_differ_timeout.py` (11),
+  `scripts/verify_strict_pe.py` (17),
+  `scripts/verify_timeout_discovery.py` (13),
+  `scripts/verify_expected_failures.py` (15).
+- `docs/expected-failures.md`, the reasoning behind each whitelisted file.
+- `docs/release-0.5.2.md`, the release notes and the verification log.
+
 ## [0.5.1] - 2026-12-14
 
 Correctness fixes found by the Linux stress, edge and dangerous-translation

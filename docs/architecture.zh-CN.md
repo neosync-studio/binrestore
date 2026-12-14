@@ -307,7 +307,7 @@ if (cond) goto loc_xxx;
 | 同一寄存器先按 8 位、后按 64 位使用，声明被缩成 `uint8_t` | 变量宽度反复被覆盖 | 宽度只增不减（`max`） |
 | 写在参数上的自增（`add ecx,1; jne`）把入参覆盖掉，导致 CF/OF 表达式自引用 | 回写复用参数变量 | 参数上做回写时改用临时变量 `t1`，参数本身保持原值 |
 | `strings` 只有 ASCII，Windows 的 `L"..."` 全成乱码 | 只扫描单字节可打印区间 | 增加 UTF-16LE 成对扫描，按地址排序合并输出 |
-| 超大函数可能长时间不返回 | 只有指令数/递归深度上限 | `dec --timeout N`：从 CFG 开始计时，结构化每 8 个块检查一次，标签合并、fallthrough 清理和 switch 内联也各查一次；超时的函数只输出 `// time budget exhausted` 加一条 `return`，保证文件仍能编译，CLI 同时在 stderr 提示 |
+| 超大函数可能长时间不返回 | 只有指令数/递归深度上限 | `dec --timeout N`：从 `analyze()` 入口起算；函数发现每记 64 条指令、每趟扫描各查一次，超时直接报 `timeout exceeded during function discovery` 并退出码 1；进入反编译后每 8 个块检查一次，标签合并、fallthrough 清理和 switch 内联也各查一次，超时的函数只输出 `// time budget exhausted` 加一条 `return`，保证文件仍能编译，CLI 同时在 stderr 提示 |
 
 实测（全部函数，`scripts/audit.py`）：
 

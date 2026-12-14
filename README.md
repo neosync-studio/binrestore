@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build v0.5.1. Research code, not a product.
+> Status: preview build v0.5.2. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -172,7 +172,10 @@ error: damaged.exe is truncated: section data runs past the end of the file
 ```
 
 `--ignore-truncated` is the explicit way to say you know the image is short and
-want the salvage output anyway.
+want the salvage output anyway. The mirror case is a PE whose own headers are
+unusable: by default the whole file is mapped as one flat blob at `0x400000`
+with a `headers unusable (...), mapped as flat image` warning, and `--strict-pe`
+turns that salvage into a refusal with exit code 1.
 
 ### Typical session
 
@@ -203,11 +206,15 @@ binrestore dec notepad.exe --func sub_140001cb4 --string-comments
 # opt-in: fold single-write locals and constants into their uses
 binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
 
-# cap the decompilation time per function (seconds, 0 = unlimited)
+# cap the decompilation time per function (seconds, 0 = unlimited);
+# the same budget also bounds function discovery
 binrestore dec notepad.exe --all --timeout 2
 
 # a file that was cut short is refused; override to salvage it
 binrestore dec damaged.exe --ignore-truncated
+
+# refuse a PE whose headers cannot be parsed instead of mapping it flat
+binrestore dec suspicious.dll --strict-pe
 
 # strings, including the wide ones Windows actually uses
 binrestore strings notepad.exe --min 6
@@ -235,7 +242,9 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 
 - Function discovery with three fallbacks: symbol/export tables, recursive
   descent over call targets, prologue pattern scan. A stripped release build still
-  yields most real function boundaries.
+  yields most real function boundaries. `--timeout` arms a deadline inside the
+  scan as well, so a huge text section cannot spend minutes there before the
+  budget is first consulted.
 - Condition recovery across block splits. Compilers routinely put the `cmp`
   in one block and the `jcc` in the next, and reuse one `cmp` for two branches
   (`cmp; ja L1; je L2`). Both shapes now produce real `if`s instead of comments.
@@ -350,7 +359,8 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
   yields a usable image, and a header that cannot be parsed at all falls back to
   a flat mapping instead of an exception. Every degradation is a warning — except
   a section whose data lies past the end of the file, which is refused outright
-  unless you pass `--ignore-truncated`.
+  unless you pass `--ignore-truncated`, and a PE header that cannot be parsed at
+  all, which is refused when `--strict-pe` is set.
 - ELF tables: every `SHT_SYMTAB`/`SHT_DYNSYM` is parsed, functions get their
   real names and sizes, `SHT_RELA`/`SHT_REL` entries with type 6/7 turn GOT slots
   into imports, and each `.plt` stub is named after the slot it jumps through.
@@ -534,7 +544,21 @@ screen  : 11 eligible, 669 skipped
           memory 224, vector 188, call 126, string op 75, not exported 24, indirect call 23, global 8, global write 1
 run     : 11 functions x 64 rounds, 6.4s
           exact 64-bit agree : 11
-OK: 11 function(s), 11 exact, 0 mismatch(es)
+          disagree           : 0
+          skipped            : 0
+OK: 11 function(s), 11 exact, 0 mismatch(es), 0 skipped
+```
+
+A budget that both sides blow past is not a disagreement. When a random 64-bit
+argument sends a loop through a range nobody can finish, the original is just as
+slow as the recovered code, so running the original alone over the same inputs
+decides which case it is. Only one-sided slowness counts against the lift:
+
+```
+[SKIP] function d_rec timeout on both sides (0x13a0)
+[SKIP] function d_tail timeout on both sides (0x13d0)
+
+OK: 7 function(s), 5 exact, 0 mismatch(es), 2 skipped
 ```
 
 Add `--explain` to see which functions the screen dropped and why. Each row is one
@@ -572,12 +596,18 @@ compare would fail on garbage. Every function is therefore compared at 64, 32,
 
 Isolation. Each function gets its own subprocess
 (`python -m binrestore.diffexec --worker job.json`). A wrong prototype that
-segfaults costs one function, not the run.
+segfaults costs one function, not the run. A timeout is settled by a second
+subprocess that runs the original alone: if it overruns the same budget, the
+function is skipped rather than counted as a mismatch.
 
 Name collisions. Exports collide with the C runtime the harness links
 against — `fpreset` clashes with mingw's `CRT_fp10.obj`. Such a symbol is
 renamed to `br_g_<addr>` throughout the emitted definition, so the harness keeps
 its own `fpreset`.
+
+Padding. `nop` and its multi-byte forms are alignment filler, not memory reads.
+The instruction screen skips them, which is what lets an alignment-padded loop
+stay eligible.
 
 The corpus is `scripts/diff_corpus.c`: eighteen hand-written integer functions
 covering `switch`, nested `if`, `do/while`, rotates, mixed widths, `div`/`mul`

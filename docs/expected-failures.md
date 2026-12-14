@@ -13,12 +13,12 @@ python scripts/compile_gate.py libc.so.6 -n 3000 --no-expected
 
 Corpus: `libc.so.6`, glibc 2.35, x86-64 Linux, 2,611 emitted files.
 
-| file | diagnostic | why it is tolerated |
-| --- | --- | --- |
-| `sub_f4543.c` | `unused-but-set-parameter` | The parameter is written once and never read again. The write stays because the register is still live for the caller under the SysV ABI; dropping it would change observable machine state. |
-| `xdrrec_skiprecord.c` | `unused-but-set-parameter` | Same shape. The parameter takes a loaded field and only the load's side effect matters, exactly as in the original. |
-| `ttyname_r.c` | `type-limits` | A 32-bit compare against a constant the recovered expression cannot reach, because the original sign-extends first. The compare is faithful; the warning is about a branch our casts made provably dead. |
-| `sub_52f33.c` | `type-limits` | An unsigned compare against zero, produced by an original `test`/`jns` pair. The emitted condition matches the flags the original inspects. |
+| file | diagnostic | issue | why it is tolerated |
+| --- | --- | --- | --- |
+| `sub_f4543.c` | `unused-but-set-parameter` | #8 | The parameter is written once and never read again. The write stays because the register is still live for the caller under the SysV ABI; dropping it would change observable machine state. |
+| `xdrrec_skiprecord.c` | `unused-but-set-parameter` | #8 | Same shape. The parameter takes a loaded field and only the load's side effect matters, exactly as in the original. |
+| `ttyname_r.c` | `type-limits` | #8 | A 32-bit compare against a constant the recovered expression cannot reach, because the original sign-extends first. The compare is faithful; the warning is about a branch our casts made provably dead. |
+| `sub_52f33.c` | `type-limits` | #8 | An unsigned compare against zero, produced by an original `test`/`jns` pair. The emitted condition matches the flags the original inspects. |
 
 ## Rules
 

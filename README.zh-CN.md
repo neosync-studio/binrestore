@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：预览版 v0.4.1。这是研究代码，不是成品。
+> 状态：预览版 v0.5.2。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -145,7 +145,7 @@ error: damaged.exe is truncated: section data runs past the end of the file
        re-copy the file, or pass --ignore-truncated to decompile the salvaged image anyway
 ```
 
-确实知道自己给的是残文件、就要抢救输出时，加 `--ignore-truncated` 显式放行。
+确实知道自己给的是残文件、就要抢救输出时，加 `--ignore-truncated` 显式放行。反过来那种情况是 PE 自己的头不可用：默认整个文件按 `0x400000` 平铺成一块 blob 并给一条 `headers unusable (...), mapped as flat image` 警告，加 `--strict-pe` 就把这种抢救变成退出码 1 的拒载。
 
 典型用法：
 
@@ -162,10 +162,12 @@ binrestore dec notepad.exe --func sub_140001cb4
 binrestore dec notepad.exe --func sub_140001cb4 --string-comments
 # 需要把单次赋值的局部变量和常量折叠进使用点时加 --opt-copy-prop（默认关闭）
 binrestore dec notepad.exe --func sub_140001cb4 --opt-copy-prop
-# 每个函数的反编译时间上限（秒，0 = 不限）；超时会截断并提示
+# 每个函数的反编译时间上限（秒，0 = 不限）；同一个预算也管住函数发现阶段
 binrestore dec notepad.exe --all --timeout 2
 # 文件被截断（节区数据超出文件尾）默认拒载，要抢救时加 --ignore-truncated
 binrestore dec damaged.exe --ignore-truncated
+# PE 头本身解析不了时默认平铺加载；加 --strict-pe 改成直接拒载
+binrestore dec suspicious.dll --strict-pe
 binrestore xref notepad.exe --addr 0x1400270f0
 binrestore xref notepad.exe --addr 0x140027600
 # 数据地址会自动扫描全局读写；代码地址要强制扫描时加 --data
@@ -182,7 +184,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 
 ## 擅长什么
 
-- 函数发现三重兜底：符号/导出表、递归下降跟 `call`、序言特征扫描。即使是 strip 过的 release 版本也能拿到大部分真实边界。
+- 函数发现三重兜底：符号/导出表、递归下降跟 `call`、序言特征扫描。即使是 strip 过的 release 版本也能拿到大部分真实边界。`--timeout` 在扫描阶段也挂上了截止时间，巨大的 `.text` 不会在预算被查询一次之前先耗掉几分钟。
 - 控制流还原：基本块、支配树、自然循环，重建 `if / if-else / while / do-while`。
 - 表达式折叠：寄存器搬运消失，`a * 2 + b` 保留为表达式而不是五条 `mov`。
 - 循环变量实体化：循环内既写又读的寄存器变成真变量，循环体不会是空的。
@@ -199,7 +201,7 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 导入桩按导入名命名：函数体是 `jmp qword ptr [rip + iat]` 的桩（带不带 `endbr64` 都算）直接叫 `puts`，调用方打印 `imp_puts(...)` 而不是 `sub_1800289e0(...)`。
 - 符号修饰只影响显示：`Image.symbols` 保留原始名字并继续作为内部键，新增的 `Image.display_symbols` 只为展示解码常见 Itanium、MSVC 和 Rust 前缀；解码失败原样返回，不会猜出一个不存在的符号。
 - 输出永远合法 C：结构失败时退化成 `label` + `goto`，绝不凭空编造分支。
-- 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告 —— 唯一例外是节区文件数据落在文件尾之外，这种截断镜像默认直接拒载，除非显式加 `--ignore-truncated`。
+- 坏 PE 容错：`pefile` 放弃时按 40 字节结构手写解析节表，`SizeOfRawData` 超出文件就夹到文件尾，节表为空也能给出可用镜像，连头都解析不了就退化成整文件平铺映射而不是抛异常。每一次降级都会留下一条警告 —— 唯一例外是节区文件数据落在文件尾之外，这种截断镜像默认直接拒载，除非显式加 `--ignore-truncated`；连头都解析不了的 PE 在 `--strict-pe` 下同样直接拒载。
 - ELF 符号链路：所有 `SHT_SYMTAB`/`SHT_DYNSYM` 都解析，函数拿到真实名字和大小；`SHT_RELA`/`SHT_REL` 里 6/7 类型把 GOT 槽映射成导入；`.plt` 桩按它跳的 GOT 槽命名。剥符号的 `.so` 也能输出 `imp_puts(...)` 而不是 `sub_1360`。
 - 密集 `switch`：走跳转表的间接跳转会被跟到每个目标（clang 的表里是相对表基址的偏移，
   MSVC 的表里是相对模块基址的偏移，表另有位移），还原成以 case 下标为值的 `switch`，
@@ -344,7 +346,20 @@ screen  : 11 eligible, 669 skipped
           memory 224, vector 188, call 126, string op 75, not exported 24, indirect call 23, global 8, global write 1
 run     : 11 functions x 64 rounds, 6.4s
           exact 64-bit agree : 11
-OK: 11 function(s), 11 exact, 0 mismatch(es)
+          disagree           : 0
+          skipped            : 0
+OK: 11 function(s), 11 exact, 0 mismatch(es), 0 skipped
+```
+
+两边都超预算不算不一致。一个随机 64 位参数把循环推进没人能跑完的范围时，原函数和
+还原出来的代码一样慢，所以单独拿同一组输入再跑一遍原函数，才能判定属于哪种情况。
+只有单边慢才算到 lift 头上：
+
+```
+[SKIP] function d_rec timeout on both sides (0x13a0)
+[SKIP] function d_tail timeout on both sides (0x13d0)
+
+OK: 7 function(s), 5 exact, 0 mismatch(es), 2 skipped
 ```
 
 加 `--explain` 会把被筛掉的函数逐条列出来，带上它命中的全部原因。一眼就能分清
@@ -375,10 +390,14 @@ skipped :
 四个宽度上分别比，只有四个宽度、所有轮次全一致才算 exact。
 
 隔离。每个函数一个子进程（`python -m binrestore.diffexec --worker job.json`），
-原型猜错导致段错误只损失一个函数，不会带走整轮。
+原型猜错导致段错误只损失一个函数，不会带走整轮。超时由第二个子进程单独跑原函数来裁定：
+原函数也在同一个预算里超时，这个函数记 `skipped`，不算进 mismatch。
 
 符号撞名。导出名会和 harness 链接的 C 运行时撞车 —— `fpreset` 撞 mingw 的
 `CRT_fp10.obj`。撞了的符号在生成的定义里整体改名为 `br_g_<addr>`，harness 保留自己的。
+
+对齐填充。`nop` 和它的多字节形式是编译器塞的对齐填充，不是访存。指令筛选会跳过它，
+带对齐填充的循环才留得在可测名单里。
 
 语料是 `scripts/diff_corpus.c`：18 个手写的整数函数，覆盖 `switch`、嵌套 `if`、
 `do/while`、旋转、混合宽度、`div`/`mul` 两半、符号扩展。它挣到了自己的位置 ——
