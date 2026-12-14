@@ -86,14 +86,20 @@ def expected_hit(entry: dict, name: str, log: str) -> bool:
 
 
 def emit(binary: str, outdir: str, limit: int) -> int:
-    """Decompile a binary into a folder, returning the CLI exit code."""
+    """Decompile a binary into a folder, returning the CLI exit code.
+
+    The CLI signals a refusal two ways: a raised `SystemExit` for the argument
+    parser and a returned status for everything it rejects after that (a 32-bit
+    image, a truncated section). Both are read here, because a gate that treats
+    "refused" as "zero files, zero failures" reports OK on a binary it never
+    looked at.
+    """
     argv = ["dec", binary, "--all", "-n", str(limit), "--out", outdir]
     try:
-        cli_main(argv)
+        rc = cli_main(argv)
     except SystemExit as exc:
-        if exc.code not in (0, None):
-            return exc.code or 1
-    return 0
+        return 0 if exc.code in (0, None) else (exc.code or 1)
+    return 0 if rc in (0, None) else int(rc)
 
 
 def main(argv) -> int:
@@ -130,10 +136,19 @@ def main(argv) -> int:
         outdir = os.path.join(root, tag)
         os.makedirs(outdir, exist_ok=True)
         t0 = time.time()
+        rc = 0
         if not args.no_emit:
-            emit(binary, outdir, args.limit)
+            rc = emit(binary, outdir, args.limit)
         files = sorted(glob.glob(os.path.join(outdir, "*.c")))
         bad = 0
+        if rc != 0:
+            bad += 1
+            print("  FAIL %s: decompiling exited %d"
+                  % (os.path.basename(binary), rc))
+        elif not files:
+            bad += 1
+            print("  FAIL %s: nothing was emitted"
+                  % os.path.basename(binary))
         for f in files:
             obj = os.path.join(root, "_obj.o")
             cmd = cc.split() + flags + ["-I", outdir, "-c", "-o", obj, f]
