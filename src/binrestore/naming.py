@@ -192,18 +192,29 @@ def c_ident(name: str, fallback: str = "", reserved_prefix: str = "x_") -> str:
     whose name is already taken by the C library (`free`, `terminate`). Both are
     rewritten here, once, instead of at every emission site.
 
+    Underscores are kept exactly as the linker spelled them. Collapsing runs of
+    them turned `__popcountdi2` into `popcountdi2`, which is legal C and names
+    nothing: a call to a library symbol has to carry that symbol's name or the
+    link fails on a function the reader never touched. `__foo` is a legal
+    identifier, so only the characters a C compiler cannot accept are replaced.
+
     `reserved_prefix` keeps functions and data apart when both are called `free`:
-    the function becomes `x_free`, the data `g_free`.
+    the function becomes `x_free`, the data `g_free`. The same applies to a
+    reserved name with underscores in front of it: the compiler treats `_exit`
+    as its own builtin, declares it `void (int)` and rejects our definition as an
+    incompatible redeclaration, so the leading underscores do not make a name
+    free -- they only stop it from being spelled like the builtin while still
+    being one.
     """
     if not name:
         return fallback
     out = re.sub(r"[^0-9A-Za-z_]", "_", name)
-    out = re.sub(r"_{2,}", "_", out).strip("_")
-    if not out:
+    if not out.strip("_"):
         return fallback
     if out[0].isdigit():
         out = "_" + out
-    if out in RESERVED_NAMES or out.startswith("__"):
+    probe = out.lstrip("_")
+    if out in RESERVED_NAMES or (probe and probe in RESERVED_NAMES):
         out = reserved_prefix + out
     return out
 

@@ -41,7 +41,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   those backends keep their comments; `Lifter(x87=...)` is off for them.
 
 ### Fixed
-- `fnstcw` / `stmxcsr` to a stack slot dereferenced the slot's *value* instead
+- `ah`, `bh`, `ch` and `dh` were read and written as if they were the low byte
+  of the register. They address bits 8..15: `xor $0xff, %ah` is
+  `a2 ^ 0xff00`, and it lifted as `a2 ^ 0xff`. A register operand now carries
+  the high-byte flag, the read shifts down before masking, and the store keeps
+  the rest of the register. `switch_dense` (case 2 is `b ^ 0xFF00`) disagreed on
+  18 of 336 inputs and agrees now.
+- `bswap` is a read-modify-write but was missing from `READ_MODIFY`, so a
+  parameter whose only mention is `bswap %rdi` was never seen as read: the
+  function came out with a local `rdi = 0` in place of the argument and
+  `bswap_rot` returned zero on 317 of 336 inputs. An argument register that has
+  to be read before anything wrote it now binds to the parameter the ABI puts
+  there instead of to a fresh uninitialised local.
+- A binary built with `-fcf-protection` spells an indirect branch
+  `notrack jmp`, and Capstone keeps the prefix in the mnemonic, so the branch was
+  neither a block terminator nor a jump table: the switch fell through into its
+  first case. The prefix is folded away where the instruction is decoded. On
+  `/bin/ls --all` this took the unmodelled backlog from 113 instructions to 3 and
+  the compile gate from 5 failures in 176 files to 0 in 177.
+- An external symbol had its underscores rewritten. `c_ident` collapsed runs of
+  underscores and stripped the ones at either end, so `__popcountdi2` became
+  `popcountdi2`: legal C, names nothing, and the generated file failed to link
+  with `undefined symbol`. Only the characters a C compiler cannot accept are
+  replaced now.
+- A reserved name with underscores in front of it went unrecognised: `_exit`
+  passed the reserved-name test, and the compiler answered
+  `incompatible redeclaration of library function '_exit'` instead of compiling
+  it (`_exit`, `_assert`, `_wassert` in `msvcrt.dll`, 7 files under
+  `-Werror`). The leading underscores do not make a builtin's name free, so the
+  test now also looks at the name with them removed.
   of its address (`*(uint16_t*)((uintptr_t)v3) = fpucw`), which crashed at
   address zero in any function that saved the control word. They now emit
   `*(uint16_t*)&v3`. This is what made `fistp` under a "round toward zero"
@@ -57,9 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The reserved-name table was a hand-written shortlist (20-odd libc names), so
   `naming.py` now carries `GCC_BUILTIN_NAMES`: every symbol of glibc's `libc`,
   `libm` and `pthread` was declared as `unsigned long long NAME()` and the ones
-  gcc calls a builtin were kept -- 513 measured, 512 after the same underscore
-  normalisation `c_ident` applies. `/bin/ls --all` went from 5 failures in 177
-  files to 0, `/bin/cat --all` from 2 in 60 to 0.
+  gcc calls a builtin were kept -- 513 measured. `/bin/ls --all` went from 5
+  failures in 177 files to 0, `/bin/cat --all` from 2 in 60 to 0.
 - A function that calls `setjmp` failed `-Wclobbered` on a local written after
   the call and read after the matching `longjmp` (`sub_de60` in `/bin/ls`).
   Locals are now declared `volatile` when the rendered body calls a
