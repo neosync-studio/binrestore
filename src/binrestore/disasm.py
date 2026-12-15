@@ -61,6 +61,25 @@ STACK_REG = "RSP"
 FRAME_REG = "RBP"
 
 
+FOLDED_PREFIXES = ("notrack",)
+
+
+def _bare_mnem(mnem: str) -> str:
+    """Mnemonic without the CET prefix Capstone folds into it.
+
+    A binary built with `-fcf-protection` spells an indirect branch
+    `notrack jmp`. The branch is an ordinary indirect jump; leaving the prefix
+    in the mnemonic made every consumer miss it, including the control-flow
+    splitter, which then treated the dispatch as an ordinary fall through.
+    `lock` and `rep` stay: the lifter reads them for their own meaning.
+    """
+    text = (mnem or "").lower()
+    parts = text.split()
+    if len(parts) > 1 and parts[0] in FOLDED_PREFIXES:
+        return parts[-1]
+    return text
+
+
 def canon_reg(name: str, bits: int = 64) -> str:
     """Upper-case name of the register the operand really writes."""
     low = name.lower()
@@ -106,6 +125,7 @@ class Operand:
     imm: int = 0
     mem: Optional[MemRef] = None
     width: int = 64
+    hi8: bool = False
 
 
 @dataclass
@@ -201,6 +221,7 @@ class Disassembler:
                     ops.append(Operand(
                         kind="reg", reg=canon_reg(name),
                         width=reg_width(name) or 64,
+                        hi8=name.lower() in ("ah", "bh", "ch", "dh"),
                     ))
                 elif op.type == capstone.x86.X86_OP_IMM:
                     ops.append(Operand(kind="imm", imm=op.imm, width=op.size * 8 or 64))
@@ -225,7 +246,7 @@ class Disassembler:
             return Insn(
                 addr=cs_insn.address,
                 size=cs_insn.size,
-                mnem=cs_insn.mnemonic.lower(),
+                mnem=_bare_mnem(cs_insn.mnemonic),
                 op_str=cs_insn.op_str,
                 raw=bytes(cs_insn.bytes),
                 ops=ops,
@@ -235,7 +256,7 @@ class Disassembler:
             return Insn(
                 addr=cs_insn.address,
                 size=cs_insn.size,
-                mnem=cs_insn.mnemonic.lower(),
+                mnem=_bare_mnem(cs_insn.mnemonic),
                 op_str=cs_insn.op_str,
                 raw=bytes(cs_insn.bytes),
                 ops=[],

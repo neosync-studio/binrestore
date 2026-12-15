@@ -248,9 +248,20 @@ def _readonly_table(image: Image, table_at: int) -> bool:
     return bool(section and not section.writable)
 
 
+def bare_mnem(mnem: str) -> str:
+    """Mnemonic without the legacy prefixes Capstone folds into it.
+
+    A CET-enabled binary spells an indirect jump `notrack jmp`, and a `lock`
+    prefix reaches the mnemonic the same way. Every dispatch check wants the
+    instruction itself, not the prefix.
+    """
+    parts = (mnem or "").lower().split()
+    return parts[-1] if parts else ""
+
+
 def resolve(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
     """Recover the jump table behind an indirect `jmp`, or None when it is not one."""
-    if (jmp.mnem or "").lower() not in ("jmp", "ljmp") or not jmp.ops:
+    if bare_mnem(jmp.mnem) not in ("jmp", "ljmp") or not jmp.ops:
         return None
     op = jmp.ops[0]
 
