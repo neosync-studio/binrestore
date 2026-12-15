@@ -344,6 +344,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing else leaving the eligible set. `scripts/verify_differ_skip.py`
   pins all three: 15 checks on Windows, the three direct classifier checks
   and the two static skips on Linux too.
+- Dense switch tables that index through a register base were not recognised,
+  which is the shape gcc -O0 -fPIC emits: `lea rdx, [rax*4]; lea rax,
+  [rip+table]; mov eax, [rdx+rax]; cdqe; lea rdx, [rip+table]; add rax, rdx;
+  jmp rax`. The load has scale 1 and the last write to the index register is
+  `cdqe`, so the table lookup found nothing. The resolver now reads the index
+  through `cdqe` / `cwde` / `movsxd` / `movsx` copies, takes the scale from
+  the separate `lea` (`shl`) that produced it, and matches the guard compare
+  against frame slots, globals (`cmp dword ptr [rip+x], 4`) and byte
+  registers, following `movzx` / `movsx` copies. `JumpTable` gains `signed`,
+  `index_addr` and `confidence` (besides `site`, `index`, `entry_size`,
+  `cases`) and `MAX_CASES` rises from 4096 to 65536. On `/bin/ls` `0x6c9b`
+  (73 cases) and `0x1186f` (5 cases) resolve; a 20000-case gcc switch
+  decompiles to 20000 `case` lines in about 7 s at 144 MB peak on the Linux
+  VM (previously out of memory at 56 s). That needed three quadratic paths
+  gone: dominators are computed by the Cooper algorithm over reverse
+  postorder, and the switch inliner no longer scans labels and blocks
+  linearly. `scripts/verify_jumptable.py`: 22 checks.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

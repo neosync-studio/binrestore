@@ -211,26 +211,57 @@ class CFG:
                         "_exit", "__assert_fail", "raise_exception")
 
     def dominators(self) -> Dict[int, Set[int]]:
-        """Iterative dominator sets (Cooper's algorithm); block counts are small."""
-        reachable = self.reachable()
-        dom = {b: set(reachable) for b in reachable}
+        """Dominator sets in reverse postorder (Cooper's algorithm).
+
+        The sets stay small in the order blocks are first visited -- a switch
+        arm's dominators are the blocks on the dispatch path plus itself -- so
+        a twenty-thousand-arm table no longer allocates one full-block set per
+        arm, which used to exhaust memory before any loop was even looked for.
+        """
         if self.entry_block is None:
-            return dom
-        dom[self.entry_block] = {self.entry_block}
+            return {}
+        rpo = self._reverse_postorder()
+        reachable = set(rpo)
+        dom: Dict[int, Set[int]] = {self.entry_block: {self.entry_block}}
         changed = True
         while changed:
             changed = False
-            for b in reachable:
-                if b == self.entry_block:
-                    continue
+            for b in rpo[1:]:
                 preds = [p for p in self.id_map[b].pred if p in reachable]
-                if not preds:
+                new: Optional[Set[int]] = None
+                for p in preds:
+                    known = dom.get(p)
+                    if known is None:
+                        continue
+                    new = set(known) if new is None else (new & known)
+                if new is None:
                     continue
-                new = set.intersection(*[dom[p] for p in preds]) | {b}
-                if new != dom[b]:
+                new.add(b)
+                if dom.get(b) != new:
                     dom[b] = new
                     changed = True
         return dom
+
+    def _reverse_postorder(self) -> List[int]:
+        """Block ids reachable from the entry, in reverse postorder."""
+        if self.entry_block is None:
+            return []
+        seen = {self.entry_block}
+        post: List[int] = []
+        stack: List[tuple] = [(self.entry_block, 0)]
+        while stack:
+            bid, i = stack[-1]
+            succ = self.id_map[bid].succ
+            if i < len(succ):
+                stack[-1] = (bid, i + 1)
+                nxt = succ[i]
+                if nxt not in seen:
+                    seen.add(nxt)
+                    stack.append((nxt, 0))
+            else:
+                post.append(bid)
+                stack.pop()
+        return list(reversed(post))
 
     def reachable(self) -> List[int]:
         """Block ids reachable from the entry point."""

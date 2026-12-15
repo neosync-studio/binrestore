@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .disasm import Insn, canon_reg
 from .loader import Image
@@ -31,10 +31,33 @@ class JumpTable:
     jmp_addr: int
     entry_width: int = 4
     relative: bool = True
+    signed: bool = True
+    index_addr: int = 0
+    confidence: str = "exact"
 
     @property
     def count(self) -> int:
         """Number of entries the table covers."""
+        return len(self.targets)
+
+    @property
+    def site(self) -> int:
+        """Address of the indirect jump that performs the dispatch."""
+        return self.jmp_addr
+
+    @property
+    def index(self) -> str:
+        """Register that carries the case index when the dispatch starts."""
+        return self.index_reg
+
+    @property
+    def entry_size(self) -> int:
+        """Width in bytes of one table entry."""
+        return self.entry_width
+
+    @property
+    def cases(self) -> int:
+        """Number of dispatch arms; same as `count`."""
         return len(self.targets)
 
 
@@ -44,7 +67,7 @@ NOT_A_WRITE = frozenset({
     "ptest", "prefetch", "prefetchnta", "prefetcht0",
 })
 
-MAX_CASES = 4096
+MAX_CASES = 65536
 
 _ALIAS = {
     "eax": "RAX", "ax": "RAX", "al": "RAX", "ah": "RAX",
@@ -136,9 +159,12 @@ def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
 
     Optimised code often copies the index through a temporary register or a
     stack slot before the compare (`mov [rbp-0x10], rax; mov rcx, [rbp-0x10]`).
-    The guard then names a different register than the table load. Follow
-    register and frame-slot copies inside the same linear window, but do not
-    cross a branch; this is deliberately weaker than a general data-flow pass.
+    The guard then names a different register than the table load, and gcc
+    compares a global or a frame slot directly (`cmp [rip+x], 4`). Follow
+    register, frame-slot and global copies inside the same linear window, but
+    do not cross a branch; this is deliberately weaker than a general
+    data-flow pass. `MAX_CASES` bounds how many entries one guard may claim:
+    a misread compare must not make the reader fetch megabytes of image data.
     """
     window = sorted((i for i in insns if i.addr < addr), key=lambda i: i.addr)[-64:]
     group = _value_groups(window)
@@ -147,9 +173,10 @@ def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
         mnem = (insn.mnem or "").lower()
         if mnem not in ("cmp", "sub", "and"):
             continue
-        if len(insn.ops) < 2 or insn.ops[0].kind != "reg" or insn.ops[1].kind != "imm":
+        if len(insn.ops) < 2 or insn.ops[1].kind != "imm":
             continue
-        if _group_key(group, parent(insn.ops[0].reg)) != index:
+        key = _operand_key(insn, insn.ops[0])
+        if key is None or _group_key(group, key) != index:
             continue
         bound = insn.ops[1].imm
         if mnem == "and" and (bound < 1 or bound & (bound + 1)):
@@ -171,13 +198,32 @@ def _group_key(group: Dict[str, str], reg: str) -> str:
     return cur
 
 
+def _slot_key(mem, end: int) -> Optional[str]:
+    """Name a memory location whose value is tracked through copies."""
+    if mem.index:
+        return None
+    if mem.rip_relative:
+        return "@%x" % (end + mem.disp)
+    if mem.base and parent(mem.base) in ("RBP", "RSP"):
+        return "@%s%+d" % (parent(mem.base), mem.disp)
+    return None
+
+
+def _operand_key(insn: Insn, op) -> Optional[str]:
+    """Group key of an operand: its register, or the slot or global it reads."""
+    if op.kind == "reg":
+        return parent(op.reg)
+    if op.kind == "mem" and op.mem is not None:
+        return _slot_key(op.mem, insn.end)
+    return None
+
+
 def _value_groups(insns: List[Insn]) -> Dict[str, str]:
-    """Union copies of a value through registers and simple frame slots."""
+    """Union copies of a value through registers, frame slots and globals."""
     group: Dict[str, str] = {}
-    slot_owner: Dict[tuple, str] = {}
 
     def find(name: str) -> str:
-        """Representative of one register or slot group."""
+        """Representative of one value group."""
         cur = name
         while cur in group and group[cur] != cur:
             cur = group[cur]
@@ -191,26 +237,25 @@ def _value_groups(insns: List[Insn]) -> Dict[str, str]:
 
     for insn in insns:
         mnem = (insn.mnem or "").lower()
-        if mnem not in ("mov", "lea") or len(insn.ops) < 2:
+        if mnem not in ("mov", "lea", "movzx", "movsx", "movsxd") or len(insn.ops) < 2:
             continue
         dst, src = insn.ops[0], insn.ops[1]
         if dst.kind == "reg":
             dst_reg = parent(dst.reg)
             if src.kind == "reg":
+                if mnem == "lea":
+                    continue
                 union(dst_reg, parent(src.reg))
-            elif (src.kind == "mem" and src.mem is not None
-                  and not src.mem.index and src.mem.base
-                  and parent(src.mem.base) in ("RBP", "RSP")):
-                key = (parent(src.mem.base), src.mem.disp)
-                owner = slot_owner.setdefault(key, dst_reg)
-                union(dst_reg, owner)
-        elif (dst.kind == "mem" and dst.mem is not None
-              and not dst.mem.index and dst.mem.base
-              and parent(dst.mem.base) in ("RBP", "RSP")
-              and src.kind == "reg"):
-            key = (parent(dst.mem.base), dst.mem.disp)
-            owner = slot_owner.setdefault(key, parent(src.reg))
-            union(owner, parent(src.reg))
+            elif src.kind == "mem" and src.mem is not None:
+                if mnem == "lea" and src.mem.rip_relative:
+                    continue
+                key = _slot_key(src.mem, insn.end)
+                if key is not None:
+                    union(dst_reg, key)
+        elif dst.kind == "mem" and dst.mem is not None and src.kind == "reg":
+            key = _slot_key(dst.mem, insn.end)
+            if key is not None:
+                union(parent(src.reg), key)
     return group
 
 
@@ -272,6 +317,44 @@ def resolve(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
     return None
 
 
+def _load_write(insns: List[Insn], addr: int, reg: str) -> Optional[Insn]:
+    """The instruction that produced `reg` at `addr`, looking through widening."""
+    insn = _last_write(insns, addr, reg)
+    if insn is None:
+        return None
+    mnem = (insn.mnem or "").lower()
+    if mnem in ("cdqe", "cwde"):
+        return _last_write(insns, insn.addr, reg)
+    if mnem in ("movsxd", "movsx") and len(insn.ops) >= 2 and insn.ops[1].kind == "reg":
+        return _last_write(insns, insn.addr, parent(insn.ops[1].reg))
+    return insn
+
+
+def _scaled_index(insns: List[Insn], addr: int,
+                  reg: str) -> Optional[Tuple[str, int, int]]:
+    """Recover `reg = index * scale` from the instruction that defined it.
+
+    gcc indexes a table by first scaling the case value with a bare `lea`
+    (`lea rdx, [rax*4]`) or a shift, then adding the table base inside the
+    load. Returns the unscaled register, the scale and the defining address.
+    """
+    insn = _last_write(insns, addr, reg)
+    if insn is None:
+        return None
+    mnem = (insn.mnem or "").lower()
+    if mnem == "lea" and len(insn.ops) >= 2 and insn.ops[1].kind == "mem":
+        mem = insn.ops[1].mem
+        if (mem is not None and mem.index and not mem.base and mem.disp == 0
+                and mem.scale in (2, 4, 8)):
+            return parent(mem.index), mem.scale, insn.addr
+        return None
+    if mnem in ("shl", "sal") and len(insn.ops) >= 2 and insn.ops[1].kind == "imm":
+        shift = insn.ops[1].imm
+        if shift in (1, 2, 3):
+            return parent(insn.ops[0].reg), 1 << shift, insn.addr
+    return None
+
+
 def _resolve_relative(insns: List[Insn], jmp: Insn, reg: str,
                       image: Image) -> Optional[JumpTable]:
     """`mov t, [base + idx*w + disp]; add base, t; jmp base` -- offsets, not addresses."""
@@ -284,34 +367,50 @@ def _resolve_relative(insns: List[Insn], jmp: Insn, reg: str,
     if reg not in pair:
         return None
     for offset_reg in pair:
-        load = _last_write(insns, add.addr, offset_reg)
+        load = _load_write(insns, add.addr, offset_reg)
         if load is None or (load.mnem or "").lower() not in ("movsxd", "movslq", "mov"):
             continue
         if len(load.ops) < 2 or load.ops[1].kind != "mem" or load.ops[1].mem is None:
             continue
         mem = load.ops[1].mem
-        if not mem.index or mem.scale not in (2, 4, 8) or not mem.base:
+        if not mem.index or not mem.base:
             continue
-        base_reg = parent(mem.base)
-        if base_reg == offset_reg:
-            continue
-        width = mem.scale
-        base = _value_of(insns, load.addr, base_reg)
-        if base is None:
-            continue
+        signed = (load.mnem or "").lower() in ("movsxd", "movslq")
+        index_addr = 0
+        if mem.scale == 1:
+            base = _value_of(insns, load.addr, parent(mem.index))
+            scaled = _scaled_index(insns, load.addr, parent(mem.base))
+            if base is None or scaled is None:
+                continue
+            index_reg, width, index_addr = scaled
+            other = pair[0] if pair[1] == offset_reg else pair[1]
+            add_base = _value_of(insns, add.addr, other)
+            if add_base is not None:
+                base = add_base
+            signed = True
+        else:
+            base_reg = parent(mem.base)
+            if base_reg == offset_reg or mem.scale not in (2, 4, 8):
+                continue
+            base = _value_of(insns, load.addr, base_reg)
+            if base is None:
+                continue
+            index_reg = parent(mem.index)
+            width = mem.scale
         table_at = base + mem.disp
         if not _readonly_table(image, table_at):
             continue
-        index_reg = parent(mem.index)
         count = _case_count(insns, load.addr, index_reg)
         if count is None:
             continue
         targets = _entries(image, table_at, count, width, base)
         if targets is None or not _plausible(image, targets):
             continue
+        confidence = "exact" if all(image.is_executable(t) for t in targets) else "partial"
         return JumpTable(base=table_at, targets=targets, index_reg=index_reg,
                          load_addr=load.addr, jmp_addr=jmp.addr,
-                         entry_width=width, relative=True)
+                         entry_width=width, relative=True, signed=signed,
+                         index_addr=index_addr, confidence=confidence)
     return None
 
 
@@ -343,6 +442,8 @@ def _resolve_absolute(insns: List[Insn], jmp: Insn, image: Image) -> Optional[Ju
         targets = [int.from_bytes(raw[i * 8:(i + 1) * 8], "little") for i in range(count)]
     if targets is None or not _plausible(image, targets):
         return None
+    confidence = "exact" if all(image.is_executable(t) for t in targets) else "partial"
     return JumpTable(base=base, targets=targets, index_reg=index_reg,
                      load_addr=jmp.addr, jmp_addr=jmp.addr,
-                     entry_width=mem.scale, relative=mem.scale == 4)
+                     entry_width=mem.scale, relative=mem.scale == 4,
+                     signed=mem.scale == 4, confidence=confidence)

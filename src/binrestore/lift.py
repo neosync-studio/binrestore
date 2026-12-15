@@ -785,10 +785,12 @@ class Lifter:
             m = self._mnem(insn)
             self._unsigned_cmp = None
             self.mul_flags = False
-            if table is not None and insn.addr == table.load_addr:
-                subject = self.regs.get(table.index_reg)
-            if table is not None and table.load_addr <= insn.addr < table.jmp_addr:
-                continue
+            if table is not None:
+                start = table.index_addr or table.load_addr
+                if insn.addr == start:
+                    subject = self.regs.get(table.index_reg)
+                if start <= insn.addr < table.jmp_addr:
+                    continue
             nxt_is_jcc = (
                 (idx < last_idx and self._mnem(blk.insns[idx + 1]) in JCC_MNEMS)
                 or (idx == last_idx and blk.term == "jcc")

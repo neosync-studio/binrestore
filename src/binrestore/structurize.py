@@ -78,6 +78,12 @@ class Structurer:
         self.labeled = _TrackedSet(self._journal)
         self.expanded = _TrackedSet(self._journal)
         self.labels_used = _TrackedSet(self._journal)
+        self._label_of = {
+            bid: f"loc_{raw.start:x}" for bid, raw in self.cfg.id_map.items()
+        }
+        self._block_from_label = {
+            label: self.cfg.id_map[bid] for bid, label in self._label_of.items()
+        }
         self.dom = self.cfg.dominators()
         self.back_edges = self.cfg.back_edges()
         self.loop_headers = {h for (_t, h) in self.back_edges}
@@ -683,7 +689,7 @@ class Structurer:
 
     def _label(self, block_id: int) -> str:
         """Label name for a block: loc_<address>."""
-        return f"loc_{self.cfg.id_map[block_id].start:x}"
+        return self._label_of[block_id]
 
     def _needs_label(self, bid: int) -> bool:
         """
@@ -840,10 +846,18 @@ class Structurer:
             return False
 
         index = next(i for i, stmt in enumerate(stmts) if stmt is node)
+        label_pos: Dict[str, Tuple[int, int, List[Stmt]]] = {}
+        for i, stmt in enumerate(stmts):
+            if not isinstance(stmt, Label):
+                continue
+            j = i + 1
+            while j < len(stmts) and not isinstance(stmts[j], Label):
+                j += 1
+            label_pos.setdefault(stmt.name, (i, j, list(stmts[i + 1:j])))
         slices: Dict[str, Tuple[int, int, List[Stmt]]] = {}
         join_label: Optional[str] = None
         for label in targets:
-            found = self._label_slice(stmts, label)
+            found = label_pos.get(label)
             if found is None:
                 return False
             start, end, body = found
@@ -953,10 +967,7 @@ class Structurer:
 
     def _block_for_label(self, label: str):
         """Raw CFG block for a generated loc_ label."""
-        for bid, raw in self.cfg.id_map.items():
-            if self._label(bid) == label:
-                return raw
-        return None
+        return self._block_from_label.get(label)
 
     def _label_for_va(self, va: int) -> Optional[str]:
         """Generated label for a block start address."""
