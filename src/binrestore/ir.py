@@ -105,6 +105,7 @@ class Binary(Expr):
     left: Optional[Expr] = None
     right: Optional[Expr] = None
     width: int = 64
+    fp: bool = False
 
     def __repr__(self):
         """Debug form, used by the tests and by traces, never by the emitter."""

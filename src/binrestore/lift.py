@@ -327,6 +327,7 @@ class Lifter:
         self._stack_note = ""
         self._rsp_valid = True
         self._insn_pos = 0
+        self._skip: Set[int] = set()
         self.stackvars = {}
         self.xmm_params: Dict[str, Var] = {}
         self.fp_ret_width: Optional[int] = None
@@ -767,6 +768,8 @@ class Lifter:
         subject: Optional[Expr] = None
         self._x87_pin(lb)
         for idx, insn in enumerate(blk.insns):
+            if insn.addr in self._skip:
+                continue
             if self.deadline is not None and (idx & 0x3F) == 0 \
                     and time.monotonic() > self.deadline:
                 raise TimeoutError(
@@ -809,6 +812,13 @@ class Lifter:
                     target="br_fastfail", args=[Const(0x0d, 32)],
                     width=64, addr=0, site=insn.addr)))
                 continue
+
+            if m in X87_CMP_SW and self.x87_enabled and self._sahf_follows(blk, idx):
+                got = self._x87_compare(insn, sw=True)
+                if got is not None:
+                    self._skip |= {blk.insns[idx + 1].addr, blk.insns[idx + 2].addr}
+                    lb.stmts.extend(got)
+                    continue
 
             if m in X87_MNEMS and self.x87_enabled:
                 x87_stmts = self._handle_x87(insn)
@@ -1174,7 +1184,13 @@ class Lifter:
                 either = Binary("||", equal, odd, 32)
                 cond = either if op == "==" else Unary("!", either, 32)
                 return self._simplify(cond)
-            return self._simplify(Binary(op, a, b, X87_WIDTH))
+            if op in ("<", "<="):
+                return self._simplify(Unary(
+                    "!", Binary(">=" if op == "<" else ">", a, b, X87_WIDTH), 32))
+            cond = self._simplify(Binary(op, a, b, X87_WIDTH))
+            if isinstance(cond, Binary) and cond.op in ("<", ">", "<=", ">="):
+                cond.fp = True
+            return cond
         a = self._simplify(a)
         b = self._simplify(b)
         width = self.cmp_width or getattr(a, "width", 64) or 64
@@ -2313,6 +2329,27 @@ class Lifter:
             return self._x87_compare(insn)
         return self._x87_simple(insn)
 
+    def _sahf_follows(self, blk: Block, idx: int) -> bool:
+        """
+        Is this `fcom`/`fcomp` immediately read back by `fnstsw %ax; sahf`?
+
+        The status word is the only way to see an x87 comparison that did not
+        use `fcomi`, and `sahf` is what moves C0/C2/C3 into CF/PF/ZF. The two
+        instructions have to be the next two in the block: anything between
+        them would mean the status word is being consumed some other way, and
+        the flags this lifter would set no longer describe what the code tests.
+        """
+        if idx + 2 >= len(blk.insns):
+            return False
+        store, load = blk.insns[idx + 1], blk.insns[idx + 2]
+        if self._mnem(store) not in ("fnstsw", "fstsw"):
+            return False
+        if not store.ops or store.ops[0].kind != "reg":
+            return False
+        if canon_reg(store.ops[0].reg) != "RAX":
+            return False
+        return self._mnem(load) == "sahf"
+
     def _x87_load(self, insn: Insn) -> Optional[List[Stmt]]:
         """`fld` and `fild`: push a value, widening it to 80-bit on the way."""
         m = insn.mnem
@@ -2426,13 +2463,17 @@ class Lifter:
             self._x87_pop()
         return []
 
-    def _x87_compare(self, insn: Insn) -> Optional[List[Stmt]]:
+    def _x87_compare(self, insn: Insn, sw: bool = False) -> Optional[List[Stmt]]:
         """
         `fcomi`/`fucomi` and their popping forms: set the integer flags.
 
         `fcom`/`fcomp` write the x87 status word instead, and reading it back
-        needs `fnstsw` + `sahf`, which this lifter does not model, so those stay
-        unmodeled rather than pretending the flags are valid.
+        needs `fnstsw` + `sahf`. Those two instructions together land the
+        status word's C0/C2/C3 in the integer CF/PF/ZF, which is the same
+        comparison `fcomi` puts there directly, so the caller folds the triple
+        into one flag-setting compare and `sw=True` is only passed when it has
+        checked that the `fnstsw %ax; sahf` pair really follows. On its own the
+        instruction stays unmodeled rather than pretending the flags are valid.
         """
         m = insn.mnem
         idx = 0
@@ -2441,7 +2482,7 @@ class Lifter:
             if got is None:
                 return None
             idx = got
-        if m in X87_CMP_SW:
+        if m in X87_CMP_SW and not sw:
             return None
         a = self._x87_top(0)
         b = self._x87_top(idx)

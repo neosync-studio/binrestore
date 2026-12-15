@@ -37,6 +37,8 @@ def negate(e: Optional[Expr]) -> Expr:
     if isinstance(e, Unary) and e.op == "!":
         return e.arg
     if isinstance(e, Binary) and e.op in ("==", "!=", "<", ">", "<=", ">="):
+        if getattr(e, "fp", False):
+            return Unary("!", e, 64)
         inv = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}[e.op]
         return Binary(inv, e.left, e.right, e.width)
     return Unary("!", e, 64)
