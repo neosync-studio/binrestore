@@ -461,7 +461,7 @@ class Lifter:
     READ_MODIFY = frozenset({
         "add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr", "sar",
         "sal", "rol", "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "imul",
-        "xchg", "xadd", "bts", "btr", "btc",
+        "xchg", "xadd", "bts", "btr", "btc", "bswap",
     })
 
     @staticmethod
@@ -2821,6 +2821,10 @@ class Lifter:
     def _read_operand(self, op: Operand, insn: Insn) -> Expr:
         """Read any operand kind into an expression."""
         if op.kind == "reg":
+            if op.hi8:
+                inner = self._read_reg(op.reg, 64)
+                return Binary("&", Binary(">>", inner, Const(8, 64), 64),
+                              Const(0xFF, 64), 64)
             return self._read_reg(op.reg, op.width)
         if op.kind == "imm":
             width = op.width or 64
@@ -2862,6 +2866,8 @@ class Lifter:
                 self._arg_written.add(self._arg_regs.index(op.reg))
             w = op.width or 64
             self._note_write(op.reg, w)
+            if op.hi8:
+                return self._store_partial(op.reg, value, 8, shift=8)
             if w < 32:
                 return self._store_partial(op.reg, value, w)
             if w == 32:
@@ -2900,8 +2906,14 @@ class Lifter:
             return [Assign(dst=Load(addr=target, width=op.width), src=self._simplify(value))]
         return []
 
-    def _store_partial(self, reg: str, value: Expr, w: int) -> List[Stmt]:
-        """Write a byte/word lane and keep the rest of the register."""
+    def _store_partial(self, reg: str, value: Expr, w: int,
+                       shift: int = 0) -> List[Stmt]:
+        """Write a byte/word lane and keep the rest of the register.
+
+        `shift` is 8 for the legacy high-byte registers (`ah`, `bh`, `ch`,
+        `dh`): they address the second byte of the same register `al` names the
+        first byte of, and were modelled as if they were that first byte.
+        """
         canon = canon_reg(reg)
         var = self._reg_var(canon)
         var.width = 64
@@ -2910,10 +2922,14 @@ class Lifter:
         if old is not None and old is not var:
             stmts.append(Assign(dst=var, src=self._simplify(old)))
         mask = (1 << w) - 1
+        lane = mask << shift
+        low = Binary("&", Cast(arg=value, width=w, signed=False), Const(mask, 64), 64)
+        if shift:
+            low = Binary("<<", low, Const(shift, 64), 64)
         merged = Binary(
             "|",
-            Binary("&", var, Const((1 << 64) - 1 - mask, 64), 64),
-            Binary("&", Cast(arg=value, width=w, signed=False), Const(mask, 64), 64),
+            Binary("&", var, Const((1 << 64) - 1 - lane, 64), 64),
+            low,
             64,
         )
         stmts.append(Assign(dst=var, src=self._simplify(merged)))
@@ -2992,6 +3008,12 @@ class Lifter:
             if (idx is not None and idx < self.abi.capacity and width < 64
                     and self._last_write.get(name, -1) > self._cur_addr):
                 return Cast(arg=self._param(idx), width=width, signed=False)
+        if name in self._arg_regs and name != "RAX" and name not in self._arg_written:
+            idx = self.abi.int_args.index(name)
+            if idx < self.abi.capacity:
+                var = self._param(idx)
+                self.regs[name] = var
+                return var
         var = Var(key=f"reg:{name}", name=name.lower(), width=width)
         self.regs[name] = var
         return var
