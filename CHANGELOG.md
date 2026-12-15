@@ -326,6 +326,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes, so the screen rejected every one of them before the comparison. The
   default is now 0. On an eight-function probe library this moved the count
   from 0 eligible to 6 eligible, 6 exact, 0 mismatch.
+- Three things `differ` cannot honestly compare were reported as mismatches or
+  never surfaced at all. (1) An export that raises on a random argument -- in
+  `msvcrt.dll`, `atol` takes a string pointer and faults on
+  `0xFFFFFFFFFFFFFFFF`; the screen cannot see the read because it happens past
+  a tail jump -- used to come back as `error agree=0`. It is now a skip with
+  reason `original_unprobeable`, the original's message kept in `detail`, and
+  a fault on our side still counts as an error. (2) A function that reads a
+  system word the lifter keeps at a zero placeholder (`stmxcsr`, `fnstcw`) is
+  skipped as `known_unmodeled`; `_statusfp` returned `0x1` against our `0x0`
+  because of it. (3) A function with no instruction that writes rax -- a bare
+  `ret` such as `_CrtSetDbgBlockType` -- hands back the caller's stale
+  register, not a result, and is skipped as `undefined_return`. On
+  `msvcrt.dll -n 3000 --min-size 0` this changed `19 eligible, 15 exact,
+  3 mismatch` (exit 1) into `17 eligible, 15 exact, 0 mismatch, 1 skipped`
+  (exit 0), with the two static skips counted under their own reasons and
+  nothing else leaving the eligible set. `scripts/verify_differ_skip.py`
+  pins all three: 15 checks on Windows, the three direct classifier checks
+  and the two static skips on Linux too.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

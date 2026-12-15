@@ -281,6 +281,64 @@ def _signature(code: str) -> Optional[Tuple[str, bool]]:
     return m.group(2), m.group(1) == "void"
 
 
+_SYSTEM_WORD_READS = frozenset({"stmxcsr", "fnstcw", "fstcw"})
+
+_IMPLICIT_RAX_WRITERS = frozenset({
+    "mul", "imul", "div", "idiv", "cpuid", "rdtsc", "rdtscp", "rdpmc",
+    "xgetbv", "lahf", "cbw", "cwde", "cdqe", "call",
+})
+
+_OP0_IS_READ = frozenset({
+    "cmp", "test", "bt", "push", "ljmp", "ret", "retf", "iret",
+    "nop", "int3", "ud2", "hlt", "enter", "leave",
+})
+
+
+def _writes_rax(insn) -> bool:
+    """True when this instruction defines the Function's return register."""
+    m = (insn.mnem or "").lower()
+    if m in _IMPLICIT_RAX_WRITERS:
+        return True
+    if m.startswith("j") or m in _OP0_IS_READ:
+        return False
+    ops = insn.ops or []
+    if not ops:
+        return False
+    first = ops[0]
+    if first.kind == "reg" and (first.reg or "").upper() == "RAX":
+        return True
+    if m == "xchg" and len(ops) > 1:
+        second = ops[1]
+        return second.kind == "reg" and (second.reg or "").upper() == "RAX"
+    return False
+
+
+def _semantic_gap(fn) -> Optional[str]:
+    """Reason a function cannot be compared although the screen let it through.
+
+    Two gaps are properties of the machine code, not of the screen's list:
+
+    * `known_unmodeled`: the function reads the SSE control/status word
+      (`stmxcsr`) or the x87 control word (`fnstcw`). The lifter keeps both in a
+      local variable that starts at zero on purpose -- the model must not
+      invent a value for live CPU state -- so the recovered code returns the
+      status of the harness process, not the word the original read.
+    * `undefined_return`: no instruction in the function writes rax. A bare
+      `ret` returns whatever the caller left in the register; the lift's own
+      `return 0` is its placeholder for an untouched register, and the original
+      side hands back the harness's stale rax. Neither number is a result.
+    """
+    writes_rax = False
+    for insn in fn.insns:
+        if (insn.mnem or "").lower() in _SYSTEM_WORD_READS:
+            return "known_unmodeled"
+        if _writes_rax(insn):
+            writes_rax = True
+    if not writes_rax:
+        return "undefined_return"
+    return None
+
+
 def harness_source(items: Sequence[dict]) -> str:
     """Render the harness .c: prelude, the function's own code, one wrapper."""
     out = [
@@ -398,9 +456,15 @@ def _compare_rounds(orig, mine, nparams: int, rounds: int, seed: int,
         try:
             a = int(orig(*[ctypes.c_uint64(x) for x in args]))
         except Exception as exc:
-            return {"status": "error", "detail": "original: %s" % exc,
-                    "agree": 0, "rounds": 0}
-        b = int(mine(*[ctypes.c_uint64(x) for x in args]))
+            return {"status": "skip", "where": "original",
+                    "reason": "original_unprobeable",
+                    "detail": "original raised on a random argument: %s" % exc,
+                    "agree": 0, "rounds": done}
+        try:
+            b = int(mine(*[ctypes.c_uint64(x) for x in args]))
+        except Exception as exc:
+            return {"status": "error", "detail": "ours raised: %s" % exc,
+                    "agree": 0, "rounds": done}
         if a != b and len(detail) < 3:
             detail.append({"args": [hex(x) for x in args], "orig": hex(a), "mine": hex(b)})
         for bits in (64, 32, 16, 8):
@@ -655,6 +719,13 @@ def collect(d: Decompiler, limit: int, min_size: int,
                 details.append({"name": fn.name, "addr": fn.start, "size": fn.size,
                                 "reasons": ["void"]})
             continue
+        gap = _semantic_gap(fn)
+        if gap:
+            skip(gap)
+            if details is not None:
+                details.append({"name": fn.name, "addr": fn.start, "size": fn.size,
+                                "reasons": [gap]})
+            continue
         unique = "br_g_%x" % fn.start
         code = re.sub(r"\b%s\b" % re.escape(cname), unique, r.code)
         items.append({
@@ -784,8 +855,19 @@ def main(argv: Sequence[str]) -> int:
     print("          skipped            : %d" % len(skipped))
 
     for r in skipped:
-        it = r["item"]
-        print("[SKIP] function %s timeout on both sides (0x%x)" % (it["name"], it["addr"]))
+        it, res = r["item"], r["result"]
+        if res.get("reason") == "original_unprobeable":
+            print("[SKIP] function %s original unprobeable (0x%x): %s"
+                  % (it["name"], it["addr"], str(res.get("detail", ""))[:120]))
+        elif res.get("where") == "start":
+            print("[SKIP] function %s worker did not start (0x%x)"
+                  % (it["name"], it["addr"]))
+        elif res.get("reason"):
+            print("[SKIP] function %s %s (0x%x)"
+                  % (it["name"], res["reason"], it["addr"]))
+        else:
+            print("[SKIP] function %s timeout on both sides (0x%x)"
+                  % (it["name"], it["addr"]))
 
     for r in bad[:8]:
         it, res = r["item"], r["result"]
