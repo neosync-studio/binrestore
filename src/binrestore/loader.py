@@ -79,6 +79,7 @@ class Image:
     is_dll: bool = False
     subsystem: str = ""
     relocs: Dict[int, int] = field(default_factory=dict)
+    init_array: List[int] = field(default_factory=list)
     symbol_sizes: Dict[int, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     truncated: bool = False
@@ -854,10 +855,33 @@ def _load_elf(path: str) -> Image:
     _elf_relocations(blob, raw, tables, bits, endian, image.imports,
                      image.relocs, warnings)
     _elf_plt(image)
+    image.init_array = _elf_init_array(image, bits, endian)
     image.display_symbols = {
         va: demangle(name) for va, name in image.symbols.items()
     }
     return image
+
+
+def _elf_init_array(image: Image, bits: int, endian: str) -> List[int]:
+    """Pointers stored in `.init_array`: functions the loader calls, not code called by code.
+
+    These are real function entry points that nothing in `.text` references, so a
+    recursive descent over call targets cannot reach them, and a byte pattern
+    scan guesses at them. The section is a plain array of pointers; read it and
+    keep the values that land in an executable section.
+    """
+    out: List[int] = []
+    width = bits // 8
+    byteorder = "little" if endian in ("<", "little") else "big"
+    for sec in image.sections:
+        if not sec.name.startswith(".init_array"):
+            continue
+        data = sec.data
+        for off in range(0, len(data) - width + 1, width):
+            value = int.from_bytes(data[off:off + width], byteorder)
+            if value and image.is_executable(value):
+                out.append(value)
+    return sorted(set(out))
 
 
 def _load_raw(path: str, base: int = 0x1000, bits: int = 64, arch: str = "x64") -> Image:

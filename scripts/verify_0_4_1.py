@@ -20,6 +20,7 @@ from __future__ import annotations
 import ctypes
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -190,6 +191,7 @@ def check_unique_paths() -> list:
                    len({first, second, third}) == 3))
 
     target = OUT / "batch"
+    shutil.rmtree(target, ignore_errors=True)
     proc = run_cli(["dec", str(OUT / "minmax.dll"), "--all", "--min-size", "0",
                     "--out", str(target)])
     reported = 0

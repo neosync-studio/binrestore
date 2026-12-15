@@ -51,6 +51,7 @@ class CFG:
         self.order: List[int] = []
         self.entry_block: Optional[int] = None
         self.id_map: Dict[int, Block] = {}
+        self.overlapping: List[Tuple[int, int]] = []
 
     def build(self, fn: Function) -> "CFG":
         """Split a function into basic blocks and collect the leaders."""
@@ -72,6 +73,9 @@ class CFG:
             if table is not None:
                 self.tables[insn.addr] = table
                 leaders.update(t for t in table.targets if t in starts)
+                for arm in table.targets:
+                    if arm not in starts and self._inside_instruction(arm, insns):
+                        self._note_overlap(insn.addr, arm)
 
         for insn in insns:
             m = insn.mnem
@@ -79,6 +83,8 @@ class CFG:
                 tgt = self.dis.branch_target(insn)
                 if tgt is not None and tgt in starts:
                     leaders.add(tgt)
+                elif tgt is not None and self._inside_instruction(tgt, insns):
+                    self._note_overlap(insn.addr, tgt)
                 if insn.end in starts:
                     leaders.add(insn.end)
             elif m in ("ret", "retf", "iret", "hlt", "ud2"):
@@ -113,6 +119,33 @@ class CFG:
         self.entry_block = self.blocks[insns[0].addr].id
         self._link()
         return self
+
+    def _note_overlap(self, site: int, target: int) -> None:
+        """Record a branch into the middle of an instruction, once per pair.
+
+        A target that is not a block start is either outside the function, in
+        which case the branch is a tail call, or inside one, in which case two
+        decodings of the same bytes disagree about where an instruction starts.
+        The second is a decoding accident: it used to be dropped without a word.
+        """
+        pair = (site, target)
+        if pair not in self.overlapping:
+            self.overlapping.append(pair)
+
+    @staticmethod
+    def _inside_instruction(target: int, insns: List[Insn]) -> bool:
+        """True when `target` falls strictly inside an instruction of this function."""
+        lo, hi = 0, len(insns) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            insn = insns[mid]
+            if target < insn.addr:
+                hi = mid - 1
+            elif target >= insn.end:
+                lo = mid + 1
+            else:
+                return target != insn.addr
+        return False
 
     def _link(self):
         """Resolve each block's terminator into successor block ids."""

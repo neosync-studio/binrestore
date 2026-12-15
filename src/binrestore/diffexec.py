@@ -43,6 +43,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -381,12 +382,18 @@ def _mask(v: int, bits: int) -> int:
 
 
 def _compare_rounds(orig, mine, nparams: int, rounds: int, seed: int,
-                    addr: int, avoid_zero: bool) -> dict:
+                    addr: int, avoid_zero: bool,
+                    deadline: Optional[float] = None) -> dict:
     """Run both sides for N rounds and report which widths agree."""
     rng = random.Random(seed ^ addr)
     agree = {64: True, 32: True, 16: True, 8: True}
     detail = []
-    for _ in range(rounds):
+    started = time.monotonic()
+    for done in range(rounds):
+        if deadline is not None and time.monotonic() >= deadline:
+            return {"status": "timeout", "phase": "differ", "where": "compute",
+                    "elapsed": round(time.monotonic() - started, 3),
+                    "rounds": done, "agree": 0}
         args = _args_for(rng, nparams, avoid_zero)
         try:
             a = int(orig(*[ctypes.c_uint64(x) for x in args]))
@@ -408,11 +415,16 @@ def _compare_rounds(orig, mine, nparams: int, rounds: int, seed: int,
 
 
 def _compare_original(orig, nparams: int, rounds: int, seed: int,
-                      addr: int, avoid_zero: bool) -> dict:
+                      addr: int, avoid_zero: bool,
+                      deadline: Optional[float] = None) -> dict:
     """Run only the original over the same inputs, to see whether it is slow too."""
     rng = random.Random(seed ^ addr)
     t0 = time.perf_counter()
-    for _ in range(rounds):
+    for done in range(rounds):
+        if deadline is not None and time.monotonic() >= deadline:
+            return {"status": "timeout", "phase": "differ", "where": "compute",
+                    "elapsed": round(time.monotonic() - t0, 3),
+                    "seconds": round(time.perf_counter() - t0, 3), "rounds": done}
         orig(*[ctypes.c_uint64(x) for x in _args_for(rng, nparams, avoid_zero)])
     return {"status": "ok", "seconds": round(time.perf_counter() - t0, 3)}
 
@@ -427,6 +439,13 @@ def run_worker(job_path: str) -> int:
     """Child process: load both libraries and compare one function."""
     with open(job_path, "r", encoding="utf-8") as f:
         job = json.load(f)
+    started = time.monotonic()
+    ready = job.get("ready")
+    if ready:
+        with open(ready, "w", encoding="utf-8") as f:
+            f.write("%.3f" % started)
+    budget = job.get("budget") or 0.0
+    deadline = (started + budget) if budget > 0 else None
     orig = ctypes.CDLL(job["orig"])
     try:
         ofn = getattr(orig, job["export"])
@@ -437,38 +456,97 @@ def run_worker(job_path: str) -> int:
         if job.get("mode") == "orig":
             result = _compare_original(ofn, job["params"], job["rounds"],
                                        job["seed"], job["addr"],
-                                       job["avoid_zero"])
+                                       job["avoid_zero"], deadline)
         else:
             mine = ctypes.CDLL(job["harness"])
             mfn = getattr(mine, "br_test_%x" % job["addr"])
             _set_proto(mfn, job["params"])
             result = _compare_rounds(ofn, mfn, job["params"], job["rounds"],
-                                     job["seed"], job["addr"], job["avoid_zero"])
+                                     job["seed"], job["addr"], job["avoid_zero"],
+                                     deadline)
     with open(job["out"], "w", encoding="utf-8") as f:
         json.dump(result, f)
     return 0
 
 
+def _kill_tree(pid: int) -> None:
+    """Kill a worker and everything it started.
+
+    A ctypes call into a loop that never returns cannot be interrupted from
+    Python, so the deadline the worker checks between rounds is a courtesy and
+    this is the guarantee. Killing only the direct child would leave the
+    harness's own children (a compiler, a loader) holding the pipes open, and
+    the read after the kill would block on them.
+    """
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, timeout=30)
+        return
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def _spawn(python: str, job: dict, timeout: float, src_root: str) -> dict:
-    """Run one worker in a subprocess with a timeout and parse its reply."""
+    """Run one worker in a subprocess with a hard deadline and parse its reply.
+
+    Returns a structured row in every case. A timeout carries `phase`: "start"
+    when the worker never reached its first line of work (so the budget is too
+    small to say anything about the code) and "compute" when it did and then ran
+    over. The caller has to be able to tell those apart, because the first is
+    the machine being slow and the second is the function.
+    """
     fd, path = tempfile.mkstemp(suffix=".json", prefix="br_diff_")
     os.close(fd)
+    job = dict(job)
+    job["ready"] = path + ".ready"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(job, f)
     env = dict(os.environ)
     env["PYTHONPATH"] = src_root + os.pathsep + env.get("PYTHONPATH", "")
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    started = time.monotonic()
+    p = subprocess.Popen([python, "-m", "binrestore.diffexec", "--worker", path],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, env=env, **kwargs)
     try:
-        p = subprocess.run([python, "-m", "binrestore.diffexec", "--worker", path],
-                           capture_output=True, text=True, timeout=timeout, env=env)
-        if p.returncode != 0:
-            tail = (p.stderr or "").strip().splitlines()
-            return {"status": "crash", "detail": tail[-1] if tail else "no output"}
-        with open(job["out"], "r", encoding="utf-8") as f:
-            return json.load(f)
+        out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return {"status": "timeout"}
+        _kill_tree(p.pid)
+        try:
+            out, err = p.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        phase = "compute" if os.path.exists(job["ready"]) else "start"
+        return {"status": "timeout", "phase": "differ", "where": phase,
+                "elapsed": round(time.monotonic() - started, 3)}
     finally:
-        for p_ in (path, job.get("out")):
+        for stream in (p.stdout, p.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+    try:
+        if p.returncode != 0:
+            tail = (err or "").strip().splitlines()
+            return {"status": "crash",
+                    "detail": tail[-1] if tail else "no output",
+                    "elapsed": round(time.monotonic() - started, 3)}
+        with open(job["out"], "r", encoding="utf-8") as f:
+            res = json.load(f)
+        res.setdefault("elapsed", round(time.monotonic() - started, 3))
+        return res
+    finally:
+        for p_ in (path, job["ready"], job.get("out")):
             try:
                 if p_ and os.path.exists(p_):
                     os.unlink(p_)
@@ -485,17 +563,32 @@ def _classify_timeout(job: dict, workdir: str, timeout: float,
     sides are slow. That is not a disagreement, so the function is skipped.
     Only when the original finishes inside the budget and ours does not is the
     recovered code actually at fault, and only then does it count as a mismatch.
+
+    A budget small enough that the worker never reached its first round says
+    nothing at all: the interpreter and the two library loads are all that ran.
+    That case is reported as its own skip so a tight `--timeout` cannot be read
+    as a hang.
     """
+    if job.get("where") == "start":
+        return {"status": "skip", "phase": "differ", "where": "start",
+                "detail": "worker did not start inside %.2fs" % timeout}
     probe = dict(job)
     probe["mode"] = "orig"
+    probe["where"] = None
     probe["out"] = os.path.join(workdir, "probe.json")
     side = _spawn(sys.executable, probe, timeout, src_root)
+    if side.get("status") == "timeout" and side.get("where") == "start":
+        return {"status": "skip", "phase": "differ", "where": "start",
+                "detail": "worker did not start inside %.2fs" % timeout}
     if side.get("status") == "ok":
-        return {"status": "timeout",
+        return {"status": "timeout", "phase": "differ", "where": "compute",
                 "detail": "original finished in %.2fs, ours did not (%.0fs budget)"
                           % (side.get("seconds", 0.0), timeout)}
-    return {"status": "skip",
-            "detail": "timeout on both sides (%.0fs budget)" % timeout}
+    if side.get("status") == "timeout":
+        return {"status": "skip", "phase": "differ", "where": "compute",
+                "detail": "timeout on both sides (%.0fs budget)" % timeout}
+    return {"status": "skip", "phase": "differ", "where": "compute",
+            "detail": "original could not be probed (%s)" % side.get("status")}
 
 
 def collect(d: Decompiler, limit: int, min_size: int,
@@ -667,11 +760,12 @@ def main(argv: Sequence[str]) -> int:
             "orig": os.path.abspath(args.file), "harness": dll, "export": it["export"],
             "addr": it["addr"], "params": it["params"], "rounds": args.rounds,
             "seed": args.seed, "out": os.path.join(workdir, "result.json"),
-            "avoid_zero": it["avoid_zero"],
+            "avoid_zero": it["avoid_zero"], "budget": args.timeout,
         }
         res = _spawn(sys.executable, job, args.timeout, src_root)
         if res.get("status") == "timeout":
-            res = _classify_timeout(job, workdir, args.timeout, src_root)
+            res = _classify_timeout(dict(job, where=res.get("where")), workdir,
+                                    args.timeout, src_root)
         rows.append({"item": it, "result": res})
     elapsed = time.time() - t2
 

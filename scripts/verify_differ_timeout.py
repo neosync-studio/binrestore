@@ -113,6 +113,24 @@ def main() -> int:
     checks.append(("one-sided slowness is a timeout", fast["status"] == "timeout"))
     checks.append(("timeout blames our side", "ours did not" in fast["detail"]))
 
+    never = {"orig": str(TARGET), "harness": str(TARGET), "export": "br_add",
+             "addr": 0x1000, "params": 1, "rounds": 1, "seed": 1,
+             "out": str(OUT / "never.json"), "avoid_zero": False}
+    zero = diffexec._spawn(sys.executable, never, 0.0, str(ROOT / "src"))
+    checks.append(("a zero budget is a timeout", zero.get("status") == "timeout"))
+    checks.append(("zero budget is a startup timeout", zero.get("where") == "start"))
+    checks.append(("timeout row names its phase", zero.get("phase") == "differ"))
+    checks.append(("timeout row carries elapsed",
+                   isinstance(zero.get("elapsed"), float)))
+    checks.append(("startup timeout reads as a skip",
+                   classify(1.0, zero)["status"] == "skip"
+                   and "did not start" in classify(1.0, zero)["detail"]))
+
+    hang = dict(never, out=str(OUT / "hang.json"))
+    stuck = diffexec._spawn(sys.executable, hang, 0.0, str(ROOT / "src"))
+    checks.append(("a killed worker leaves no reply file",
+                   not os.path.exists(hang["out"])))
+
     run = run_cli(["differ", str(TARGET), "--rounds", "4", "--seed", "7",
                    "--timeout", "1", "-n", "8", "--min-size", "4"])
     checks.append(("skipped run passes", run.returncode == 0))

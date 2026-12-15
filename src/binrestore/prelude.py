@@ -83,6 +83,10 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
  *   model keeps every slot it ever saw, so locals are written without being
  *   read and labels survive because a cross jump pointed at them -- mechanical
  *   output, not a defect worth reporting a thousand times per module;
+ * - unused-but-set-parameter (clang only): the same slot can be bound to a
+ *   parameter and then only ever assigned, because the analysis knows the
+ *   caller passes a value there and never sees it read back. That is the same
+ *   mechanical output as the line above, named differently by clang;
  * - deprecated-non-prototype / implicit-function-declaration (clang only):
  *   `extern uint64_t name();` is the only honest prototype for a callee whose
  *   real parameter list is unknown, and C23 turned that spelling into an error.
@@ -98,6 +102,7 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 #  pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #endif
 #if defined(__clang__)
+#  pragma clang diagnostic ignored "-Wunused-but-set-parameter"
 #  pragma clang diagnostic ignored "-Wdeprecated-non-prototype"
 #  pragma clang diagnostic ignored "-Wimplicit-function-declaration"
 #  pragma clang diagnostic ignored "-Wnull-dereference"

@@ -39,8 +39,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the status-word compare).
 - The C backend only. `--lang rust` and `--lang py` have no 80-bit type, so
   those backends keep their comments; `Lifter(x87=...)` is off for them.
+- Function discovery keeps a map of what it could not turn into code, and says
+  so: `dec --report PATH` writes it as JSON (with a `schema_version`, so the
+  counts can be compared between runs) and the same four counts are printed as
+  warnings. `data` is a range that decoded as data (`skipdata`, a failed
+  decode, or a prologue candidate with nothing pointing at it), `sharedtail` is
+  an entry point that lies inside a range already claimed, `anchor` is a walk
+  that stopped at the next known entry point, and `overlapping_code` is a
+  branch whose target is inside an instruction. `--strict-code-map` exits with
+  status 6 when any of them is non-zero, which is what makes a new misalignment
+  a test failure instead of a warning nobody reads.
+- `--no-prologue-scan` turns off the heuristic that finds functions nothing
+  refers to. It is on by default, and a candidate now has to look like a
+  prologue over the following instructions and fall outside every claimed
+  range, so the switch exists to fall back rather than to be the only guard.
+- `.init_array` is read from ELF images and seeded like an entry point, so a
+  function that is only reachable through the table the loader walks is no
+  longer found by luck.
+- `bsf` is modelled, and `shld` / `shrd` take a `cl` count. Both forms existed
+  in the corpus and neither was lifted: discovery only failed to reach them
+  before, so the gap stayed invisible. `bsf` reads as `__ctz` guarded by a
+  non-zero source, because hardware leaves the destination untouched when the
+  source is zero and a bare `__ctz` would answer with the width; `shld` /
+  `shrd` with a register count read `cl`, mask it to the operand width and keep
+  the destination when the count is zero, which is why the value cannot be a
+  plain shift expression. Its immediate form is unchanged. With these, the
+  corpus unmodelled count falls from 129 to 37 -- below the 69 it had before
+  discovery started seeing these functions at all.
 
 ### Fixed
+- A walk that decoded from the wrong offset reported data as code, and the
+  functions it swallowed went missing. `/bin/ls` is the specimen: `0x154c8` is
+  `mov $0x20,%esi`, the walk continues at `0x154ca` -- the third byte of that
+  instruction -- reads `add byte ptr [rax],al`, then a `jle` whose second byte
+  becomes `.byte 0xfe` at `0x154d0`. `sub_98f0` claimed 54 489 bytes where the
+  next entry point is 653 bytes away, `0x154d0` reached stack analysis and the
+  call graph as a function of its own, and 25 real functions behind it were
+  rejected for overlapping a range a misaligned walk had already taken. Three
+  things were missing. Only instruction starts were recorded, never the byte
+  ranges they cover, so nothing could tell "already claimed" from "in the
+  middle of an instruction". A `skipdata` pseudo instruction joined
+  `fn.insns` like any other. And a branch into the middle of an instruction was
+  dropped by the CFG builder without a word.
+  Discovery now works in two passes: every `call` target is collected first,
+  then seeds are descended from entry points, exports, `.init_array` and those
+  references only. A range claimed twice yields to the higher-confidence claim
+  in a fixed order (symbol, reference, prologue -- ties by address, never by
+  dict order), and the walk stops at the next known entry point instead of
+  running through it. A decoded-then-skipped byte is data: it does not enter
+  the instruction stream, the stack analysis or the call graph. On `/bin/ls`
+  this leaves `0x154d0` in no function, `sub_98f0` at 130 bytes, three shared
+  tails and no overlapping branch, and the compile gate at 195 files with no
+  failure (from 176 files and 5). `scripts/verify_code_map.py` holds the line:
+  a hand-written blob whose `jmp` lands inside the `sub` before it must be
+  reported, and the counts above must not grow.
+- `-Wunused-but-set-parameter` failed one file. Clang names it separately from
+  `-Wunused-but-set-variable`, which the prelude already silenced, and the shape
+  it reports is the same mechanical one: a stack slot that the ABI says holds a
+  parameter and that the analysis only ever assigns. `sub_110130d08` in
+  `msvcrt.dll` writes `a12` three times and never reads it. The prelude now
+  silences the clang spelling under `__clang__` beside the others.
 - `ah`, `bh`, `ch` and `dh` were read and written as if they were the low byte
   of the register. They address bits 8..15: `xor $0xff, %ah` is
   `a2 ^ 0xff00`, and it lifted as `a2 ^ 0xff`. A register operand now carries
@@ -70,6 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (`_exit`, `_assert`, `_wassert` in `msvcrt.dll`, 7 files under
   `-Werror`). The leading underscores do not make a builtin's name free, so the
   test now also looks at the name with them removed.
+- `fnstcw` / `stmxcsr` to a stack slot dereferenced the slot's *value* instead
   of its address (`*(uint16_t*)((uintptr_t)v3) = fpucw`), which crashed at
   address zero in any function that saved the control word. They now emit
   `*(uint16_t*)&v3`. This is what made `fistp` under a "round toward zero"
@@ -247,6 +306,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure in its own right: `FAIL: 0 file(s), 1 failed`, exit 1. It is the tool
   the release numbers are taken with, so a green line there has to mean the
   files were compiled. `scripts/verify_gate_status.py` pins it from both sides.
+- `differ` could hang for good. The worker checks a deadline between rounds,
+  but a `ctypes` call into a loop that never returns cannot be interrupted from
+  Python, so that check is a courtesy. The parent now spawns each worker in its
+  own process group, waits with `Popen.communicate(timeout=...)`, and on expiry
+  kills the whole tree (`taskkill /PID <pid> /T /F` on Windows, `killpg` with
+  `SIGKILL` elsewhere) before closing both pipes. `verify_differ_timeout.py`
+  hung for 58 minutes on a 0.2s budget before this.
+- A timeout is now a structured row, not a silent absence:
+  `{"status": "timeout", "phase": "differ", "where": "start"|"compute",
+  "elapsed": 0.21}`. `where` separates a budget so small the worker never
+  reached its first round from one it ran past, so `--timeout 0.2` on a slow
+  machine is reported as "worker did not start inside 0.20s" and skipped
+  instead of being read as a hang or as our code being at fault. The classifier
+  only blames the recovered function when the original side finished and ours
+  did not.
+- `differ` found nothing at all in a `-O2` shared library: its `--min-size`
+  defaulted to 16, and the pure integer functions `-O2` emits are 5 to 14
+  bytes, so the screen rejected every one of them before the comparison. The
+  default is now 0. On an eight-function probe library this moved the count
+  from 0 eligible to 6 eligible, 6 exact, 0 mismatch.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

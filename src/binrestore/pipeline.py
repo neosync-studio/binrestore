@@ -72,6 +72,9 @@ class Decompiler:
         self.lang = lang
         self.analyze_time = 0.0
         self._data_xrefs: Optional[Dict[int, Dict[str, List[str]]]] = None
+        self.code_map: Dict[str, List] = {"overlapping_code": [], "data": [],
+                                          "sharedtail": [], "anchor": []}
+        self.branch_overlaps: List[Tuple[int, int]] = []
 
     def _build_display_globals(self) -> Dict[str, str]:
         """Map raw global names to read-only string labels for rendering."""
@@ -129,7 +132,8 @@ class Decompiler:
             i += 1
         return out
 
-    def analyze(self, timeout: float | None = None) -> List[Function]:
+    def analyze(self, timeout: float | None = None,
+                prologue: bool = True) -> List[Function]:
         """Run function discovery and remember how long it took.
 
         `timeout` is a wall-clock budget for discovery itself, which on a
@@ -145,7 +149,8 @@ class Decompiler:
         t0 = time.time()
         self.finder.deadline = (t0 + timeout) if timeout else None
         try:
-            self.functions = self.finder.discover(max_funcs=self.max_funcs)
+            self.functions = self.finder.discover(max_funcs=self.max_funcs,
+                                                  prologue=prologue)
         except DiscoveryTimeout:
             self.functions = []
             self.finder = FunctionFinder(self.image, self.dis)
@@ -154,6 +159,20 @@ class Decompiler:
             self.finder.deadline = None
         self.analyze_time = time.time() - t0
         self._data_xrefs = None
+        self.code_map = {
+            "overlapping_code": [{"kind": "walk", "addr": addr, "owner": owner,
+                                  "function": start}
+                                 for addr, owner, start in self.finder.overlaps],
+            "data": [{"addr": addr, "reason": reason}
+                     for addr, reason in self.finder.data_hits
+                     if reason != "anchor-boundary"],
+            "anchor": [{"addr": addr, "reason": reason}
+                       for addr, reason in self.finder.data_hits
+                       if reason == "anchor-boundary"],
+            "sharedtail": [{"addr": addr, "owner": owner, "lo": lo, "hi": hi}
+                           for addr, owner, lo, hi in self.finder.sharedtail],
+        }
+        self.branch_overlaps = []
         return self.functions
 
     def find(self, query: str) -> List[Function]:
@@ -187,6 +206,8 @@ class Decompiler:
         deadline = (time.monotonic() + timeout) if timeout else None
         cfg = CFG(self.image, self.dis)
         cfg.build(fn)
+        if cfg.overlapping:
+            self.branch_overlaps.extend(cfg.overlapping)
         try:
             lifted = Lifter(self.image, self.dis, self.image.bits,
                             strict=strict, abi=self.abi,

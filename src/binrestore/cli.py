@@ -18,6 +18,7 @@ quickly:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from typing import List
@@ -182,6 +183,64 @@ def _print_data_refs(result, lang: str) -> None:
         print(f"{comment}   {ref.name} ({ref.access}) @ 0x{ref.addr:x}{tail}")
 
 
+def report_code_map(d, path: str = "") -> int:
+    """Print the code map and return how many findings it holds.
+
+    Discovery stops for three reasons that a reader cannot tell apart in the
+    output -- a branch into the middle of an instruction, a byte range two
+    functions both claim, and a walk that ended on data. Each one used to be
+    silent, so a wrong instruction could reach the call graph with nothing in
+    the log to say so. They are counted here, printed once, and written to a
+    file when `--report` asks for one.
+    """
+    walk = d.code_map.get("overlapping_code", [])
+    branch_sites = set()
+    for site, target in (d.branch_overlaps or []):
+        branch_sites.add(target)
+    walk = [w for w in walk if w["addr"] not in branch_sites]
+    data = d.code_map.get("data", [])
+    shared = d.code_map.get("sharedtail", [])
+    anchors = d.code_map.get("anchor", [])
+    branch = list(d.branch_overlaps or [])
+    total = len(walk) + len(data) + len(shared) + len(branch)
+    if data:
+        first = data[0]
+        warn(f"data: {len(data)} range(s) not decoded as code "
+             f"(e.g. 0x{first['addr']:x} {first['reason']})")
+    if walk or branch:
+        bits = []
+        if walk:
+            bits.append(f"0x{walk[0]['addr']:x} inside an instruction of "
+                        f"0x{walk[0]['owner']:x}")
+        if branch:
+            bits.append(f"0x{branch[0][1]:x} inside an instruction at 0x{branch[0][0]:x}")
+        warn(f"overlapping_code: {len(walk) + len(branch)} site(s) "
+             f"({'; '.join(bits)})")
+    if shared:
+        warn(f"sharedtail: {len(shared)} entry point(s) inside another "
+             f"function (e.g. 0x{shared[0]['addr']:x} in 0x{shared[0]['owner']:x})")
+    if anchors:
+        warn(f"anchor: {len(anchors)} walk(s) stopped at the next known entry "
+             f"point (e.g. 0x{anchors[0]['addr']:x})")
+    if path:
+        payload = {
+            "schema_version": 1,
+            "image": os.path.basename(d.image.path),
+            "functions": len(d.functions),
+            "overlapping_code": walk + [{"kind": "branch", "site": site, "target": target}
+                                        for site, target in branch
+                                        if target not in {w["addr"] for w in walk}],
+            "data": data,
+            "sharedtail": shared,
+            "anchor": anchors,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=1, sort_keys=True)
+            f.write("\n")
+        print(f"wrote code map to {path}")
+    return total
+
+
 def cmd_dec(args) -> int:
     """Decompile one function, or every function into a folder."""
     lang = getattr(args, "lang", "c")
@@ -205,7 +264,8 @@ def cmd_dec(args) -> int:
     _loader_warnings(d.image)
     if _reject_truncated(d.image, getattr(args, "ignore_truncated", False)):
         return 1
-    fns = d.analyze(timeout=args.timeout or None)
+    fns = d.analyze(timeout=args.timeout or None,
+                    prologue=getattr(args, "prologue", True))
 
     if args.all:
         targets = [f for f in fns if f.kind != "thunk" and f.size >= args.min_size]
@@ -282,7 +342,7 @@ def cmd_dec(args) -> int:
                 f.write(r.code + "\n")
             written += 1
         print(f"wrote {written} {lang} file(s) to {args.out}")
-        return 0
+        return _finish_code_map(d, args)
 
     if args.out:
         os.makedirs(args.out, exist_ok=True)
@@ -317,7 +377,7 @@ def cmd_dec(args) -> int:
             warn(f"wrote {written} file(s) for {len(results)} function(s)")
         print(f"wrote {written} file(s) + {os.path.basename(prelude_path)} "
               f"+ {os.path.basename(globals_c)} to {args.out}")
-        return 0
+        return _finish_code_map(d, args)
 
     for r in results:
         print("=" * 78)
@@ -340,6 +400,15 @@ def cmd_dec(args) -> int:
         if not args.all and getattr(args, "refs", True):
             _print_data_refs(r, lang)
         print()
+    return 0
+
+
+def _finish_code_map(d, args) -> int:
+    """Report the code map, and fail the run when `--strict-code-map` asks for it."""
+    total = report_code_map(d, getattr(args, "report", ""))
+    if total and getattr(args, "strict_code_map", False):
+        warn(f"{total} code-map finding(s); --strict-code-map turns that into a failure")
+        return 6
     return 0
 
 
@@ -530,6 +599,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--opt-copy-prop", action="store_true",
                     help="enable conservative local constant/copy propagation "
                          "(default: off)")
+    sp.add_argument("--no-prologue-scan", action="store_false", dest="prologue",
+                    help="do not guess entry points from a prologue byte pattern")
+    sp.add_argument("--report", default="",
+                    help="write the code map (overlapping_code / data / sharedtail) "
+                         "to a JSON file")
+    sp.add_argument("--strict-code-map", action="store_true",
+                    help="exit non-zero when discovery had to reject a branch or "
+                         "stop on data; use in CI to keep the counts from growing")
     sp.set_defaults(handler=cmd_dec)
 
     sp = sub.add_parser("strings", help="extract strings")
@@ -558,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="run recovered functions against the original exports")
     common(sp)
     sp.add_argument("-n", "--limit", type=int, default=300)
-    sp.add_argument("--min-size", type=int, default=16)
+    sp.add_argument("--min-size", type=int, default=0)
     sp.add_argument("--rounds", type=int, default=32,
                     help="random inputs per function")
     sp.add_argument("--seed", type=int, default=1)

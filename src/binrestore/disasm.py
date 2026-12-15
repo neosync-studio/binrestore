@@ -14,7 +14,7 @@ Normalisation matters because:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import capstone
 
@@ -137,6 +137,7 @@ class Insn:
     raw: bytes
     ops: List[Operand] = field(default_factory=list)
     groups: List[str] = field(default_factory=list)
+    is_data: bool = False
 
     @property
     def end(self) -> int:
@@ -179,6 +180,9 @@ class Disassembler:
         self._md = capstone.Cs(arch, mode)
         self._md.detail = True
         self._md.skipdata = True
+        self._md_lite = capstone.Cs(arch, mode)
+        self._md_lite.detail = False
+        self._md_lite.skipdata = True
         self._cache: Dict[int, Insn] = {}
         self.arch = image.arch
 
@@ -196,6 +200,25 @@ class Disassembler:
             if insn:
                 self._cache[va] = insn
                 return insn
+        return None
+
+    def decode_lite(self, va: int) -> Optional[Tuple[str, int, bool]]:
+        """Decode one instruction without its operands.
+
+        Returns `(mnemonic, size, is_data)`. Discovery only needs to know where
+        the instruction ends and whether the bytes are data rather than code, and
+        building the operand list for every candidate costs more than the answer
+        is worth. The handle carries the same `skipdata` setting as `_md`, so a
+        byte sequence that is not code comes back as a pseudo instruction with
+        `is_data` set, exactly as `decode_one` would report it.
+        """
+        if not self.image.is_executable(va):
+            return None
+        buf = self.image.read(va, 15)
+        if not buf:
+            return None
+        for cs_insn in self._md_lite.disasm(buf, va, count=1):
+            return (_bare_mnem(cs_insn.mnemonic), cs_insn.size, cs_insn.id == 0)
         return None
 
     def decode_range(self, start: int, size: int) -> List[Insn]:
@@ -251,6 +274,7 @@ class Disassembler:
                 raw=bytes(cs_insn.bytes),
                 ops=ops,
                 groups=groups,
+                is_data=(cs_insn.id == 0),
             )
         except Exception:
             return Insn(
@@ -260,6 +284,7 @@ class Disassembler:
                 op_str=cs_insn.op_str,
                 raw=bytes(cs_insn.bytes),
                 ops=[],
+                is_data=(cs_insn.id == 0),
             )
 
     def is_terminator(self, insn: Insn) -> bool:

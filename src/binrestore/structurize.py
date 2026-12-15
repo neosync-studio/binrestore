@@ -221,11 +221,12 @@ class Structurer:
                     stmts.append(Goto(label=self._label(t)))
             elif raw.term == "switch":
                 table = raw.jump_table
-                for arm in (table.targets if table is not None else []):
-                    if self.cfg.blocks.get(arm) is None:
-                        stmts.append(Label(name=f"loc_{arm:x}"))
-                        stmts.append(AsmHint(text=f"switch target 0x{arm:x} is not in this function"))
-                        stmts.append(Return(None))
+                outside = sorted({arm for arm in (table.targets if table is not None else [])
+                                  if self.cfg.blocks.get(arm) is None})
+                for arm in outside:
+                    stmts.append(Label(name=f"loc_{arm:x}"))
+                    stmts.append(AsmHint(text=f"switch target 0x{arm:x} is not in this function"))
+                    stmts.append(Return(None))
                 continue
             elif fall is not None:
                 self.labels_used.add(fall)

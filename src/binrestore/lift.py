@@ -1498,6 +1498,15 @@ class Lifter:
             return self._write_operand(ops[0], Call(target=fn, args=[src], width=64),
                                        insn)
 
+        if m == "bsf" and len(ops) == 2:
+            src = self._read_operand(ops[1], insn)
+            w = ops[1].width or ops[0].width or 64
+            dst = self._read_operand(ops[0], insn)
+            nv = Select(cond=Binary("!=", src, Const(0, w), w),
+                        a=Call(target="__ctz%d" % w, args=[src], width=64),
+                        b=dst, width=w)
+            return self._write_operand(ops[0], self._simplify(nv), insn)
+
         if m in ("inc", "dec", "neg", "not") and len(ops) == 1:
             dst = self._read_operand(ops[0], insn)
             if m == "inc":
@@ -1639,7 +1648,24 @@ class Lifter:
         if m in ("shld", "shrd") and len(ops) == 3:
             w = ops[0].width or width
             n = ops[2].imm if ops[2].kind == "imm" else None
-            if not w or n is None or not (0 < n < w):
+            if not w:
+                return self._asm(insn)
+            if n is None and ops[2].kind == "reg":
+                dst = self._read_operand(ops[0], insn)
+                src = self._read_operand(ops[1], insn)
+                cnt = Binary("&", self._read_operand(ops[2], insn),
+                             Const(w - 1, 64), 64)
+                rest = Binary("-", Const(w, 64), cnt, 64)
+                if m == "shld":
+                    nv = Binary("|", Binary("<<", dst, cnt, w),
+                                Binary(">>", src, rest, w), w)
+                else:
+                    nv = Binary("|", Binary(">>", dst, cnt, w),
+                                Binary("<<", src, rest, w), w)
+                nv = Select(cond=Binary("!=", cnt, Const(0, 64), 64), a=nv,
+                            b=dst, width=w)
+                return self._write_operand(ops[0], self._simplify(nv), insn)
+            if n is None or not (0 < n < w):
                 return self._asm(insn)
             dst = self._read_operand(ops[0], insn)
             src = self._read_operand(ops[1], insn)
