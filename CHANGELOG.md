@@ -107,7 +107,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   comparison at all, and a `ja` that tested whatever flags happened to be
   pending. The triple is folded into one flag-setting compare now, and only when
   `fnstsw %ax` and `sahf` are the next two instructions: a status word read any
-  other way (`test $0x400, %ax`) still reports as unmodeled rather than guessing.
+  other way is left to the status-word model below rather than guessed at.
+- `fnstsw %ax` wrote the *control* word. The x87 control word holds the rounding
+  and precision settings; the status word holds the condition codes a compare
+  produced, and `fnstsw` copies the status word. Compilers ask "is this
+  unordered?" without going through `sahf`:
+
+      fcomp %st(1)
+      fnstsw %ax
+      and $0x400, %ax
+      jnz  unordered
+
+  Here the whole comparison sat in C2 (SW bit 10), so AX received a rounding
+  setting and `0x400` was tested against it -- a concrete branch, not an unknown
+  one. The status word is now an expression over the two compared values, with
+  C0 = below-or-unordered (bit 8), C2 = unordered (bit 10) and C3 =
+  equal-or-unordered (bit 14), recorded by `fcom`, `fcomp`, `fucom`, `fucomp`
+  and by `fcomi`/`fucomi`, and `fnstsw`/`fstsw` write it to the register or the
+  memory slot they point at. With no compare pending they stay unmodeled instead
+  of handing out a value, and any other x87 instruction or a block boundary that
+  is not a layout fallthrough clears it, so a stale word is never read.
+- `fcomp`/`fucomp` also popped the x87 stack in the model without removing a
+  slot when the status-word path was taken, and `sw=True` ignored the pop
+  entirely. Both are per-mnemonic now (`fcom` and `fucom` compare without
+  popping), which matters because the next compare reads `st(1)` of whatever is
+  left.
+- `scripts/verify_x87_status_word.py` pins all of it: three assembly fixtures --
+  the `and $0x400` shape, all three condition codes masked at once (`and
+  $0x4700`), and two compares in sequence that only agree if `fcomp` popped --
+  each lifted under `--strict`, recompiled with `-Werror` and executed through
+  ctypes against the original over less, greater, equal, negative and three NaN
+  combinations. The status-word fixture returns the exact bit pattern, so the
+  three codes are checked one by one. 25 checks, 0 failures.
 - Floating-point conditions were negated as if the operands could not be NaN.
   `structurize.negate` turned `!(a > b)` into `a <= b`, which is not the same
   condition when either side is a NaN -- the hardware takes the branch on
