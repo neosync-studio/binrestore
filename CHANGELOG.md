@@ -99,6 +99,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   arithmetic shift, a 32-bit `sar`, `shl` and `shr`, each lifted under `--strict`,
   compiled with `-Werror` and executed through ctypes against the original
   library on inputs that include `-1`, `-7`, `INT64_MIN` and `INT32_MIN`.
+- An x87 comparison that reports through the status word was dropped entirely.
+  `fcom`/`fcomp` write C0/C2/C3 in the x87 status word, `fnstsw %ax` copies the
+  word into AX and `sahf` lands its high half in the integer flags -- SW bit 8 is
+  CF, bit 10 is PF, bit 14 is ZF. Only `fcomi` was modelled, so a function built
+  the older way lifted with `// [WARN] Unmodeled instruction:` on the `fcom`, no
+  comparison at all, and a `ja` that tested whatever flags happened to be
+  pending. The triple is folded into one flag-setting compare now, and only when
+  `fnstsw %ax` and `sahf` are the next two instructions: a status word read any
+  other way (`test $0x400, %ax`) still reports as unmodeled rather than guessing.
+- Floating-point conditions were negated as if the operands could not be NaN.
+  `structurize.negate` turned `!(a > b)` into `a <= b`, which is not the same
+  condition when either side is a NaN -- the hardware takes the branch on
+  unordered, and the rewritten comparison does not. Comparison nodes that came
+  from a floating-point compare now carry `fp` and are left as `!(...)`.
+  `jb`/`jbe` are emitted as the negation of `>=`/`>` for the same reason, since
+  a plain `<` on a NaN is false where the hardware says below-or-unordered.
+- `scripts/verify_x87_sw_compare.py` pins both: a hand-written `fcomp %st(1);
+  fnstsw %ax; sahf; ja` comparing two doubles, lifted under `--strict`,
+  recompiled and executed against the original over greater, less, equal and
+  three NaN combinations.
 - A function that hit the discovery ceiling (`MAX_INSNS`) or failed to lift was
   written as `/* decompilation failed: ... */` and counted as a recovered file.
   `Function.truncated` was set in three places in `funcs.py` and read nowhere, so
