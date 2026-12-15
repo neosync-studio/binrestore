@@ -1001,6 +1001,45 @@ static inline uint64_t __sar64(uint64_t v, uint64_t n)
     return (uint64_t)((int64_t)v >> (n & 0x3fu));
 }
 
+/* `bsr` is the index of the highest set bit; a zero source leaves the
+ * destination untouched on hardware, so zero is what the model returns for it.
+ * `tzcnt` is the low-bit counterpart and is defined at zero: it yields the
+ * operand width. Both are expressed through the builtins, which are the same
+ * instructions when the target has them. */
+static inline uint64_t __bsr16(uint64_t v)
+{
+    uint32_t x = (uint32_t)(uint16_t)v;
+    return x ? (uint64_t)(31u - (uint32_t)__builtin_clz(x)) : 0;
+}
+
+static inline uint64_t __bsr32(uint64_t v)
+{
+    uint32_t x = (uint32_t)v;
+    return x ? (uint64_t)(31u - (uint32_t)__builtin_clz(x)) : 0;
+}
+
+static inline uint64_t __bsr64(uint64_t v)
+{
+    return v ? (uint64_t)(63u - (uint32_t)__builtin_clzll(v)) : 0;
+}
+
+static inline uint64_t __ctz16(uint64_t v)
+{
+    uint32_t x = (uint32_t)(uint16_t)v;
+    return x ? (uint64_t)(uint32_t)__builtin_ctz(x) : 16;
+}
+
+static inline uint64_t __ctz32(uint64_t v)
+{
+    uint32_t x = (uint32_t)v;
+    return x ? (uint64_t)(uint32_t)__builtin_ctz(x) : 32;
+}
+
+static inline uint64_t __ctz64(uint64_t v)
+{
+    return v ? (uint64_t)(uint32_t)__builtin_ctzll(v) : 64;
+}
+
 /* no `#pragma GCC diagnostic pop` on purpose: the diagnostics silenced at the
  * top of the file are the ones the generated code triggers, see the long
  * comment there */
@@ -1054,7 +1093,8 @@ static inline int br_x87_unordered(long double a, long double b)
 
 HELPER_NAMES = frozenset(
     name for name in __import__("re").findall(
-        r"__v_[a-z0-9]+|__mulhi_[su][0-9]+|__sar[0-9]+|br_[a-z0-9_]+", PRELUDE)
+        r"__v_[a-z0-9]+|__mulhi_[su][0-9]+|__sar[0-9]+|__bsr[0-9]+|__ctz[0-9]+"
+        r"|br_[a-z0-9_]+", PRELUDE)
 )
 
 
