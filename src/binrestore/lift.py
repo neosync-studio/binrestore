@@ -839,8 +839,8 @@ class Lifter:
             if m in ("jmp", "ljmp"):
                 if table is not None:
                     self._handle_switch(table, subject, lb.stmts)
-                else:
-                    self._handle_jmp(insn, lb.stmts)
+                elif not self._handle_jmp(insn, lb.stmts):
+                    lb.stmts.append(AsmHint(text=self._note_unmodeled(insn)))
                 continue
 
             if m in ("ret", "retf", "iret", "iretq"):
@@ -1303,14 +1303,21 @@ class Lifter:
         cases = [(groups[t], [Goto(label=f"loc_{t:x}")]) for t in order]
         stmts.append(Switch(value=value, cases=cases, default=[]))
 
-    def _handle_jmp(self, insn: Insn, stmts: List[Stmt]) -> None:
+    def _handle_jmp(self, insn: Insn, stmts: List[Stmt]) -> bool:
         """
         A jump that leaves the function is a tail call, not a control-flow edge.
         Rendering it as `return f(...)` is what turns an import thunk
         (`jmp qword ptr [rip + iat]`) from an empty body into a forwarder.
+
+        Returns False for a dispatch the caller could not recover, so the caller
+        reports it as unmodeled. An index-scaled load out of image data is a
+        jump table; image data is not reproduced in the emitted C -- every
+        global is a zero placeholder -- so calling through that address would
+        dereference zero at run time. Refusing keeps the failure visible
+        instead of inventing a crash that looks like real code.
         """
         if not insn.ops:
-            return
+            return True
         op = insn.ops[0]
         name: Optional[str] = None
         indirect = ""
@@ -1318,11 +1325,13 @@ class Lifter:
 
         if op.kind == "imm":
             if self.fn.start <= op.imm < self.fn.end:
-                return
+                return True
             name = c_ident(self.image.name_at(op.imm) or "", f"sub_{op.imm:x}")
         elif op.kind == "mem":
             slot = self._mem_absolute(op.mem, insn)
             if slot is None:
+                if op.mem is not None and op.mem.index:
+                    return False
                 target_expr = self._address_of(op.mem, insn)
                 name = "(*?)"
                 indirect = "slot"
@@ -1342,13 +1351,16 @@ class Lifter:
                 desc = self._describe(target_expr)
                 name = f"(*({desc}))" if desc != "?" else "(*?)"
                 indirect = "slot"
+            elif val is not None and any(isinstance(n, Load)
+                                         for n in walk_expr(val)):
+                return False
             else:
                 target_expr = val if val is not None else self._reg_var(op.reg)
                 desc = self._describe(target_expr)
                 name = f"(*{desc})" if desc != "?" else "(*?)"
                 indirect = "value"
         if name is None:
-            return
+            return True
 
         args: List[Expr] = []
         for r in self._arg_regs:
@@ -1361,6 +1373,7 @@ class Lifter:
         stmts.append(Return(Call(target=name, args=args, width=64, addr=0,
                                  site=insn.addr, indirect=indirect,
                                  target_expr=target_expr)))
+        return True
 
     @staticmethod
     def _shift(m: str, dst: Expr, count: Expr, width: int) -> Expr:
@@ -1477,6 +1490,13 @@ class Lifter:
             w = ops[0].width or 32
             fn = "__builtin_bswap32" if w <= 32 else "__builtin_bswap64"
             return self._write_operand(ops[0], Call(target=fn, args=[src], width=w), insn)
+
+        if m in ("bsr", "tzcnt") and len(ops) == 2:
+            src = self._read_operand(ops[1], insn)
+            w = ops[1].width or ops[0].width or 64
+            fn = "__bsr%d" % w if m == "bsr" else "__ctz%d" % w
+            return self._write_operand(ops[0], Call(target=fn, args=[src], width=64),
+                                       insn)
 
         if m in ("inc", "dec", "neg", "not") and len(ops) == 1:
             dst = self._read_operand(ops[0], insn)

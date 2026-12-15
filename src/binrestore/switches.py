@@ -124,7 +124,15 @@ def _value_of(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
 
 
 def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
-    """Entries implied by the `cmp`/`sub` guard on the dispatch index.
+    """Entries implied by the guard on the dispatch index.
+
+    Two guards bound a table index. `switch (x)` where `x` is a comparison
+    result compiles to `cmp idx, n` and a jump past the table for anything
+    above it. `switch (x & 7)` needs no compare at all -- the mask is already
+    the bound, so clang and gcc emit `and idx, 7` and index straight into an
+    eight-entry table. Only a mask of the form 2^k - 1 describes a dense table;
+    any other `and` leaves a sparse index whose table size cannot be read off
+    the instruction, and guessing it would invent cases.
 
     Optimised code often copies the index through a temporary register or a
     stack slot before the compare (`mov [rbp-0x10], rax; mov rcx, [rbp-0x10]`).
@@ -136,13 +144,17 @@ def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
     group = _value_groups(window)
     index = _group_key(group, parent(reg))
     for insn in reversed(window):
-        if (insn.mnem or "").lower() not in ("cmp", "sub"):
+        mnem = (insn.mnem or "").lower()
+        if mnem not in ("cmp", "sub", "and"):
             continue
         if len(insn.ops) < 2 or insn.ops[0].kind != "reg" or insn.ops[1].kind != "imm":
             continue
         if _group_key(group, parent(insn.ops[0].reg)) != index:
             continue
-        count = insn.ops[1].imm + 1
+        bound = insn.ops[1].imm
+        if mnem == "and" and (bound < 1 or bound & (bound + 1)):
+            return None
+        count = bound + 1
         if 1 < count <= MAX_CASES:
             return count
         return None
