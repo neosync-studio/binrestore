@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `bsr` and `tzcnt` are modelled (`__bsr16/32/64`, `__ctz16/32/64` in the
+  prelude). `bsr` is what `__builtin_clzll` compiles to, so a popcount written
+  as the SWAR bit-twiddle plus `bsr`/`tzcnt` -- every `__builtin_popcountll`
+  on a target without the `popcnt` instruction -- was an unmodelled
+  instruction. For a zero source `bsr` leaves the destination untouched on
+  hardware; the model returns zero, which is the only value it can state
+  without inventing one. `tzcnt` is defined at zero (it yields the operand
+  width) and is modelled exactly.
 - x87 is modelled. `ST(i)` becomes a `long double` variable, which on x86-64 is
   the same 80-bit format the hardware uses, so `fld` / `fstp` move values
   unchanged and `fadd` / `fmul` round exactly once. Covered: `fld`, `fild`,
@@ -137,8 +145,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   $0x4700`), and two compares in sequence that only agree if `fcomp` popped --
   each lifted under `--strict`, recompiled with `-Werror` and executed through
   ctypes against the original over less, greater, equal, negative and three NaN
-  combinations. The status-word fixture returns the exact bit pattern, so the
-  three codes are checked one by one. 25 checks, 0 failures.
+  combinations. A fourth reads the word through `fstsw`, and a fifth stores it
+  with `fnstsww` and loads it back. The bit-pattern fixture returns the exact
+  word, so the three codes are checked one by one. 33 checks, 0 failures.
+- `switch (x & 7)` recovered nothing. The dispatch guard was read off a
+  `cmp idx, n`, which is what an unoptimised switch emits, but a masked index
+  needs no compare at all -- clang and gcc emit `and ecx, 7` and index straight
+  into an eight-entry table. With no count the table was never recognised, and
+  the text came out as `return ((br_fn)(uintptr_t)(...))(a1, g_180029000)`: a
+  call through `*(uint32_t*)(g_180029000 + idx * 4) + g_180029000`, where
+  `g_180029000` is a tentative zero, so the rebuilt function took an access
+  violation at address zero. `_case_count` now also reads `and reg, 2^k - 1` as
+  the bound (any other mask describes a sparse index, and guessing its size
+  would invent cases), and the same eight-case switch is recovered.
+- An indirect jump the lifter could not resolve became a call. `jmp *rax` where
+  `rax` came from a table read printed as a tail call to a computed address, and
+  an indexed `jmp [base + idx*8]` whose table was not recognised printed as
+  `(*?)`. Both read image data that the emitted C declares as zero, so both
+  produced code that compiles and dereferences null. They now report as
+  unmodeled: visible in the warning count, fatal under `--strict`.
+- A cast to a narrower width dropped the value's 64-bit type. `mov eax, ecx` was
+  printed as `(uint32_t)x`, so `(uint32_t)a + (uint32_t)b` was arithmetic in 32
+  bits -- the carry was discarded before it reached the 64-bit destination.
+  `widening(a, b)` returned `0xffffffff` where the original returns
+  `0x1ffffffff`, on 110 of 336 inputs. Every cast narrower than 64 bits now
+  prints as a truncation wrapped in a widening (`(uint64_t)(uint32_t)x`), which
+  is what the register model already assumed.
+- `scripts/verify_codegen_diff.py` is the first test here that was not written
+  after a defect. Twenty compiler-output shapes -- narrowing, sign extension,
+  mixed-width compares, `cmov`, `bt`, rotate, byte swap, a masked jump table, a
+  counted loop, a 128-bit multiply, a variable shift, `bsr`/`tzcnt`, both float
+  conversions that need no constants -- are compiled at `-O2`, lifted function
+  by function under `--strict`, compiled back with `-Werror`, and called on both
+  sides over 336 integer input pairs and 7 float pairs. It found three of the
+  four defects above (`switch_dense`, the fabricated dispatch call, `widening`)
+  and two coverage gaps (`bsr`, `tzcnt`) in its first run. A shape that does not
+  lift is reported on a coverage line rather than counted as a failure, so the
+  test stays usable while coverage is incomplete: today 19 of 20 shapes execute
+  identically, and `cmpltsd` (the mask-compare form clang emits for a float
+  comparison) is the one still unmodelled.
 - Floating-point conditions were negated as if the operands could not be NaN.
   `structurize.negate` turned `!(a > b)` into `a <= b`, which is not the same
   condition when either side is a NaN -- the hardware takes the branch on
