@@ -35,29 +35,34 @@ OUT = ROOT / "out" / "verify" / "x87_sw_compare"
 SRC = OUT / "sw_cmp.c"
 LIB = OUT / ("sw_cmp.dll" if os.name == "nt" else "sw_cmp.so")
 
-ASM = r'''
-__asm__(".text\n"
-        ".globl sw_gt\n"
-        "sw_gt:\n"
-        "  sub $40, %rsp\n"
-        "  movsd %xmm0, 0(%rsp)\n"
-        "  movsd %xmm1, 8(%rsp)\n"
-        "  fldl 0(%rsp)\n"
-        "  fldl 8(%rsp)\n"
-        "  fcomp %st(1)\n"
-        "  fnstsw %ax\n"
-        "  sahf\n"
-        "  ja 1f\n"
-        "  mov $2, %eax\n"
-        "  jmp 2f\n"
-        "1:\n"
-        "  mov $1, %eax\n"
-        "2:\n"
-        "  add $40, %rsp\n"
-        "  ret\n");
-'''
+HEAD = ('.text\n.globl sw_gt\n'
+        + ('.type sw_gt,@function\n' if os.name != "nt" else ""))
+TAIL = '.size sw_gt,.-sw_gt\n' if os.name != "nt" else ""
 
-FIXTURE = "#include <stdint.h>\n" + ASM + "\n"
+BODY = (
+    "sw_gt:\n"
+    "  sub $40, %rsp\n"
+    "  movsd %xmm0, 0(%rsp)\n"
+    "  movsd %xmm1, 8(%rsp)\n"
+    "  fldl 0(%rsp)\n"
+    "  fldl 8(%rsp)\n"
+    "  fcomp %st(1)\n"
+    "  fnstsw %ax\n"
+    "  sahf\n"
+    "  ja 1f\n"
+    "  mov $2, %eax\n"
+    "  jmp 2f\n"
+    "1:\n"
+    "  mov $1, %eax\n"
+    "2:\n"
+    "  add $40, %rsp\n"
+    "  ret\n"
+)
+
+ASM_TEXT = HEAD + BODY + TAIL
+ASM_STRING = ASM_TEXT.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+FIXTURE = '#include <stdint.h>\n\n__asm__("%s");\n' % ASM_STRING
 
 NAN = float("nan")
 CASES = [(1.0, 2.0), (2.0, 1.0), (5.0, 5.0), (-3.0, -4.0),
