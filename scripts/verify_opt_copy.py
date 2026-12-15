@@ -123,9 +123,9 @@ def main() -> int:
     checks.append(("const_chain needs no locals",
                    "uint32_t v1" not in text["const_chain"][1]))
     checks.append(("const_chain folds the literal",
-                   "5 + (uint32_t)a1" in text["const_chain"][1]))
+                   "5 + (uint64_t)(uint32_t)a1" in text["const_chain"][1]))
     checks.append(("twice_use folds both uses",
-                   "7 * (uint32_t)a1" in text["twice_use"][1]
+                   "7 * (uint64_t)(uint32_t)a1" in text["twice_use"][1]
                    and "+ 7)" in text["twice_use"][1]))
 
     checks.append(("keep_branch identical",

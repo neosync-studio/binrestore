@@ -414,7 +414,7 @@ class Emitter:
             return f"({text})" if parent_prec > UNARY_PREC else text
 
         if isinstance(e, Cast):
-            return f"({type_of(e.width, e.signed, e.fp)}){self.expr(e.arg, UNARY_PREC)}"
+            return self._cast_text(e)
 
         if isinstance(e, Binary):
             folded = fold_constants(e)
@@ -539,6 +539,23 @@ class Emitter:
             return f"{target}({', '.join(args)})"
 
         return f"/* unsupported expr: {type(e).__name__} */"
+
+    def _cast_text(self, e: Cast) -> str:
+        """A cast whose C type stays 64 bit wide.
+
+        Every value in the register model is 64 bits, so a cast to 32 means
+        "keep the low half, then zero- or sign-extend back". Printing
+        `(uint32_t)x` would hand C a 32-bit operand: `(uint32_t)a +
+        (uint32_t)b` wraps at 32 bits and drops the carry before it reaches the
+        64-bit destination, which turned `1 + 0xffffffff` into `0xffffffff`.
+        Wrapping the narrow cast in a widening one keeps the arithmetic in the
+        width the lifter assumes.
+        """
+        inner = self.expr(e.arg, UNARY_PREC)
+        if e.width >= 64 or e.fp:
+            return f"({type_of(e.width, e.signed, e.fp)}){inner}"
+        return (f"({type_of(64, e.signed)})"
+                f"({type_of(e.width, e.signed)}){inner}")
 
     def stmts(self, items: List[Stmt], indent: int = 1,
               out: Optional[List[str]] = None) -> List[str]:

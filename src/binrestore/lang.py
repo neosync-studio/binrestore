@@ -209,7 +209,11 @@ class BaseEmitter:
             return f"({text})" if parent_prec > UNARY_PREC else text
 
         if isinstance(e, Cast):
-            return f"({self.type_name(e.width, e.signed, e.fp)}){self.expr(e.arg, UNARY_PREC)}"
+            inner = self.expr(e.arg, UNARY_PREC)
+            if e.width >= 64 or e.fp:
+                return f"({self.type_name(e.width, e.signed, e.fp)}){inner}"
+            return (f"({self.type_name(64, e.signed)})"
+                    f"({self.type_name(e.width, e.signed)}){inner}")
 
         if isinstance(e, Binary):
             prec = PREC.get(e.op, 0)
