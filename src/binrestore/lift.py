@@ -89,6 +89,7 @@ STACK_MNEMS = {"push", "pop", "leave", "enter", "endbr64", "endbr32", "nop", "cl
 FALLTHROUGH_TERMS = ("jcc", "fall")
 
 IGNORE_MNEMS = {"int3", "pause", "lfence", "sfence", "mfence",
+                "wait", "fwait",
                 "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta",
                 "prefetchw", "prefetchwt1", "vzeroupper", "vzeroall"}
 
@@ -113,6 +114,7 @@ X87_ARITH = {
 X87_CMP = {"fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"}
 X87_CMP_POP = {"fcomip", "fcompi", "fucomip", "fucompi"}
 X87_CMP_SW = {"fcom", "fcomp", "fucom", "fucomp"}
+X87_CMP_SW_POP = {"fcomp", "fucomp"}
 
 X87_WIDTH = 80
 
@@ -328,6 +330,7 @@ class Lifter:
         self._rsp_valid = True
         self._insn_pos = 0
         self._skip: Set[int] = set()
+        self.x87_sw: Optional[Expr] = None
         self.stackvars = {}
         self.xmm_params: Dict[str, Var] = {}
         self.fp_ret_width: Optional[int] = None
@@ -367,6 +370,7 @@ class Lifter:
                                and prev.term in FALLTHROUGH_TERMS)
                 if not single or not fallthrough:
                     self._rsp_valid = False
+                    self.x87_sw = None
                 if not single:
                     keep = set(self._arg_regs) | set(self.materialize)
                     self.regs = {
@@ -1561,7 +1565,18 @@ class Lifter:
                 return self._asm(insn)
             return [Assign(dst=Load(addr=target, width=w), src=self._simplify(val))]
 
-        if m in ("stmxcsr", "ldmxcsr", "fnstcw", "fldcw", "fnstsw") and len(ops) == 1:
+        if m in ("stmxcsr", "ldmxcsr", "fnstcw", "fldcw", "fnstsw", "fstsw") and len(ops) == 1:
+            if m in ("fnstsw", "fstsw"):
+                if self.x87_sw is None:
+                    return self._asm(insn)
+                if ops[0].kind == "reg":
+                    return self._write_operand(ops[0], self.x87_sw, insn)
+                target = self._address_of(ops[0].mem, insn) \
+                    if ops[0].kind == "mem" else None
+                if target is None:
+                    return self._asm(insn)
+                return [Assign(dst=Load(addr=self._fp_addr(target), width=16),
+                               src=Cast(arg=self.x87_sw, width=16))]
             reg = self._sys_reg("sys:mxcsr", "mxcsr") if m.endswith("mxcsr") \
                 else self._sys_reg("sys:fcw", "fpucw")
             if m in ("ldmxcsr", "fldcw"):
@@ -2317,6 +2332,8 @@ class Lifter:
         m = insn.mnem
         if not self.x87_ok:
             return None
+        if m not in X87_CMP and m not in X87_CMP_SW:
+            self.x87_sw = None
         if m in ("fld", "fild"):
             return self._x87_load(insn)
         if m in ("fst", "fstp", "fist", "fistp"):
@@ -2465,15 +2482,16 @@ class Lifter:
 
     def _x87_compare(self, insn: Insn, sw: bool = False) -> Optional[List[Stmt]]:
         """
-        `fcomi`/`fucomi` and their popping forms: set the integer flags.
+        `fcomi`/`fucomi` set the integer flags; `fcom`/`fcomp` only set C0/C2/C3
+        in the x87 status word.
 
-        `fcom`/`fcomp` write the x87 status word instead, and reading it back
-        needs `fnstsw` + `sahf`. Those two instructions together land the
-        status word's C0/C2/C3 in the integer CF/PF/ZF, which is the same
-        comparison `fcomi` puts there directly, so the caller folds the triple
-        into one flag-setting compare and `sw=True` is only passed when it has
-        checked that the `fnstsw %ax; sahf` pair really follows. On its own the
-        instruction stays unmodeled rather than pretending the flags are valid.
+        Both write the status word, so `self.x87_sw` is recorded either way and
+        a later `fnstsw` can hand out the real bits -- `test $0x400, %ax` is how
+        compilers ask "is this unordered?" without going through `sahf`. The
+        integer flags are only touched when the caller has checked that
+        `fnstsw %ax; sahf` follows (`sw=True`), because otherwise a `jcc` in
+        between would be tested against a comparison that never reached the
+        flags it reads.
         """
         m = insn.mnem
         idx = 0
@@ -2482,21 +2500,49 @@ class Lifter:
             if got is None:
                 return None
             idx = got
-        if m in X87_CMP_SW and not sw:
-            return None
         a = self._x87_top(0)
         b = self._x87_top(idx)
         if a is None or b is None:
             return None
+        self.x87_sw = self._x87_status_word(a, b)
+        popping = (m in X87_CMP_SW_POP) if m in X87_CMP_SW else (m in X87_CMP_POP)
+        if m in X87_CMP_SW and not sw:
+            if popping:
+                self._x87_pop()
+            return []
         self.cmp = (self._simplify(a), self._simplify(b))
         self.cmp_width = X87_WIDTH
         self.cmp_fp = True
         self.carry = self._simplify(Binary("<", a, b, X87_WIDTH))
         self.overflow = Const(0, 64)
         self.mul_flags = False
-        if m in X87_CMP_POP:
+        if popping:
             self._x87_pop()
         return []
+
+    def _x87_status_word(self, a: Expr, b: Expr) -> Expr:
+        """
+        The bits an x87 compare leaves in the status word, as an expression.
+
+        C0 (bit 8) is "below or unordered", C2 (bit 10) is "unordered" and
+        C3 (bit 14) is "equal or unordered"; those three are exactly what
+        `sahf` copies out, and exactly what a `test`/`and` sequence reads.
+        C1 and the low byte stay zero, which is what the hardware leaves after
+        a compare.
+        """
+        unord = Binary("!=", Call(target="br_x87_unordered", args=[a, b], width=32),
+                       Const(0, 32), 32)
+        below_or = Binary("||", Binary("<", a, b, X87_WIDTH), unord, 32)
+        equal_or = Binary("||", Binary("==", a, b, X87_WIDTH), unord, 32)
+
+        def bit(cond: Expr, shift: int) -> Expr:
+            """One condition code, placed at its status-word position."""
+            return Binary("<<", Cast(arg=cond, width=64, signed=False),
+                          Const(shift, 64), 64)
+
+        return self._simplify(Binary(
+            "|", Binary("|", bit(below_or, 8), bit(unord, 10), 64),
+            bit(equal_or, 14), 64))
 
     def _x87_simple(self, insn: Insn) -> Optional[List[Stmt]]:
         """The unary and constant-push forms that need no other operand."""
