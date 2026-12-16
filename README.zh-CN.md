@@ -242,10 +242,13 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 不会被“过期值”骗：实在无法还原的指令仍然输出注释，同时把它的目标标成未知（`unk_4011a3`），
   后面再读到它不会悄悄拿到上一次的旧值。
 - 生成的 C 真的能编译：`dec --all --out DIR` 会顺带写出 `binrestore_prelude.h`（通道助手）
-  和 `binrestore_globals.c`（全局存储）。`binrestore_globals.c` 里是 tentative 定义，能链接
-  但没有初始内容：`.rdata` / `.rodata` 的只读数据不会被重建。所以重建出来的函数是代码等价，
-  不是数据等价——读字符串表或常量数组的函数会返回 0，需要自己补上字节。单函数输出仍然能看到
-  只读字符串的文本，在 `referenced globals` 页脚里，或者用 `--string-comments` 标在使用点。
+  和 `binrestore_globals.c`（全局存储）。`binrestore_globals.c` 里是 tentative 定义，保留下来的
+  符号能链接但没有初始内容。反编译器能安全解析的固定只读地址加载——不跨越重定位的
+  `.rdata` / `.rodata` 8/16/32 位标量、32/64 位浮点常量（经 `br_f32_bits` / `br_f64_bits`）
+  以及 128 位位掩码——会直接折叠进表达式，不再去读占位全局。常量数组、带重定位的指针和
+  可写全局仍是 0，需要自己补上字节。所以重建出来的函数是代码等价、对已折叠常量精确，
+  不是完整的数据重建。单函数输出仍然能看到只读字符串的文本，在 `referenced globals`
+  页脚里，或者用 `--string-comments` 标在使用点。
   编译门把「反编译出来的每个 .c 都过一遍编译器」当成
   硬指标：`-Wall -Wextra -Werror`，告警即失败。四个 Windows 模块加两个 ELF 共享对象，4141 个文件、0 失败：
 
@@ -417,7 +420,14 @@ skipped :
 
 隔离。每个函数一个子进程（`python -m binrestore.diffexec --worker job.json`），
 原型猜错导致段错误只损失一个函数，不会带走整轮。超时由第二个子进程单独跑原函数来裁定：
-原函数也在同一个预算里超时，这个函数记 `skipped`，不算进 mismatch。
+原函数也在同一个预算里超时，这个函数记 `skipped`，不算进 mismatch。worker 在轮次之间还会
+检查 `time.monotonic()` 截止时间，父进程看门狗在超时后强杀整棵进程树（Windows 用
+`taskkill /PID <pid> /T /F`），返回结构化的超时状态而不是挂死。
+
+跳过会带原因：`original_unprobeable` 表示原侧在探测参数上崩了（例如 `atol` 这类收指针的
+函数），没有可比较的结果；`known_unmodeled` 表示函数读了反编译器只保留占位值的
+SSE/x87 状态字（`stmxcsr`、`fnstcw`）；`undefined_return` 表示没有任何指令写 `rax`，
+裸 `ret` 交回的是调用方的旧寄存器。
 
 符号撞名。导出名会和 harness 链接的 C 运行时撞车 —— `fpreset` 撞 mingw 的
 `CRT_fp10.obj`。撞了的符号在生成的定义里整体改名为 `br_g_<addr>`，harness 保留自己的。

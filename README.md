@@ -399,11 +399,15 @@ binrestore dec module.dll --all --out out
 gcc -std=gnu11 -I out -c out/fn_0001.c            # add -lm when linking
 ```
 
-`binrestore_globals.c` holds tentative definitions, so it links but has no
-initial contents: read-only data in `.rdata` / `.rodata` is not re-materialized.
-Rebuilt functions are code-equivalent, not data-equivalent -- anything that
-reads a string table or a constant array returns zeros until you supply the
-bytes yourself. Single-function output still shows the text of read-only
+`binrestore_globals.c` holds tentative definitions, so globals that stay
+symbolic link but have no initial contents. A fixed-address load the lifter can
+resolve inside `.rdata` / `.rodata` without crossing a relocation — an
+8/16/32-bit scalar, a 32/64-bit float constant (through `br_f32_bits` /
+`br_f64_bits`), or a 128-bit bitwise mask — is folded into the emitted
+expression rather than read from a global. Constant arrays, relocated pointers
+and writable globals still come out zero; supply those bytes yourself. Rebuilt
+functions are code-equivalent and exact for folded constants, not a full data
+reconstruction. Single-function output still shows the text of read-only
 strings, either in the `referenced globals` footer or inline with
 `--string-comments`.
 
@@ -636,7 +640,17 @@ Isolation. Each function gets its own subprocess
 (`python -m binrestore.diffexec --worker job.json`). A wrong prototype that
 segfaults costs one function, not the run. A timeout is settled by a second
 subprocess that runs the original alone: if it overruns the same budget, the
-function is skipped rather than counted as a mismatch.
+function is skipped rather than counted as a mismatch. The worker also checks a
+`time.monotonic()` deadline between rounds, and a parent watchdog kills the
+whole process tree (`taskkill /PID <pid> /T /F` on Windows) when a worker
+overruns; a timeout comes back as a structured status rather than a hang.
+
+Skips carry a reason. `original_unprobeable` means the original side faulted on
+a probe argument (a pointer-taking function such as `atol`), so there is
+nothing to compare; `known_unmodeled` means the function reads an SSE/x87 status
+word the lifter keeps as a placeholder (`stmxcsr`, `fnstcw`); `undefined_return`
+means no instruction writes `rax`, so a bare `ret` hands back the caller's stale
+register.
 
 Name collisions. Exports collide with the C runtime the harness links
 against — `fpreset` clashes with mingw's `CRT_fp10.obj`. Such a symbol is

@@ -18,13 +18,13 @@ Inputs are fixed rather than random so a disagreement can be reproduced, but
 they cover the shapes that break signedness: `INT64_MIN`, `INT32_MIN` widened,
 all-ones, and a `0x8000_0000` boundary.
 
-Shapes that read constants out of the image are deliberately absent. Compiling
-`(double)u` in C produces the magic-constant sequence (`punpckldq` against
-`0x4530000000000000`, then `subpd` against a 16-byte pair in `.rdata`), and
-`README` already says read-only data is not re-materialised: every global comes
-out of `binrestore_globals.c` as a tentative zero. A fixture built on that would
-be measuring the documented data gap, not a lifting defect, so the integer/float
-conversion is tested from the float side only (`dtoi`, which needs no constants).
+Fixed-address loads from read-only data are folded by the lifter when no
+relocation crosses them, so a scalar or floating-point constant in `.rdata` /
+`.rodata` lifts to its value instead of a zero placeholder. `dfold` exercises
+that path together with the XMM argument seed; `dtoi` needs no constants. A
+shape whose instruction set is not modelled on a platform, such as clang's
+`cmpltsd` mask compare on Windows, is reported on the coverage line rather than
+counted as a failure.
 """
 
 from __future__ import annotations
