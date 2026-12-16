@@ -210,6 +210,20 @@ static inline float br_f32_bits(uint32_t bits)
     return v.f[0];
 }
 
+static inline long double br_f80_bits(uint64_t lo, uint16_t hi)
+{
+    union {
+        long double ld;
+        uint8_t b[16];
+    } v;
+    int i;
+    for (i = 0; i < 8; ++i) v.b[i] = (uint8_t)(lo >> (i * 8));
+    v.b[8] = (uint8_t)hi;
+    v.b[9] = (uint8_t)(hi >> 8);
+    for (i = 10; i < 16; ++i) v.b[i] = 0;
+    return v.ld;
+}
+
 /* ------------------------------------------------------------------ *
  * 2.4  conversions
  *

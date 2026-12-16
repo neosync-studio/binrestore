@@ -21,7 +21,9 @@ all-ones, and a `0x8000_0000` boundary.
 Fixed-address loads from read-only data are folded by the lifter when no
 relocation crosses them, so a scalar or floating-point constant in `.rdata` /
 `.rodata` lifts to its value instead of a zero placeholder. `dfold` exercises
-that path together with the XMM argument seed; `dtoi` needs no constants. A
+that path together with the XMM argument seed; `ro64_load` does so for a
+64-bit scalar defined as a hidden `const` in a second translation unit; `dtoi`
+needs no constants. A
 shape whose instruction set is not modelled on a platform, such as clang's
 `cmpltsd` mask compare on Windows, is reported on the coverage line rather than
 counted as a failure.
@@ -46,10 +48,16 @@ from binrestore.diffexec import find_cc
 
 OUT = ROOT / "out" / "verify" / "codegen_diff"
 SRC = OUT / "shapes.c"
+RODATA_SRC = OUT / "rodata.c"
 LIB = OUT / ("shapes.dll" if os.name == "nt" else "shapes.so")
 
 FIXTURE = """/* built by scripts/verify_codegen_diff.py */
 #include <stdint.h>
+#if defined(__GNUC__)
+#define BR_HIDDEN __attribute__((visibility("hidden")))
+#else
+#define BR_HIDDEN
+#endif
 
 typedef unsigned __int128 u128;
 
@@ -152,6 +160,12 @@ uint64_t widening(uint64_t a, uint64_t b) {
     return (uint64_t)s + u;
 }
 
+BR_HIDDEN extern const uint64_t br_ro64;
+
+uint64_t ro64_load(uint64_t a, uint64_t b) {
+    return br_ro64;
+}
+
 double dfold(double a, double b) {
     double m = a < b ? b : -b;
     return a * 2.5 + m;
@@ -165,7 +179,7 @@ uint64_t dtoi(double a) {
 INT_FUNCS = ("mix_signed", "udiv_pow", "narrow8", "narrow16", "narrow32",
              "cmp_uns", "cmp_sgn", "add_ovf", "bits_scan", "bswap_rot",
              "cmov_chain", "loop32", "switch_dense", "bit_test", "mul_128",
-             "shift_var", "abs_signed", "widening")
+             "shift_var", "abs_signed", "widening", "ro64_load")
 
 DOUBLE_FUNCS = ("dfold", "dtoi")
 
@@ -202,9 +216,19 @@ def build() -> None:
     """Compile the fixture into a shared library."""
     OUT.mkdir(parents=True, exist_ok=True)
     SRC.write_text(FIXTURE, encoding="utf-8")
+    RODATA_SRC.write_text(
+        "/* built by scripts/verify_codegen_diff.py */\n"
+        "#include <stdint.h>\n"
+        "#if defined(__GNUC__)\n"
+        "#define BR_HIDDEN __attribute__((visibility(\"hidden\")))\n"
+        "#else\n"
+        "#define BR_HIDDEN\n"
+        "#endif\n"
+        "BR_HIDDEN const uint64_t br_ro64 = 0x123456789ABCDEF0ULL;\n",
+        encoding="utf-8")
     extra = ["-Wl,--export-all-symbols"] if os.name == "nt" else []
     cmd = cc_prefix() + ["-std=gnu11", "-O2", "-fPIC", "-shared"] + extra + [
-        "-o", str(LIB), str(SRC)]
+        "-o", str(LIB), str(SRC), str(RODATA_SRC)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr[-3000:] or "fixture build failed")

@@ -375,6 +375,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `br_f64_bits` in the prelude. On Linux, gcc -O2 `dfold` now agrees with the
   original for all 7 input pairs (23 checks, 0 failures, 20 shapes covered);
   on Windows `verify_big.py` reports 0 mismatches and selftest 38/38.
+- 64-bit fixed-address scalar loads and 80-bit x87 read-only constants were
+  still left as zero globals: `mov rax, qword ptr [rip+ro64]` lifted to
+  `return ro64;`, and an `fld tbyte ptr [rip+const]` read the placeholder.
+  `_read_only_scalar` now accepts 64-bit widths, `_x87_mem` folds read-only
+  16/32/64-bit integer and 32/64/80-bit floating operands, and the prelude
+  adds `br_f80_bits(uint64_t lo, uint16_t hi)` for bit-exact 80-bit
+  constants. `scripts/verify_codegen_diff.py` now builds a hidden `const`
+  symbol in a second translation unit and decompiles `ro64_load` through it:
+  Windows reports 23 checks, 0 failures, 20 shapes covered; Linux reports 24
+  checks, 0 failures, 21 shapes covered.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

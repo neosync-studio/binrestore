@@ -244,8 +244,8 @@ binrestore dec samples/loop.bin --mode raw --base 0x1000 --bits 64
 - 生成的 C 真的能编译：`dec --all --out DIR` 会顺带写出 `binrestore_prelude.h`（通道助手）
   和 `binrestore_globals.c`（全局存储）。`binrestore_globals.c` 里是 tentative 定义，保留下来的
   符号能链接但没有初始内容。反编译器能安全解析的固定只读地址加载——不跨越重定位的
-  `.rdata` / `.rodata` 8/16/32 位标量、32/64 位浮点常量（经 `br_f32_bits` / `br_f64_bits`）
-  以及 128 位位掩码——会直接折叠进表达式，不再去读占位全局。常量数组、带重定位的指针和
+  `.rdata` / `.rodata` 8/16/32/64 位标量、32/64 位浮点常量（经 `br_f32_bits` / `br_f64_bits`）、
+  80 位 x87 常量（经 `br_f80_bits`）以及 128 位位掩码——会直接折叠进表达式，不再去读占位全局。常量数组、带重定位的指针和
   可写全局仍是 0，需要自己补上字节。所以重建出来的函数是代码等价、对已折叠常量精确，
   不是完整的数据重建。单函数输出仍然能看到只读字符串的文本，在 `referenced globals`
   页脚里，或者用 `--string-comments` 标在使用点。

@@ -2386,6 +2386,15 @@ class Lifter:
             target = self._address_of(op.mem, insn)
         if target is None:
             return None
+        if isinstance(target, Global):
+            if fp:
+                call = self._fp_const_call(target.addr, width)
+                if call is not None:
+                    return call
+            else:
+                value = self._read_only_scalar(target.addr, width)
+                if value is not None:
+                    return value
         return Load(addr=self._fp_addr(target), width=width, fp=fp)
 
     def _handle_x87(self, insn: Insn) -> Optional[List[Stmt]]:
@@ -2668,12 +2677,10 @@ class Lifter:
         """Operand as a float view: memory read, or the XMM bucket reinterpreted."""
         if op.kind == "mem":
             target = self._address_of(op.mem, insn, fp_width=width)
-            if isinstance(target, Global) and width in (32, 64):
-                raw = self._read_only_bytes(target.addr, width // 8)
-                if raw is not None:
-                    bits = int.from_bytes(raw, "little")
-                    fn = "br_f32_bits" if width == 32 else "br_f64_bits"
-                    return Call(target=fn, args=[Const(bits, width)], width=width)
+            if isinstance(target, Global):
+                call = self._fp_const_call(target.addr, width)
+                if call is not None:
+                    return call
             if target is not None:
                 return Load(addr=self._fp_addr(target), width=width, fp=True)
         if op.kind == "reg" and op.reg.startswith("XMM"):
@@ -2906,12 +2913,32 @@ class Lifter:
         writable or executable sections stay globals: their contents are not
         a compile-time constant.
         """
-        if width not in (8, 16, 32):
+        if width not in (8, 16, 32, 64):
             return None
         raw = self._read_only_bytes(addr, width // 8)
         if raw is None:
             return None
         return Const(int.from_bytes(raw, "little"), width)
+
+    def _fp_const_call(self, addr: int, width: int) -> Optional[Expr]:
+        """Read-only floating constant as a bit-exact prelude helper call."""
+        if width in (32, 64):
+            raw = self._read_only_bytes(addr, width // 8)
+            if raw is None:
+                return None
+            fn = "br_f32_bits" if width == 32 else "br_f64_bits"
+            return Call(target=fn,
+                        args=[Const(int.from_bytes(raw, "little"), width)],
+                        width=width)
+        if width == X87_WIDTH:
+            raw = self._read_only_bytes(addr, 10)
+            if raw is None:
+                return None
+            lo = int.from_bytes(raw[:8], "little")
+            hi = int.from_bytes(raw[8:10], "little")
+            return Call(target="br_f80_bits",
+                        args=[Const(lo, 64), Const(hi, 16)], width=width)
+        return None
 
     def _read_only_bytes(self, addr: int, nbytes: int) -> Optional[bytes]:
         """Raw bytes of a fixed read-only data address, or None.
