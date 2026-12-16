@@ -21,6 +21,7 @@ arithmetic should be functionally equivalent to the binary.
 from __future__ import annotations
 
 import time
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -181,6 +182,7 @@ class Lifter:
         self.abi_choice = abi
         self.deadline = deadline
         self.x87_enabled = x87
+        self._reloc_keys: Optional[List[int]] = None
         self.unmodeled: List[Tuple[int, str, str]] = []
         self.abi = resolve(abi, image.fmt) or WIN64
 
@@ -344,7 +346,13 @@ class Lifter:
         for reg in sorted(self.materialize, key=lambda r: (arg_order.get(r, 99), r)):
             idx = self._xmm_arg_index(reg) if reg.startswith("XMM") else None
             if idx is not None and reg in self._fp_known:
-                self.regs[reg] = self._float_param(idx, self._fp_known[reg])
+                width = self._fp_known[reg]
+                param = self._float_param(idx, width)
+                bucket = self._xmm_var(reg)
+                self._seed_assigns.append(Assign(
+                    dst=Load(addr=AddrOf(target=bucket), width=width, fp=True),
+                    src=param))
+                self.regs[reg] = param
                 continue
             var = self._reg_var(reg)
             self.regs[reg] = var
@@ -2105,7 +2113,12 @@ class Lifter:
             target = self._address_of(op.mem, insn)
             if target is None:
                 return None
-            return Load(addr=target, width=op.width or 128)
+            width = op.width or 128
+            if isinstance(target, Global) and width == 128:
+                raw = self._read_only_bytes(target.addr, 16)
+                if raw is not None:
+                    return Const(int.from_bytes(raw, "little"), 128)
+            return Load(addr=target, width=width)
         return None
 
     def _packed(self, insn: Insn, m: str, ops) -> List[Stmt]:
@@ -2655,6 +2668,12 @@ class Lifter:
         """Operand as a float view: memory read, or the XMM bucket reinterpreted."""
         if op.kind == "mem":
             target = self._address_of(op.mem, insn, fp_width=width)
+            if isinstance(target, Global) and width in (32, 64):
+                raw = self._read_only_bytes(target.addr, width // 8)
+                if raw is not None:
+                    bits = int.from_bytes(raw, "little")
+                    fn = "br_f32_bits" if width == 32 else "br_f64_bits"
+                    return Call(target=fn, args=[Const(bits, width)], width=width)
             if target is not None:
                 return Load(addr=self._fp_addr(target), width=width, fp=True)
         if op.kind == "reg" and op.reg.startswith("XMM"):
@@ -2860,6 +2879,14 @@ class Lifter:
         if op.kind == "mem":
             addr = self._address_of(op.mem, insn)
             if isinstance(addr, Global):
+                w = op.width or 64
+                value = self._read_only_scalar(addr.addr, w)
+                if value is not None:
+                    return value
+                if w == 128:
+                    raw = self._read_only_bytes(addr.addr, 16)
+                    if raw is not None:
+                        return Const(int.from_bytes(raw, "little"), 128)
                 return addr
             if self._is_stack_var(addr):
                 if addr.key in self._fp_slot_keys:
@@ -2867,6 +2894,48 @@ class Lifter:
                 return addr
             return Load(addr=addr, width=op.width)
         return Const(0)
+
+    def _read_only_scalar(self, addr: int, width: int) -> Optional[Const]:
+        """Constant a fixed read-only data load carries, or None.
+
+        `.rdata` / `.rodata` never changes at run time, so a scalar load whose
+        address is fixed is the bytes the image holds. Without this a byte
+        load such as `movsx eax, byte ptr [rip+x]` collapsed into the global
+        symbol and the emitted C read the placeholder's low byte rather than
+        the string's first character. Relocation targets, import slots and
+        writable or executable sections stay globals: their contents are not
+        a compile-time constant.
+        """
+        if width not in (8, 16, 32):
+            return None
+        raw = self._read_only_bytes(addr, width // 8)
+        if raw is None:
+            return None
+        return Const(int.from_bytes(raw, "little"), width)
+
+    def _read_only_bytes(self, addr: int, nbytes: int) -> Optional[bytes]:
+        """Raw bytes of a fixed read-only data address, or None.
+
+        Relocation targets, import slots and writable or executable sections
+        are rejected: their contents are not a compile-time constant.
+        """
+        if addr in self.image.imports:
+            return None
+        sec = self.image.section_of(addr)
+        if sec is None or sec.executable or sec.writable:
+            return None
+        name = sec.name.lower()
+        if not (name.startswith(".rdata") or name.startswith(".rodata")):
+            return None
+        if self._reloc_keys is None:
+            self._reloc_keys = sorted(self.image.relocs)
+        i = bisect_left(self._reloc_keys, addr)
+        if i < len(self._reloc_keys) and self._reloc_keys[i] < addr + nbytes:
+            return None
+        raw = self.image.read(addr, nbytes)
+        if raw is None or len(raw) != nbytes:
+            return None
+        return raw
 
     @staticmethod
     def _is_stack_var(e: Optional[Expr]) -> bool:
@@ -3355,7 +3424,12 @@ class Lifter:
         elif isinstance(e, Cast):
             e.arg = self._simplify(e.arg)
             if isinstance(e.arg, Const):
-                return Const(e.arg.value & ((1 << e.width) - 1), e.width)
+                src_w = e.arg.width or e.width or 64
+                v = e.arg.value & ((1 << max(src_w, 1)) - 1)
+                if (e.signed and not e.fp and src_w < e.width
+                        and (v & (1 << (src_w - 1)))):
+                    v -= 1 << src_w
+                return Const(v & ((1 << e.width) - 1), e.width)
         elif isinstance(e, Unary):
             e.arg = self._simplify(e.arg)
             if isinstance(e.arg, Const):

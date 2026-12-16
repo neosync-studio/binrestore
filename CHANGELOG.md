@@ -361,6 +361,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gone: dominators are computed by the Cooper algorithm over reverse
   postorder, and the switch inliner no longer scans labels and blocks
   linearly. `scripts/verify_jumptable.py`: 22 checks.
+- Fixed-address loads from read-only data lost their values, and a
+  materialised XMM argument started at zero on the path that skipped its
+  defining instruction. `movsx eax, byte ptr [rip+str]` (`long_str`) and
+  `movzx eax, word ptr [rip+wstr]` (`wide_str`) used to collapse to the
+  placeholder global and returned 0 instead of 0x41 / 0x42; 8/16/32-bit reads
+  from `.rdata` / `.rodata` with no relocation in range now fold to the image
+  bytes, and 128-bit bitwise operands (`xorpd xmm, [rip+mask]`) fold to their
+  literal. The cast simplifier masked instead of sign-extending, so a negative
+  byte `movsx` folded unsigned. An XMM bucket materialised at a merge is now
+  seeded from its floating-point parameter (`*(double*)&xmm1 = a2;`), and
+  32/64-bit floating constants materialise through `br_f32_bits` /
+  `br_f64_bits` in the prelude. On Linux, gcc -O2 `dfold` now agrees with the
+  original for all 7 input pairs (23 checks, 0 failures, 20 shapes covered);
+  on Windows `verify_big.py` reports 0 mismatches and selftest 38/38.
 
 ### Fixed
 - `jo` / `jno` after a multiply fell out as unmodeled instructions. CF and OF

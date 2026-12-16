@@ -194,6 +194,22 @@ typedef union {
     double   df[2];
 } br_vec;
 
+static inline double br_f64_bits(uint64_t bits)
+{
+    br_vec v;
+    v.qw[0] = bits;
+    v.qw[1] = 0;
+    return v.df[0];
+}
+
+static inline float br_f32_bits(uint32_t bits)
+{
+    br_vec v;
+    v.qw[0] = bits;
+    v.qw[1] = 0;
+    return v.f[0];
+}
+
 /* ------------------------------------------------------------------ *
  * 2.4  conversions
  *
