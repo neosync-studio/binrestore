@@ -24,7 +24,13 @@ Pro Preview release. Research code, not a stable product.
   comparisons against the original library.
 
 ### Packaging
-- Artifact hashes and verification details are recorded in
+- Release artifacts built from commit `4ea073f` (tag `v0.5.3.2`):
+  `binrestore-0.5.3.2-py3-none-any.whl` (175072 bytes, SHA256
+  `0d9f750b16c902d9652a00e9070e69a257dfd74596c4113d5719aa2c7a11d49b`) and
+  `binrestore-0.5.3.2.tar.gz` (428838 bytes, SHA256
+  `6ad4f7203e4e79764b8cd6e6a47e915be90d2fc4da3fffba386353df88025a98`).
+- Windows compile gate on msvcrt.dll: 1599 files, 0 failed, 0 expected
+  (684.2 s). Full verification details and log hashes are in
   `docs/release-0.5.3.2.md`.
 
 ## [0.5.3.1] - 2026-12-17

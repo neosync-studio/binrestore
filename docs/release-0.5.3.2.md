@@ -54,6 +54,22 @@ Windows suite above.
   out/qa_final/release_0.5.3.2/compile_gate_msvcrt.log, 232 bytes, SHA256
   293CF5F8F391A1EEE59F3BF8212C8F408415111998329923BBD1E41B96E9E296.
 
+Release artifacts
+
+- binrestore-0.5.3.2-py3-none-any.whl, 175072 bytes, SHA256
+  0D9F750B16C902D9652A00E9070E69A257DFD74596C4113D5719AA2C7A11D49B;
+  installed into an isolated target directory, reports binrestore 0.5.3.2,
+  27 wheel files with no docs or verify scripts, METADATA Version 0.5.3.2, and
+  selftest 38 passed / 0 failed.
+- binrestore-0.5.3.2.tar.gz, 428838 bytes, SHA256
+  6AD4F7203E4E79764B8CD6E6A47E915BE90D2FC4DA3FFFBA386353DF88025A98.
+
+Both artifacts were built from source commit 4ea073f, the commit tagged
+v0.5.3.2. This artifact and verification addendum was appended afterward on
+main and does not change the tagged code; the sdist carries the earlier copy
+of this document. The release is marked as a pre-release and is named
+binrestore 0.5.3.2 Pro Preview.
+
 Known limits
 
 The following items were reported as unchanged and are not fixed by 0.5.3.2:
