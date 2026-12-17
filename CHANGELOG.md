@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3.2] - 2026-12-17
+
+Pro Preview release. Research code, not a stable product.
+
+### Fixed
+- Stack-slot aliasing across x87 loads is now pinned before a stack slot is
+  overwritten. A deferred `Load(AddrOf(slot))` held in an x87 stack entry,
+  register, flag expression or compare operand is materialized into a fresh
+  temporary before the slot is stored again, so two `fild` operations reusing
+  one `-O1` stack slot no longer collapse to the same variable. This restores
+  `fdiv2`, `fmul2`, `fsub2`, `poly`, `chain`, `sum4`, `conv` and `ld_mix` at
+  `-O1`, including `fdiv2(7, 2) = 3.5` instead of `v1 / v1`.
+
+### Added
+- `scripts/verify_x87_long_double.py` now covers `long long` two-argument
+  `fdiv2`, `fmul2` and `fsub2` fixtures under gcc `-O1`, with runtime ctypes
+  comparisons against the original library.
+
+### Packaging
+- Artifact hashes and verification details are recorded in
+  `docs/release-0.5.3.2.md`.
+
 ## [0.5.3.1] - 2026-12-17
 
 ### Fixed
