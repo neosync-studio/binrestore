@@ -22,6 +22,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `scripts/verify_x87_long_double.py` covering gcc/zig long-double
   fixtures, strict lifting, `-Werror` compilation and ctypes runtime checks.
 
+### Packaging
+- Release artifacts built from commit `b843b97` (tag `v0.5.3.1`):
+  `binrestore-0.5.3.1-py3-none-any.whl` (174422 bytes, SHA256
+  `ecb850e6cb9c0f5aae294bfd9a5dcac91c1a4dd072bd808ebfb589de2cfcb966`) and
+  `binrestore-0.5.3.1.tar.gz` (425306 bytes, SHA256
+  `cd57e39e025fe6a8371299fe5d64365331aa4fbbe2e76f08eba0a87774d35472`).
+- Windows compile gate on msvcrt.dll: 1599 files, 0 failed, 0 expected
+  (667.0 s). Full verification details and log hashes are in
+  `docs/release-0.5.3.1.md`.
+
 ## [0.5.3] - 2026-12-17
 
 ### Added
