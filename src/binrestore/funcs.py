@@ -268,19 +268,11 @@ class FunctionFinder:
         for sec in self.image.sections:
             if not sec.executable:
                 continue
-            addr = sec.va
-            end = sec.va + len(sec.data)
-            while addr < end:
-                self._tick()
-                insn = self.dis.decode_one(addr)
-                if insn is None:
-                    addr += 1
-                    continue
-                if insn.mnem == "call":
-                    target = self.dis.branch_target(insn)
-                    if target is not None and self.image.is_executable(target):
-                        self._call_targets.add(target)
-                addr += max(insn.size, 1)
+            for target in self.dis.scan_direct_calls(
+                    sec.data, sec.va,
+                    tick=self._tick if self.deadline is not None else None):
+                if self.image.is_executable(target):
+                    self._call_targets.add(target)
 
     def _known_entries(self) -> List[int]:
         """Entry points known without walking: seeds, discovered starts, call targets."""

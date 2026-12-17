@@ -221,6 +221,40 @@ class Disassembler:
             return (_bare_mnem(cs_insn.mnemonic), cs_insn.size, cs_insn.id == 0)
         return None
 
+    def scan_direct_calls(self, data: bytes, base: int, tick=None,
+                          chunk_size: int = 16384):
+        """Yield direct call targets from an executable byte range.
+
+        The scan streams fixed-size windows through a no-detail disassembler so
+        neither the Capstone instruction array nor the operand cache grows with
+        the section. A window that ends in the middle of an instruction resumes
+        at the last complete instruction, preserving the same linear sweep as
+        decoding one instruction at a time.
+        """
+        if not data:
+            return
+        total = len(data)
+        pos = 0
+        while pos < total:
+            end = min(pos + chunk_size, total)
+            buf = data[pos:end]
+            last = None
+            for addr, size, mnem, _ in self._md_lite.disasm_lite(buf, base + pos):
+                last = addr + size
+                if tick is not None:
+                    tick()
+                if mnem != "call" and mnem != "notrack call":
+                    continue
+                off = addr - base
+                raw = data[off:off + size]
+                if len(raw) >= 5 and raw[-5] == 0xE8:
+                    rel = int.from_bytes(raw[-4:], "little", signed=True)
+                    yield addr + size + rel
+            if last is None:
+                pos += 1
+            else:
+                pos = last - base
+
     def decode_range(self, start: int, size: int) -> List[Insn]:
         """Decode a byte range, stopping at the first bad byte."""
         buf = self.image.read(start, size)

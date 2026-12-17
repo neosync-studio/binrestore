@@ -675,15 +675,15 @@ class Emitter:
             name = names[i] if i < len(names) else f"a{i + 1}"
             fp_width = stack_fp.get(i)
             if fp_width:
-                kind = "float" if fp_width == 32 else "double"
+                kind = type_of(fp_width, fp=True)
             else:
                 width = floats.get(i)
-                kind = ("float" if width == 32 else "double") if width else type_of(widths.get(i, 64))
+                kind = type_of(width, fp=True) if width else type_of(widths.get(i, 64))
             args.append(f"{kind} {name}")
         if not has_ret:
             ret = "void"
         elif ret_fp:
-            ret = "float" if ret_width == 32 else "double"
+            ret = type_of(ret_width, fp=True)
         else:
             ret = type_of(ret_width)
         return f"{ret} {c_name(self.lf.fn.name)}({', '.join(args)})"
@@ -838,7 +838,7 @@ class Emitter:
         if not has_ret:
             self.ret_type = "void"
         elif ret_fp:
-            self.ret_type = "float" if ret_width == 32 else "double"
+            self.ret_type = type_of(ret_width, fp=True)
         else:
             self.ret_type = type_of(ret_width)
         stmt_lines = self.stmts(body, 1)
@@ -878,6 +878,8 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
                 has_ret = True
     ret_width = lf.ret_expr.width if lf.ret_expr is not None else 32
     ret_fp = bool(lf.ret_fp)
+    if lf.ret_fp and lf.ret_fp > ret_width:
+        ret_width = lf.ret_fp
     if lf.ret_expr is not None and isinstance(lf.ret_expr, Load) and lf.ret_expr.fp:
         ret_fp = True
         ret_width = lf.ret_expr.width

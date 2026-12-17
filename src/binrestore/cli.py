@@ -400,7 +400,7 @@ def cmd_dec(args) -> int:
         if not args.all and getattr(args, "refs", True):
             _print_data_refs(r, lang)
         print()
-    return 0
+    return _finish_code_map(d, args)
 
 
 def _finish_code_map(d, args) -> int:

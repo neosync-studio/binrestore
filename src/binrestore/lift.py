@@ -117,6 +117,14 @@ X87_CMP_POP = {"fcomip", "fcompi", "fucomip", "fucompi"}
 X87_CMP_SW = {"fcom", "fcomp", "fucom", "fucomp"}
 X87_CMP_SW_POP = {"fcomp", "fucomp"}
 
+X87_MEM_READ = set(X87_ARITH) | X87_CMP | X87_CMP_SW | {
+    "fld", "fild", "fldcw", "ficom", "ficomp", "fbld",
+}
+X87_MEM_WRITE = {
+    "fst", "fstp", "fist", "fistp", "fisttp", "fbstp",
+    "fnstcw", "fstcw", "fnstsw", "fstsw",
+}
+
 X87_WIDTH = 80
 
 X87_PUSH_MNEMS = {"fld", "fild", "fld1", "fldz", "fldpi"}
@@ -224,6 +232,8 @@ class Lifter:
             lifted = self._lift_passes(cfg)
 
         self._fix_float_returns(lifted)
+        if self.fp_ret_width is None and self._x87_return:
+            self.fp_ret_width = X87_WIDTH
         ret_expr = self._last_return(lifted)
         self._dedup_calls(lifted)
         self._promote_cross_block_calls(lifted)
@@ -336,6 +346,8 @@ class Lifter:
         self.stackvars = {}
         self.xmm_params: Dict[str, Var] = {}
         self.fp_ret_width: Optional[int] = None
+        self._x87_return = False
+        self._x87_write_at = -1
         self._write_at: Dict[str, int] = {}
         self._xmm0_width = 128
         self._cur_addr = 0
@@ -1717,6 +1729,16 @@ class Lifter:
         if m in self.BIN_MAP and len(ops) == 2:
             if self._has_xmm(ops) and m not in self.FP_BITWISE:
                 return self._asm(insn)
+            if (m in ("xor", "sub") and ops[0].kind == "reg"
+                    and ops[1].kind == "reg"
+                    and canon_reg(ops[0].reg) == canon_reg(ops[1].reg)
+                    and (ops[0].width or width) == (ops[1].width or width)):
+                w = ops[0].width or width or 64
+                zero = Const(0, w)
+                self.carry = zero
+                self.overflow = zero
+                self.mul_flags = False
+                return self._write_operand(ops[0], zero, insn)
             dst = self._read_operand(ops[0], insn)
             src = self._read_operand(ops[1], insn)
             pre: List[Stmt] = []
@@ -2363,12 +2385,14 @@ class Lifter:
             self.x87 = [None] * 8
             return
         self.x87.insert(0, value)
+        self._x87_write_at = self._cur_addr
 
     def _x87_pop(self) -> Optional[Expr]:
         """Pop the top of the stack, giving up when it is empty."""
         if not self.x87:
             self.x87_ok = False
             return None
+        self._x87_write_at = self._cur_addr
         return self.x87.pop(0)
 
     def _x87_mem(self, op: Operand, insn: Insn, fp: bool) -> Optional[Expr]:
@@ -2513,6 +2537,7 @@ class Lifter:
         if top is None or other is None:
             return None
         self.x87[0], self.x87[idx] = other, top
+        self._x87_write_at = self._cur_addr
         return []
 
     def _x87_arith(self, insn: Insn) -> Optional[List[Stmt]]:
@@ -2528,6 +2553,7 @@ class Lifter:
                 rhs = Cast(arg=rhs, width=X87_WIDTH, fp=True)
             left, right = (rhs, top) if reverse else (top, rhs)
             self.x87[0] = self._simplify(Binary(op, left, right, X87_WIDTH))
+            self._x87_write_at = self._cur_addr
             return []
         regs = [i for i in (self._st_index(o) for o in insn.ops) if i is not None]
         if not regs:
@@ -2546,6 +2572,7 @@ class Lifter:
             return None
         left, right = (src, dst) if reverse else (dst, src)
         self.x87[dst_i] = self._simplify(Binary(op, left, right, X87_WIDTH))
+        self._x87_write_at = self._cur_addr
         if pop:
             self._x87_pop()
         return []
@@ -2629,12 +2656,15 @@ class Lifter:
             return None
         if m == "fchs":
             self.x87[0] = self._simplify(Unary("-", top, X87_WIDTH))
+            self._x87_write_at = self._cur_addr
             return []
         if m == "fabs":
             self.x87[0] = Call(target="__builtin_fabsl", args=[top], width=X87_WIDTH)
+            self._x87_write_at = self._cur_addr
             return []
         if m == "fsqrt":
             self.x87[0] = Call(target="__builtin_sqrtl", args=[top], width=X87_WIDTH)
+            self._x87_write_at = self._cur_addr
             return []
         return None
 
@@ -3211,6 +3241,11 @@ class Lifter:
 
     def _return_value(self) -> Optional[Expr]:
         """Expression the current `ret` really hands back."""
+        if self.x87_enabled:
+            top = self._x87_top(0)
+            if top is not None and self._x87_write_at > self._write_at.get("RAX", -1):
+                self._x87_return = True
+                return top
         width = self._fp_return_width()
         if width:
             var = self.regs.get("XMM0")
@@ -3243,6 +3278,10 @@ class Lifter:
                 if op.kind == "mem" and op.mem is mem:
                     if m == "lea":
                         is_read = None
+                    elif m in X87_MEM_WRITE:
+                        is_read = False
+                    elif m in X87_MEM_READ:
+                        is_read = True
                     elif i == 0 and m not in CMP_MNEMS and m not in ("test", "push"):
                         is_read = False
                     else:
