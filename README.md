@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: preview build v0.5.2. Research code, not a product.
+> Status: preview build v0.5.3. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
