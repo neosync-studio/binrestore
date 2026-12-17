@@ -2520,6 +2520,9 @@ class Lifter:
             out = [Assign(dst=target, src=self._simplify(src))]
         if pop:
             self._x87_pop()
+        slot = self._stack_var_of_load(target)
+        if slot is not None:
+            out = self._snapshot_stack_slot(slot) + out
         return out
 
     def _x87_fxch(self, insn: Insn) -> Optional[List[Stmt]]:
@@ -2753,8 +2756,10 @@ class Lifter:
             target = self._address_of(op.mem, insn, fp_width=width)
             if target is None:
                 return self._asm(insn)
-            return [Assign(dst=Load(addr=self._fp_addr(target), width=width, fp=True),
-                           src=self._simplify(value))]
+            pre = (self._snapshot_stack_slot(target)
+                   if self._is_stack_var(target) else [])
+            return pre + [Assign(dst=Load(addr=self._fp_addr(target), width=width, fp=True),
+                                 src=self._simplify(value))]
         return self._asm(insn)
 
     def _describe(self, e: Expr) -> str:
@@ -2999,6 +3004,14 @@ class Lifter:
         """True when the expression is a stack slot variable."""
         return isinstance(e, Var) and e.key.startswith("stk:")
 
+    @classmethod
+    def _stack_var_of_load(cls, e: Optional[Expr]) -> Optional[Var]:
+        """Stack slot addressed by a `Load(AddrOf(slot))` expression, if any."""
+        if (isinstance(e, Load) and isinstance(e.addr, AddrOf)
+                and cls._is_stack_var(e.addr.target)):
+            return e.addr.target
+        return None
+
     def _write_operand(self, op: Operand, value: Expr, insn: Insn) -> List[Stmt]:
         """Store a value into an operand, spilling first when needed."""
         if value is None:
@@ -3052,11 +3065,12 @@ class Lifter:
             if isinstance(target, Global):
                 return [Assign(dst=target, src=self._simplify(value))]
             if self._is_stack_var(target):
+                pre = self._snapshot_stack_slot(target)
                 if target.key in self._fp_slot_keys:
-                    return [Assign(dst=Load(addr=AddrOf(target=target),
-                                            width=op.width or 64),
-                                   src=self._simplify(value))]
-                return [Assign(dst=target, src=self._simplify(value))]
+                    return pre + [Assign(dst=Load(addr=AddrOf(target=target),
+                                                 width=op.width or 64),
+                                        src=self._simplify(value))]
+                return pre + [Assign(dst=target, src=self._simplify(value))]
             return [Assign(dst=Load(addr=target, width=op.width), src=self._simplify(value))]
         return []
 
@@ -3101,6 +3115,55 @@ class Lifter:
             if isinstance(node, Var) and node.key in keys:
                 return True
         return False
+
+    def _new_temp_var(self, width: int) -> Var:
+        """Fresh local temporary for a value that must be pinned across a store."""
+        self._tmp_seq += 1
+        return Var(key=f"t:{self._tmp_seq}", name=f"t{self._tmp_seq}",
+                   width=width or 64)
+
+    def _pin_if_mentions(self, expr: Optional[Expr], key: str,
+                         out: List[Stmt]) -> Optional[Expr]:
+        """Materialize `expr` into a temporary when it reads the given slot."""
+        if expr is None or not self._mentions(expr, {key}):
+            return expr
+        tmp = self._new_temp_var(getattr(expr, "width", 0) or 64)
+        out.append(Assign(dst=tmp, src=self._simplify(expr)))
+        return tmp
+
+    def _snapshot_stack_slot(self, var: Var) -> List[Stmt]:
+        """Pin deferred reads of a stack slot before overwriting it.
+
+        A stack slot is mutable storage, but register values, pending flags and
+        x87 stack entries hold expressions rather than copied values. If a stale
+        expression mentions the slot (for example `fild [rsp-0x10]`) and a later
+        store reuses the same address, evaluating the expression after the store
+        reads the new contents. Snapshot the affected expressions first.
+        """
+        out: List[Stmt] = []
+        key = var.key
+        for reg, expr in list(self.regs.items()):
+            if expr is None or reg in self.materialize or canon_reg(reg) != reg:
+                continue
+            if not self._mentions(expr, {key}):
+                continue
+            tgt = self._reg_var(reg)
+            if tgt.key == key:
+                continue
+            out.append(Assign(dst=tgt, src=self._simplify(expr)))
+            self.regs[reg] = tgt
+            if reg == "RAX":
+                self.regs["EAX"] = tgt
+        for i, expr in enumerate(self.x87):
+            self.x87[i] = self._pin_if_mentions(expr, key, out)
+        if self.cmp is not None:
+            a, b = self.cmp
+            self.cmp = (self._pin_if_mentions(a, key, out),
+                        self._pin_if_mentions(b, key, out))
+        self.carry = self._pin_if_mentions(self.carry, key, out)
+        self.overflow = self._pin_if_mentions(self.overflow, key, out)
+        self.x87_sw = self._pin_if_mentions(self.x87_sw, key, out)
+        return out
 
     def _snapshot_dependents(self, var: Var, skip: str) -> List[Stmt]:
         """Copy values that alias `var` before it is overwritten.

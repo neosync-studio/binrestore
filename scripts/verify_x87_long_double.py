@@ -51,9 +51,22 @@ int cmp_ld(long double a, long double b)
 }
 long double lx_mul(long double a, long double b) { return a * b; }
 int to_i_round(long double a) { return (int)(a + 0.5f); }
+long double fdiv2(long long a, long long b)
+{
+    return (long double)a / (long double)b;
+}
+long double fmul2(long long a, long long b)
+{
+    return (long double)a * (long double)b;
+}
+long double fsub2(long long a, long long b)
+{
+    return (long double)a - (long double)b;
+}
 '''
 
-FUNCS = ("lx", "ld_neg", "from_i", "to_i", "cmp_ld", "lx_mul", "to_i_round")
+FUNCS = ("lx", "ld_neg", "from_i", "to_i", "cmp_ld", "lx_mul", "to_i_round",
+         "fdiv2", "fmul2", "fsub2")
 
 
 def cc_prefix() -> list:
@@ -124,6 +137,9 @@ def runtime_compare(lib: Path) -> tuple:
         "cmp_ld": ([s, s], i32),
         "lx_mul": ([s, s], s),
         "to_i_round": ([s], i32),
+        "fdiv2": ([i64, i64], s),
+        "fmul2": ([i64, i64], s),
+        "fsub2": ([i64, i64], s),
     }
     for name, (args, res) in sigs.items():
         for handle in (orig, rec):
@@ -165,6 +181,14 @@ def runtime_compare(lib: Path) -> tuple:
         if not same(got, want):
             failures += 1
             print(f"FAIL from_i({v}): {got} != {want}")
+    for a, b in ((7, 2), (-9, 4), (123456789, -3), (0, 5), (3, 3)):
+        for name in ("fdiv2", "fmul2", "fsub2"):
+            want = getattr(orig, name)(a, b)
+            got = getattr(rec, name)(a, b)
+            checks += 1
+            if not same(got, want):
+                failures += 1
+                print(f"FAIL {name}({a}, {b}): {got} != {want}")
     return checks, failures
 
 
@@ -211,7 +235,7 @@ def main() -> int:
                 return text
         return ""
 
-    for name in ("lx", "ld_neg", "from_i", "lx_mul"):
+    for name in ("lx", "ld_neg", "from_i", "lx_mul", "fdiv2", "fmul2", "fsub2"):
         body = body_of(name)
         check(f"{name} returns long double", "long double " + name + "(" in body,
               body.splitlines()[:1][0] if body else "")
