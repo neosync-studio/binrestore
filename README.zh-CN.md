@@ -473,6 +473,20 @@ python scripts/watchdog.py --no-popup --report out/watch.json -- python -m binre
 Linux 有 `notify-send` 或 `zenity` 时用它们。`scripts/verify_watchdog.py` 覆盖持续有输出、
 完全静默、先输出后静默和提前退出四类子进程。
 
+## 退出码
+
+`binrestore` 成功返回 `0`；运行失败返回 `1`（截断镜像未加 `--ignore-truncated`、
+`--strict-pe` 拒载、找不到函数、函数发现超时、`MemoryError`、`selftest` 失败、
+`differ` 不一致）；用法、路径或格式错误返回 `2`（参数错误、不支持的格式、文件不存在、
+`--llm` 未授权或缺 key）；镜像头损坏或 `--llm` 增强失败返回 `3`；`--strict` 遇到
+未建模指令返回 `4`；`--strict-code-map` 有发现返回 `6`；Ctrl-C 返回 `130`。
+`differ` 在表格和 JSON 里给每个函数标 `ok` / `skip` / `timeout` / `error` / `crash`。
+`scripts/watchdog.py` 正常时透传子进程退出码，整整一个间隔没有输出返回 `124`。
+
+完整表格（含 `differ` 状态和验证脚本约定）见
+[`docs/exit-codes.zh-CN.md`](docs/exit-codes.zh-CN.md) 与
+[`docs/exit-codes.md`](docs/exit-codes.md)。
+
 ## 做不到什么
 
 - 还原原始标识符名字、注释、宏 —— 编译期就没了。
@@ -569,7 +583,7 @@ binrestore/
 │   ├── pipeline.py        串联
 │   ├── cli.py             命令行
 │   └── selftest.py        内置回归样本
-├── docs/                  原理文档（中英双语）
+├── docs/                  原理、退出码与参考文档（中英双语）
 ├── examples/              参考输出，每次发版前重新生成并对比
 ├── samples/               手写汇编测试样本
 ├── samples/verify/        对比验证用的 C 源码

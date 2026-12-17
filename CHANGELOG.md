@@ -75,6 +75,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/verify_watchdog.py` pins 20 checks (chatty, silent,
   output-then-silent, process-tree kill, early exit, zero interval, 600 s
   default).
+- `docs/exit-codes.md` and `docs/exit-codes.zh-CN.md` list every CLI exit code
+  (0, 1, 2, 3, 4, 6, 130), the `differ --json` row statuses (`ok`, `skip`,
+  `timeout`, `error`, `crash`) and the watchdog / verify script conventions
+  (124 for a no-output timeout, 130 for Ctrl-C, 2 for usage errors). Both
+  READMEs link the new page.
 
 ### Fixed
 - A walk that decoded from the wrong offset reported data as code, and the

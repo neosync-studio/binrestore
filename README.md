@@ -706,6 +706,23 @@ Windows the popup is a message box; Linux uses `notify-send` or `zenity` when
 installed. `scripts/verify_watchdog.py` covers chatty, silent,
 output-then-silent and early-exit children.
 
+## Exit codes
+
+`binrestore` returns `0` on success, `1` when an operation fails (truncated image
+without `--ignore-truncated`, `--strict-pe` rejection, function not found, discovery
+timeout, `MemoryError`, `selftest` failure, `differ` mismatch), `2` for usage,
+path or format errors (bad arguments, unsupported format, missing file, `--llm`
+without permission or key), `3` for a damaged image header or a failed `--llm`
+pass, `4` when `--strict` meets an unmodeled instruction, `6` when
+`--strict-code-map` finds anything, and `130` on Ctrl-C. `differ` reports
+per-function `ok` / `skip` / `timeout` / `error` / `crash` statuses in its table
+and JSON output. `scripts/watchdog.py` passes the child's exit code through and
+returns `124` when a whole interval produced no output.
+
+The full tables, including `differ` statuses and verify script conventions, are
+in [`docs/exit-codes.md`](docs/exit-codes.md) and
+[`docs/exit-codes.zh-CN.md`](docs/exit-codes.zh-CN.md).
+
 ## What it cannot do
 
 - Recover original identifier names, comments or macros — they are gone at compile time.
@@ -825,7 +842,7 @@ binrestore/
 │   ├── pipeline.py        wiring
 │   ├── cli.py             command line
 │   └── selftest.py        built-in regression samples
-├── docs/                  architecture notes (EN + ZH)
+├── docs/                  architecture, exit codes and reference notes (EN + ZH)
 ├── examples/              reference output, diffed before every release
 ├── samples/               hand assembled test binaries
 ├── samples/verify/        C sources rebuilt and compared by verify_recovery.py
