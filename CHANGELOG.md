@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3.1] - 2026-12-17
+
+### Fixed
+- `funcs` no longer caches every instruction during the direct-call prescan.
+  A streaming `scan_direct_calls` walk in 16 KiB windows keeps memory flat:
+  `/usr/bin/node` dropped from the 0.5.3 out-of-memory failure to 22.4 s /
+  390 MB, libLLVM-15 to 29.9 s / 542 MB, and `dec libc.so.6 --all
+  --min-size 0` to 34.4 s / 428 MB on Linux.
+- SysV `long double` parameters passed on the stack are recognised by `fld
+  xword [rsp/rbp+...]`; x87 ST(0) returns are emitted as `long double` instead
+  of empty `void` stubs, fixing `lx`, `ld_neg`, `from_i`, `to_i` and `cmp_ld`
+  under `--strict`.
+- `dec --report PATH` now writes the code-map JSON when `--out` is omitted,
+  and `--strict-code-map` returns exit code 6 on findings in that path too.
+- Added `scripts/verify_x87_long_double.py` covering gcc/zig long-double
+  fixtures, strict lifting, `-Werror` compilation and ctypes runtime checks.
+
 ## [0.5.3] - 2026-12-17
 
 ### Added
