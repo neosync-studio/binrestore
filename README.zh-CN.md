@@ -455,6 +455,24 @@ SSE/x87 状态字（`stmxcsr`、`fnstcw`）；`undefined_return` 表示没有任
 `msvcrt.dll` 里有 11 个函数合格，`ucrtbase.dll` 11 个，`kernel32.dll` 3 个。
 合格的那几个是真的被验证过的 —— 这比编译门能说的话多得多。
 
+## 长时间运行
+
+`scripts/watchdog.py` 用来包住耗时的验证或编译命令。每隔 `--interval` 秒（默认 600 秒）检查
+子进程是否还在、stdout/stderr 自上次检查以来有没有增长。有输出就打印
+`[WATCHDOG] still running ...` 并弹出英文提示 `Still running, please do not close.`；整整一个
+间隔没有输出就按卡住处理：杀掉整棵进程树（Windows 用 `taskkill /PID <pid> /T /F`，其他平台
+向进程组发 `SIGKILL`），打印超时行，并以状态码 124 退出。
+
+```
+python scripts/watchdog.py --interval 600 -- python scripts/compile_gate.py libc.so.6 -n 3000
+python scripts/watchdog.py --no-popup --report out/watch.json -- python -m binrestore dec module.dll --all
+```
+
+`--no-popup` 关闭桌面弹窗，供 CI 和测试使用；`--report PATH` 把
+`{status, returncode|reason, interval, elapsed, pid}` 写成 JSON。Windows 弹窗是消息框，
+Linux 有 `notify-send` 或 `zenity` 时用它们。`scripts/verify_watchdog.py` 覆盖持续有输出、
+完全静默、先输出后静默和提前退出四类子进程。
+
 ## 做不到什么
 
 - 还原原始标识符名字、注释、宏 —— 编译期就没了。
@@ -559,6 +577,8 @@ binrestore/
 ├── scripts/audit_calls.py 找出输出里丢了调用的函数
 ├── scripts/build_corpus.py 编译 scripts/diff_corpus.c 供 differ 用
 ├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
+├── scripts/watchdog.py    每隔一段时间检查长命令；静默即视为卡住
+├── scripts/verify_watchdog.py 测试心跳、卡死强杀和报告输出
 ├── scripts/verify_recovery.py 编译 samples/verify，反编译并比对两侧
 ├── scripts/verify_abi.py 同一份探针编成 ELF 和 PE，核对两侧签名
 ├── scripts/verify_stack.py 核对 Win64/SysV 在 -O0/-O2 下的栈槽、宽度、

@@ -684,6 +684,28 @@ that is most of a real module. On `msvcrt.dll` eleven functions qualify, on
 checked properly, which is more than a compile gate ever says.
 
 
+## Long-running commands
+
+`scripts/watchdog.py` wraps a long verification or compile job. Every
+`--interval` seconds (600 by default) it checks that the child is still alive
+and that its stdout/stderr grew since the previous check. New output prints
+`[WATCHDOG] still running ...` and raises an English popup, `Still running,
+please do not close.` A full interval with no output is treated as stuck: the
+whole process tree is killed (`taskkill /PID <pid> /T /F` on Windows,
+`SIGKILL` to the process group elsewhere), a timeout line is printed, and the
+exit status is 124.
+
+```
+python scripts/watchdog.py --interval 600 -- python scripts/compile_gate.py libc.so.6 -n 3000
+python scripts/watchdog.py --no-popup --report out/watch.json -- python -m binrestore dec module.dll --all
+```
+
+`--no-popup` suppresses the desktop popup for CI and tests; `--report PATH`
+writes `{status, returncode|reason, interval, elapsed, pid}` as JSON. On
+Windows the popup is a message box; Linux uses `notify-send` or `zenity` when
+installed. `scripts/verify_watchdog.py` covers chatty, silent,
+output-then-silent and early-exit children.
+
 ## What it cannot do
 
 - Recover original identifier names, comments or macros — they are gone at compile time.
@@ -811,6 +833,8 @@ binrestore/
 ├── scripts/audit_calls.py find functions whose emitted text lost a call
 ├── scripts/build_corpus.py  compile scripts/diff_corpus.c for `differ`
 ├── scripts/compile_gate.py  decompile + compile every function, report failures
+├── scripts/watchdog.py    check a long command every interval; quiet means stuck
+├── scripts/verify_watchdog.py  test heartbeat, stuck kill and report output
 ├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
 ├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
 ├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,

@@ -66,6 +66,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plain shift expression. Its immediate form is unchanged. With these, the
   corpus unmodelled count falls from 129 to 37 -- below the 69 it had before
   discovery started seeing these functions at all.
+- `scripts/watchdog.py` wraps a long command with a heartbeat timeout. Every
+  interval (600 s by default) it checks the child is alive and whether its
+  stdout/stderr grew since the previous check: new output prints
+  `[WATCHDOG] still running ...` and raises the English popup `Still running,
+  please do not close.`; no output for a whole interval kills the process tree
+  and exits 124. `--no-popup` keeps CI silent and `--report PATH` writes JSON.
+  `scripts/verify_watchdog.py` pins 20 checks (chatty, silent,
+  output-then-silent, process-tree kill, early exit, zero interval, 600 s
+  default).
 
 ### Fixed
 - A walk that decoded from the wrong offset reported data as code, and the
