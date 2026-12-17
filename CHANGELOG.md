@@ -416,6 +416,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against the original code over 669 edge and random inputs each.
 
 ### Documentation
+- `docs/release-0.5.3.md`, the release notes and the verification log hashes.
 - The `notepad` counts in the 0.5.1 entries mixed two different numbers. 298 is
   what discovery finds on `notepad.exe` with `--min-size 0`, including thunks and
   bodies under 16 bytes; `--all` writes 289 function files at the default
