@@ -136,6 +136,7 @@ def main() -> int:
                    count_stores(text["keep_param"][1]) == 2))
     taken = [a or b for a, b in
              re.findall(r"&(?:\((\w+)\)|(\w+))", text["keep_escape"][1])]
+    taken = [name for name in taken if name.startswith("v") and name[1:].isdigit()]
     checks.append(("escape target still stored",
                    bool(taken)
                    and all(f"{name} = " in text["keep_escape"][1]

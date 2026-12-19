@@ -239,6 +239,7 @@ class Lifter:
             lifted = self._lift_passes(cfg)
 
         self._fix_float_returns(lifted)
+        self._prune_dead_temps(lifted)
         if self.fp_ret_width is None and self._x87_return:
             self.fp_ret_width = X87_WIDTH
         ret_expr = self._last_return(lifted)
@@ -513,6 +514,17 @@ class Lifter:
                 if "RAX" not in written:
                     out.add("RAX")
                 continue
+            for op in insn.ops:
+                if op.kind == "mem" and getattr(op, "mem", None) is not None:
+                    mem = op.mem
+                    for part in (mem.base, mem.index):
+                        if not part:
+                            continue
+                        r = canon_reg(part)
+                        if r in ("RIP", "EIP", "RSP", "ESP", "RBP", "EBP"):
+                            continue
+                        if r not in written:
+                            out.add(r)
             for i, op in enumerate(insn.ops):
                 if op.kind != "reg":
                     continue
@@ -1971,7 +1983,13 @@ class Lifter:
             form = self.cdq_form
             dividend: Expr
             if form is not None and rax == form[0] and self.regs.get("RDX") == form[1]:
-                dividend, dw = form[2], w * 2 if w < 64 else 128
+                if w == 64 and signed:
+                    # cqo only sign-extends rax into rdx: the dividend is a
+                    # plain signed 64-bit value, not a real 128-bit operand.
+                    dividend = Cast(arg=rax, width=64, signed=True)
+                    dw = 64
+                else:
+                    dividend, dw = form[2], w * 2 if w < 64 else 128
             elif hi is None or (isinstance(hi, Const) and hi.value == 0):
                 dividend, dw = rax, w
             else:
@@ -3246,16 +3264,21 @@ class Lifter:
                 self.x87[i] = tmp
         if self.cmp is not None:
             a, b = self.cmp
-            for side, val in enumerate((a, b)):
-                if self._mentions_global(val, addr):
-                    tmp = self._new_temp_var(getattr(val, "width", 0) or 64)
-                    out.append(Assign(dst=tmp, src=self._simplify(val)))
-                    if side == 0:
-                        a = tmp
-                    else:
-                        b = tmp
-            self.cmp = (a, b)
+            self.cmp = (self._pin_if_mentions_global(a, addr, out),
+                        self._pin_if_mentions_global(b, addr, out))
+        self.carry = self._pin_if_mentions_global(self.carry, addr, out)
+        self.overflow = self._pin_if_mentions_global(self.overflow, addr, out)
+        self.x87_sw = self._pin_if_mentions_global(self.x87_sw, addr, out)
         return out
+
+    def _pin_if_mentions_global(self, expr: Optional[Expr], addr: int,
+                                out: List[Stmt]) -> Optional[Expr]:
+        """Materialize an expression into a temporary before a global write."""
+        if not self._mentions_global(expr, addr):
+            return expr
+        tmp = self._new_temp_var(getattr(expr, "width", 0) or 64)
+        out.append(Assign(dst=tmp, src=self._simplify(expr)))
+        return tmp
 
     def _snapshot_dependents(self, var: Var, skip: str) -> List[Stmt]:
         """Copy values that alias `var` before it is overwritten.
@@ -3279,6 +3302,15 @@ class Lifter:
             if reg == "RAX":
                 self.regs["EAX"] = tgt
             seen.add(reg)
+        for i, expr in enumerate(self.x87):
+            self.x87[i] = self._pin_if_mentions(expr, var.key, out)
+        if self.cmp is not None:
+            a, b = self.cmp
+            self.cmp = (self._pin_if_mentions(a, var.key, out),
+                        self._pin_if_mentions(b, var.key, out))
+        self.carry = self._pin_if_mentions(self.carry, var.key, out)
+        self.overflow = self._pin_if_mentions(self.overflow, var.key, out)
+        self.x87_sw = self._pin_if_mentions(self.x87_sw, var.key, out)
         return out
 
     def _store_reg_value(self, reg: str, value: Expr) -> List[Stmt]:
@@ -3467,6 +3499,8 @@ class Lifter:
                 addr = Binary("-", addr, Const(-mem.disp, 64), 64)
             else:
                 addr = Binary("+", addr, Const(mem.disp), 64)
+        if self._is_stack_var(addr):
+            addr = Cast(arg=addr, width=64, signed=False)
         return addr
 
     def _get_stack_var(self, mem: MemRef, width_bits: int,
@@ -3676,6 +3710,59 @@ class Lifter:
         except Exception:
             pass
         return e
+
+    def _prune_dead_temps(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Drop temporary assignments whose value no branch or return reads.
+
+        Snapshotting pending flags and register aliases before a materialised
+        store may pin a condition that the following branch never uses, for
+        example the carry and overflow forms of a `cmp` consumed by `jne`.
+        Unused temporaries both bloat the output and fail -Wunused-but-set-
+        variable under the compile gate, so remove assignments to temps that no
+        remaining expression reads. Expressions containing a call are kept
+        because dropping them could drop the call.
+        """
+        changed = True
+        while changed:
+            changed = False
+            used: Set[str] = set()
+
+            def note(e: Optional[Expr]) -> None:
+                for node in walk_expr(e):
+                    if isinstance(node, Var):
+                        used.add(node.key)
+
+            for lb in lifted.values():
+                note(lb.cond)
+                for s in lb.stmts:
+                    if isinstance(s, Assign):
+                        if not isinstance(s.dst, Var):
+                            note(s.dst)
+                        note(s.src)
+                    elif isinstance(s, Return):
+                        note(s.value)
+                    elif isinstance(s, CallStmt):
+                        note(s.call)
+                    elif isinstance(s, Switch):
+                        note(s.value)
+                        for _vals, body in s.cases or []:
+                            for inner in body:
+                                if isinstance(inner, Assign):
+                                    note(inner.src)
+                                elif isinstance(inner, CallStmt):
+                                    note(inner.call)
+            for lb in lifted.values():
+                kept: List[Stmt] = []
+                for s in lb.stmts:
+                    if (isinstance(s, Assign) and isinstance(s.dst, Var)
+                            and s.dst.key.startswith("t:")
+                            and s.dst.key not in used
+                            and not any(isinstance(n, Call)
+                                        for n in walk_expr(s.src))):
+                        changed = True
+                        continue
+                    kept.append(s)
+                lb.stmts = kept
 
     def _cleanup(self, stmts: List[Stmt]) -> List[Stmt]:
         """Drop self-assignments, repeated writes and unreachable second returns."""

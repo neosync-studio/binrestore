@@ -27,6 +27,7 @@ MAX_TABLE_ROWS = 1 << 16
 SHT_SYMTAB, SHT_DYNSYM = 2, 11
 SHT_RELA, SHT_REL = 4, 9
 SHT_NOBITS = 8
+STT_OBJECT = 1
 STT_FUNC = 2
 STB_GLOBAL, STB_WEAK = 1, 2
 SHF_ALLOC = 0x2
@@ -79,6 +80,7 @@ class Image:
     is_dll: bool = False
     subsystem: str = ""
     relocs: Dict[int, int] = field(default_factory=dict)
+    reloc_addends: Dict[int, int] = field(default_factory=dict)
     init_array: List[int] = field(default_factory=list)
     symbol_sizes: Dict[int, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
@@ -695,8 +697,14 @@ def _elf_symbols(blob: bytes, raw: List[tuple], bits: int, endian: str,
 def _elf_relocations(blob: bytes, raw: List[tuple],
                      tables: Dict[int, List[Tuple[str, int, int, int, int]]],
                      bits: int, endian: str, imports: Dict[int, Import],
-                     relocs: Dict[int, int], warnings: List[str]) -> None:
-    """Map GOT slots to imported names and record everything else."""
+                     relocs: Dict[int, int], addends: Dict[int, int],
+                     warnings: List[str]) -> None:
+    """Map GOT slots to imported names and record everything else.
+
+    ET_DYN files leave relative pointer slots zero and store the target in an
+    explicit RELA addend. Record that value so materialized data keeps its
+    pointers instead of looking like all-zero bytes.
+    """
     for rs in raw:
         sh_type, sh_offset, sh_size = rs[1], rs[4], rs[5]
         sh_link, sh_entsize = rs[6], rs[8]
@@ -709,21 +717,34 @@ def _elf_relocations(blob: bytes, raw: List[tuple],
         if ent < default:
             ent = default
         count = min(sh_size // ent, MAX_TABLE_ROWS) if ent else 0
+        mask = (1 << bits) - 1
         for j in range(count):
             off = sh_offset + j * ent
             if off + ent > len(blob):
                 break
+            r_addend = None
             if bits == 64:
                 r_offset, r_info = struct.unpack_from(endian + "QQ", blob, off)
                 r_type, r_sym = r_info & 0xFFFFFFFF, r_info >> 32
+                if sh_type == SHT_RELA:
+                    r_addend = struct.unpack_from(endian + "q", blob, off + 16)[0]
             else:
                 r_offset, r_info = struct.unpack_from(endian + "II", blob, off)
                 r_type, r_sym = r_info & 0xFF, r_info >> 8
+                if sh_type == SHT_RELA:
+                    r_addend = struct.unpack_from(endian + "i", blob, off + 8)[0]
             name = rows[r_sym][0] if 0 <= r_sym < len(rows) else ""
-            if r_type in (6, 7) and name:
+            defined = (0 <= r_sym < len(rows) and rows[r_sym][4] != 0
+                       and rows[r_sym][1])
+            if r_type in (6, 7) and name and not defined:
                 imports[r_offset] = Import(addr=r_offset, name=name)
-            else:
-                relocs[r_offset] = r_type
+                continue
+            relocs[r_offset] = r_type
+            if defined and r_type in (1, 6, 7):
+                addends[r_offset] = (
+                    rows[r_sym][1] + (r_addend or 0)) & mask
+            elif r_addend is not None and r_type == 8:
+                addends[r_offset] = r_addend & mask
 
 
 def _elf_plt(image: Image) -> None:
@@ -836,7 +857,16 @@ def _load_elf(path: str) -> Image:
     sizes: Dict[int, int] = {}
     for rows in tables.values():
         for name, value, size, info, shndx in rows:
-            if (info & 0xF) != STT_FUNC or not value or shndx == 0:
+            if not value or shndx == 0:
+                continue
+            kind = info & 0xF
+            if kind == STT_OBJECT:
+                label = name or f"data_{value:x}"
+                symbols.setdefault(value, label)
+                if size:
+                    sizes.setdefault(value, size)
+                continue
+            if kind != STT_FUNC:
                 continue
             label = name or f"sub_{value:x}"
             symbols.setdefault(value, label)
@@ -853,7 +883,7 @@ def _load_elf(path: str) -> Image:
         truncated=bool(damaged),
     )
     _elf_relocations(blob, raw, tables, bits, endian, image.imports,
-                     image.relocs, warnings)
+                     image.relocs, image.reloc_addends, warnings)
     _elf_plt(image)
     image.init_array = _elf_init_array(image, bits, endian)
     image.display_symbols = {

@@ -28,6 +28,7 @@ from .opt import (
     prune_dead_stores, simplify_casts,
 )
 from .structurize import Structurer
+from .storage import materialized_bytes
 
 
 @dataclass
@@ -64,6 +65,7 @@ class Decompiler:
         self.image: Image = load(path, mode=mode, base=base, bits=bits, arch=arch,
                                  strict_pe=strict_pe)
         self.image.display_globals = self._build_display_globals()
+        self._data_anchors = self._build_data_anchors()
         self.dis = Disassembler(self.image)
         self.finder = FunctionFinder(self.image, self.dis)
         self.functions: List[Function] = []
@@ -96,6 +98,103 @@ class Decompiler:
                 out[f"g_{addr:x}"] = label
                 self.image.display_strings[addr] = _text
         return out
+
+    def _build_data_anchors(self) -> List[Tuple[int, int, str]]:
+        """Known data object ranges: data symbols and display strings."""
+        anchors: Dict[int, Tuple[int, str]] = {}
+        for addr, name in sorted(self.image.symbols.items()):
+            sec = self.image.section_of(addr)
+            if sec is None or sec.executable:
+                continue
+            blob, _ = materialized_bytes(self.image, addr, name)
+            if blob:
+                anchors[addr] = (addr + len(blob), name)
+        for addr in sorted(self.image.display_strings):
+            if addr in anchors:
+                continue
+            blob, _ = materialized_bytes(self.image, addr, f"g_{addr:x}")
+            if blob:
+                anchors[addr] = (addr + len(blob), f"g_{addr:x}")
+        return sorted((start, end, name)
+                      for start, (end, name) in anchors.items())
+
+    def global_alias_map(self, names: Dict[int, str]) -> Dict[int, Tuple[str, int]]:
+        """Map interior data addresses to their containing object plus offset.
+
+        Code sometimes references a field inside a global object directly by
+        its own address while another function (or pointer table) references
+        the whole object. Separate materializations would not alias, so the
+        interior name is redirected to the containing object with byte offset.
+        Candidate bases are known data symbols, display strings, and the lifted
+        globals themselves.
+        """
+        candidates: List[Tuple[int, int, str]] = []
+        for addr, raw in sorted(names.items()):
+            blob, _ = materialized_bytes(self.image, addr, raw)
+            if blob:
+                candidates.append((addr, addr + len(blob), raw))
+        kept: List[Tuple[int, int, str]] = []
+        for base, end, raw in candidates:
+            if any(old_base < base < old_end
+                   for old_base, old_end, _ in kept):
+                continue
+            kept.append((base, end, raw))
+        entries = list(self._data_anchors) + kept
+        entries.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        out: Dict[int, Tuple[str, int]] = {}
+        for addr in names:
+            best = None
+            for base, end, raw in reversed(entries):
+                if base >= addr:
+                    continue
+                if addr - base > 4096:
+                    break
+                if addr < end:
+                    best = (base, end, raw)
+                    break
+            if best is not None:
+                out[addr] = (best[2], addr - best[0])
+        return out
+
+    def _global_aliases_for(self, lifted: LiftedFunction) -> Dict[int, Tuple[str, int]]:
+        """Alias map restricted to globals referenced by one lifted function."""
+        names = {addr: (g.name or f"g_{addr:x}")
+                 for addr, g in lifted.globals.items()}
+        return self.global_alias_map(names)
+
+    def apply_global_aliases(self, results, annotate_asm: bool = False,
+                             string_comments: bool = False) -> bool:
+        """Re-render results with one alias map shared by the whole output set."""
+        names: Dict[int, str] = {}
+        for r in results:
+            lifted = getattr(r, "lifted", None)
+            if lifted is None:
+                continue
+            for addr, g in lifted.globals.items():
+                names.setdefault(addr, g.name or f"g_{addr:x}")
+        if not names:
+            return False
+        shared = self.global_alias_map(names)
+        changed = False
+        for r in results:
+            lifted = getattr(r, "lifted", None)
+            if lifted is None:
+                continue
+            local = {addr: shared[addr] for addr in lifted.globals
+                     if addr in shared}
+            if local == self._global_aliases_for(lifted):
+                continue
+            r.code = render(
+                lifted, r.body, params=r.params, annotate_asm=annotate_asm,
+                lang=self.lang, display_globals=self.image.display_globals,
+                global_aliases=local)
+            if string_comments:
+                r.code = annotate_string_comments(
+                    r.code, self.image.display_globals,
+                    self.image.display_strings,
+                    "#" if (self.lang or "c").lower() == "py" else "//")
+            changed = True
+        return changed
 
     @staticmethod
     def _string_runs(va: int, data: bytes,
@@ -233,7 +332,8 @@ class Decompiler:
 
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
         code = render(lifted, body, params=params, annotate_asm=annotate_asm,
-                      lang=self.lang, display_globals=self.image.display_globals)
+                      lang=self.lang, display_globals=self.image.display_globals,
+                      global_aliases=self._global_aliases_for(lifted))
         if string_comments:
             code = annotate_string_comments(
                 code, self.image.display_globals, self.image.display_strings,

@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：专业预览版 v0.5.3.2（Pro Preview）。这是研究代码，不是成品。
+> 状态：专业预览版 v0.5.3.3（Pro Preview）。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -505,10 +505,9 @@ Linux 有 `notify-send` 或 `zenity` 时用它们。`scripts/verify_watchdog.py`
 - 把真实的 glibc ELF 反得像 PE 那样干净。上面那个 0 条注释是 Windows 的结果。
   x87 已经建模：`/bin/ls --all` 与 `/bin/cat --all` 在 176 个和 59 个函数里都不再留
   未建模指令，`scripts/verify_x87.py` 用 348 组参数把反编译结果和原版逐值对拍。
-  x87 里还剩两块是刻意不做的：状态字比较（`fcom` / `fcomp` + `fnstsw` + `sahf`）
-  因为状态字没有模型，仍然是注释；`fistp` 按「向零取整」实现，这是编译器在 C 强制
-  转换前设的控制字，不是程序自己选别的舍入模式时的行为。`--strict` 会把剩下的任何
-  一条变成拒载，所以它不是默认。
+  状态字比较（`fcom` / `fcomp` + `fnstsw` + `sahf`）和 `fcmov*` 已建模；仍属刻意假设的
+  是 `fistp` 按「向零取整」实现，这是编译器在 C 强制转换前设的控制字，不是程序自己选
+  别的舍入模式时的行为。`--strict` 会把剩下的任何一条变成拒载，所以它不是默认。
 - 加壳、OLLVM 混淆、VMProtect 虚拟化 —— 得先脱壳。
 - ARM64 语义（目前只有基础反汇编）。
 - MSVC 编不了生成的 C：寄存器桶用的是 `unsigned __int128`，MSVC 没有这个类型；请用
@@ -576,6 +575,7 @@ binrestore/
 │   ├── funcs.py           函数发现
 │   ├── cfg.py             基本块、支配树、循环
 │   ├── ir.py              表达式 / 语句 IR
+│   ├── storage.py         数据范围、实体化字节与全局别名
 │   ├── lift.py            指令 → IR（核心）
 │   ├── structurize.py     控制流结构化
 │   ├── diffexec.py        和原二进制做差分执行
@@ -602,6 +602,10 @@ binrestore/
 ├── scripts/verify_abi.py 同一份探针编成 ELF 和 PE，核对两侧签名
 ├── scripts/verify_stack.py 核对 Win64/SysV 在 -O0/-O2 下的栈槽、宽度、
 │                            局部变量、叶子分支和浮点槽位
+├── scripts/verify_global_pointers.py 全局指针实体化、内部指针与别名渲染（PE）
+├── scripts/verify_elf_global_pointers.py ELF 上同一组指针路径
+├── scripts/verify_merge_mem.py 汇合块基址寄存器上的内存读取
+├── scripts/verify_div_neg.py O0/O1 有符号/无符号除法与负数常量除数
 ├── scripts/diff_corpus.c  差分执行用的 18 个整数函数
 ├── scripts/regen_examples.py 用系统二进制重写 examples/*.c
 ├── scripts/smoke.py       把每个子命令跑一遍

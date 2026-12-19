@@ -18,6 +18,7 @@ quickly:
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import sys
@@ -27,8 +28,10 @@ from . import __version__
 from .emit import c_name
 from .lift import UnmodeledInstruction
 from .loader import BadImage, StrictRejection, UnsupportedFormat
+from .naming import c_ident
 from .pipeline import Decompiler, DiscoveryTimeout
 from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
+from .storage import materialized_bytes
 
 
 BANNER = f"binrestore {__version__} - binary to pseudo-C decompiler"
@@ -242,80 +245,346 @@ def report_code_map(d, path: str = "") -> int:
     return total
 
 
-MATERIALIZE_SYMBOL_CAP = 4096
-MATERIALIZE_UNKNOWN_CAP = 256
-
-
-def _materialized_bytes(image, addr: int, shown: str):
-    """Raw bytes for a global, or (None, reason) when no storage exists.
-
-    Read-only strings use their exact decoded size. Other data uses the gap
-    to the next symbol (capped) or a small bounded slice. Imports and
-    executable addresses stay symbolic.
-    """
-    if addr in image.imports:
-        return None, "import slot"
-    sec = image.section_of(addr)
-    if sec is None:
-        return None, "unmapped address"
-    if sec.executable:
-        return None, "executable address"
-    off = addr - sec.va
-    text = image.display_strings.get(addr)
-    if text is not None:
-        label = image.display_globals.get(f"g_{addr:x}", "")
-        wide = label.startswith("wstr_")
-        if not wide and text and off + 1 < len(sec.data):
-            wide = (sec.data[off] == ord(text[0]) and sec.data[off + 1] == 0)
-        if wide:
-            exact = text.encode("utf-16-le") + b"\0\0"
-        else:
-            exact = text.encode("ascii", "replace") + b"\0"
-        raw = sec.data[off:off + len(exact)]
-        if len(raw) == len(exact):
-            return raw, sec.name
-    logical = sec.vsize or sec.raw_size or len(sec.data)
-    avail = max(0, logical - off)
-    nxt = None
-    for va in image.symbols:
-        if va <= addr:
-            continue
-        if image.section_of(va) is sec and (nxt is None or va < nxt):
-            nxt = va
-    if nxt is not None:
-        size = min(nxt - addr, MATERIALIZE_SYMBOL_CAP)
-    else:
-        size = min(avail, MATERIALIZE_UNKNOWN_CAP)
-    size = min(size, avail)
-    if size <= 0:
-        return None, "no file-backed or virtual bytes"
-    raw = sec.data[off:off + size]
-    if len(raw) < size:
-        raw += b"\0" * (size - len(raw))
-    return raw, sec.name
+MATERIALIZE_TARGET_CAP = 512
 
 
 def _write_global_defs(f, d, names: List[str], results) -> None:
-    """Write byte-array storage for every global the emitted code references."""
+    """Write byte-array storage for every global the emitted code references.
+
+    Pointer-sized words that point at another emitted function or at another
+    materialized data object are emitted as symbolic initializers, so tables of
+    string pointers and function pointers keep pointing inside the recovered
+    module instead of inheriting addresses from the original image.
+    """
+    image = d.image
     by_name = {}
+    by_addr = {}
     for r in results:
         for addr, g in getattr(r.lifted, "globals", {}).items():
             raw = g.name or f"g_{addr:x}"
-            shown = c_name(d.image.display_globals.get(raw, raw))
+            shown = c_name(image.display_globals.get(raw, raw))
             by_name.setdefault(shown, (addr, raw))
-    ordered = []
-    for name in set(names):
+            prev = by_addr.get(addr)
+            if prev is None or shown < prev[0]:
+                by_addr[addr] = (shown, raw)
+
+    func_names = {}
+    for r in results:
+        if getattr(r, "error", ""):
+            continue
+        func_names.setdefault(r.fn.start, c_name(r.fn.name))
+
+    def name_for_data(addr: int):
+        """Consistent C name and raw key for a data address, or None."""
+        if addr in by_addr:
+            return by_addr[addr]
+        if addr in image.display_strings:
+            raw = f"g_{addr:x}"
+            return c_name(image.display_globals.get(raw, raw)), raw
+        raw = c_ident(image.name_at(addr) or "", "", "g_") or f"g_{addr:x}"
+        return c_name(image.display_globals.get(raw, raw)), raw
+
+    defs = {}
+    queue: List[str] = []
+    for name in sorted(set(names)):
         info = by_name.get(name)
         if info is None:
-            ordered.append((1 << 64, name, None))
+            defs[name] = {"addr": None, "blob": None, "detail": "unmapped",
+                          "pointers": {}}
+            continue
+        addr, raw = info
+        blob, detail = materialized_bytes(image, addr, name)
+        defs[name] = {"addr": addr, "raw": raw, "blob": blob,
+                      "detail": detail, "pointers": {}}
+        queue.append(name)
+
+    occupied = set(defs) | set(func_names.values())
+    addr_to_name = {}
+    for name in sorted(defs):
+        info = defs[name]
+        if info["addr"] is not None and info["blob"] is not None:
+            addr_to_name.setdefault(info["addr"], name)
+    func_targets = set()
+    data_targets = set()
+    added_targets = [0]
+    range_cache = [None, -1, []]  # entries, def count, sorted starts
+
+    def find_interior(value: int):
+        """Containing materialized object name and byte offset, if any."""
+        entries = range_cache[0]
+        if range_cache[1] != len(defs):
+            entries = []
+            for name, info in defs.items():
+                base = info["addr"]
+                blob = info["blob"]
+                if base is not None and blob:
+                    entries.append((base, base + len(blob), name))
+            entries.sort()
+            range_cache[0] = entries
+            range_cache[1] = len(defs)
+            range_cache[2] = [item[0] for item in entries]
+        starts = range_cache[2]
+        pos = bisect.bisect_right(starts, value) - 1
+        if pos >= 0:
+            base, end, name = entries[pos]
+            if base < value < end:
+                return name, value - base
+        return None
+
+    def short_string_blob(addr: int):
+        """Exact bytes for a short zero-terminated printable target."""
+        sec = image.section_of(addr)
+        if sec is None or sec.executable:
+            return None
+        off = addr - sec.va
+        if off < 0 or off >= len(sec.data):
+            return None
+        raw = sec.data[off:off + 64]
+        end = raw.find(b"\0")
+        if end < 1:
+            return None
+        if not all(0x20 <= byte < 0x7F for byte in raw[:end]):
+            return None
+        return raw[:end + 1]
+
+    def add_target(addr: int, name: str, blob_override=None,
+                   detail_override=None):
+        if name in defs:
+            info = defs[name]
+            if info["blob"] is not None:
+                addr_to_name.setdefault(addr, name)
+                return name
+            return None
+        prior = by_name.get(name)
+        if prior is not None and prior[0] != addr:
+            return None
+        if name in occupied or added_targets[0] >= MATERIALIZE_TARGET_CAP:
+            return None
+        if blob_override is None:
+            blob, detail = materialized_bytes(image, addr, name)
         else:
-            ordered.append((info[0], name, info[1]))
-    for addr, name, _raw in sorted(ordered, key=lambda item: (item[0], item[1])):
-        blob, detail = (_materialized_bytes(d.image, addr, name)
-                        if addr < (1 << 64) else (None, "unmapped"))
+            blob, detail = blob_override, detail_override or "data"
         if blob is None:
-            f.write(f"/* {name}: {detail}; zero placeholder */\n")
+            return None
+        added_targets[0] += 1
+        occupied.add(name)
+        defs[name] = {"addr": addr, "raw": name, "blob": blob,
+                      "detail": detail, "pointers": {}}
+        addr_to_name.setdefault(addr, name)
+        queue.append(name)
+        return name
+
+    anchors = list(getattr(d, "_data_anchors", []) or [])
+    anchor_starts = [item[0] for item in anchors]
+
+    def find_anchor(value: int):
+        """Known symbol or string object containing value, plus its offset."""
+        pos = bisect.bisect_right(anchor_starts, value) - 1
+        if pos >= 0:
+            base, end, _raw = anchors[pos]
+            if base < value < end:
+                return base, value - base
+        return None
+
+    def resolve_pointer(value: int):
+        if not value:
+            return None
+        fname = func_names.get(value)
+        if fname is not None:
+            func_targets.add(fname)
+            return f"(uint64_t)(uintptr_t)&{fname}"
+        existing = addr_to_name.get(value)
+        if existing is not None:
+            data_targets.add(existing)
+            return f"(uint64_t)(uintptr_t)&{existing}"
+        interior = find_interior(value)
+        if interior is not None:
+            base_name, offset = interior
+            data_targets.add(base_name)
+            return f"(uint64_t)((uintptr_t)&{base_name} + 0x{offset:x})"
+        anchor = find_anchor(value)
+        if anchor is not None:
+            base_addr, offset = anchor
+            pair = name_for_data(base_addr)
+            if pair is not None:
+                base_name = add_target(base_addr, pair[0])
+                if base_name is not None:
+                    data_targets.add(base_name)
+                    return (f"(uint64_t)((uintptr_t)&{base_name}"
+                            f" + 0x{offset:x})")
+        if value in by_addr:
+            name = add_target(value, by_addr[value][0])
+        elif value in image.display_strings:
+            pair = name_for_data(value)
+            name = add_target(value, pair[0]) if pair is not None else None
+        elif value in image.symbols:
+            sec = image.section_of(value)
+            if sec is None or sec.executable:
+                return None
+            pair = name_for_data(value)
+            name = add_target(value, pair[0]) if pair is not None else None
+        else:
+            blob = short_string_blob(value)
+            if blob is None:
+                return None
+            pair = name_for_data(value)
+            name = (add_target(value, pair[0], blob, "short string")
+                    if pair is not None else None)
+        if name is None:
+            return None
+        data_targets.add(name)
+        return f"(uint64_t)(uintptr_t)&{name}"
+
+    def resolve_data_region(value: int):
+        """Fallback for a pointer into an unreferenced data object.
+
+        Stripped images have no symbol for a static object that user code
+        only reaches through an interior pointer. Materialize a fixed block
+        around the target with symbolic offsets so the emitted pointer stays
+        inside the recovered module and does not keep an image address.
+        """
+        sec = image.section_of(value)
+        if sec is None or sec.executable:
+            return None
+        sec_start = sec.va
+        sec_end = sec.va + len(sec.data)
+        if not (sec_start <= value < sec_end):
+            return None
+        block = 256
+        base = value - (value % block)
+        prev_end = sec_start
+        next_start = sec_end
+        for name, info in defs.items():
+            other = info.get("addr")
+            blob = info.get("blob")
+            if other is None or not blob:
+                continue
+            end = other + len(blob)
+            if other <= value < end:
+                data_targets.add(name)
+                return (f"(uint64_t)((uintptr_t)&{name}"
+                        f" + 0x{value - other:x})")
+            if end <= value:
+                prev_end = max(prev_end, end)
+            elif other > value:
+                next_start = min(next_start, other)
+        if base < prev_end:
+            base = max(prev_end, value & ~7)
+            if base > value:
+                base = value
+        end = min(base + block + 8, next_start, sec_end)
+        if end <= value:
+            return None
+        blob = sec.data[base - sec_start:end - sec_start]
+        if not blob:
+            return None
+        pair = name_for_data(base)
+        candidates = []
+        if pair is not None:
+            candidates.append(pair[0])
+        candidates.append(f"g_{base:x}")
+        candidate = None
+        for label in candidates:
+            candidate = add_target(base, label, blob, "data region")
+            if candidate is not None:
+                break
+        if candidate is None:
+            for n in range(1, 8):
+                candidate = add_target(base, f"g_{base:x}_r{n}",
+                                       blob, "data region")
+                if candidate is not None:
+                    break
+        if candidate is None:
+            return None
+        data_targets.add(candidate)
+        offset = value - base
+        if offset:
+            return (f"(uint64_t)((uintptr_t)&{candidate}" f" + 0x{offset:x})")
+        return f"(uint64_t)(uintptr_t)&{candidate}"
+
+    pending = []
+
+    def scan_blob(info) -> None:
+        blob = info["blob"]
+        if not blob:
+            return
+        pointers = info.setdefault("pointers", {})
+        for off in range(0, len(blob) - 7, 8):
+            value = int.from_bytes(blob[off:off + 8], "little")
+            expr = resolve_pointer(value)
+            if expr is not None:
+                pointers[off] = expr
+            elif value:
+                sec = image.section_of(value)
+                if sec is not None and not sec.executable:
+                    pending.append((info, off, value))
+        info["pointers"] = pointers
+
+    done = 0
+    while True:
+        while done < len(queue):
+            name = queue[done]
+            done += 1
+            scan_blob(defs[name])
+        if not pending:
+            break
+        pending_values = {}
+        for info, off, value in pending:
+            pending_values.setdefault(value, []).append((info, off))
+        pending = []
+        for value in sorted(pending_values):
+            expr = resolve_pointer(value)
+            if expr is None:
+                expr = resolve_data_region(value)
+            if expr is None:
+                continue
+            for info, off in pending_values[value]:
+                info["pointers"][off] = expr
+
+    target_decls = []
+    for name in sorted(func_targets):
+        target_decls.append(f"extern uint64_t {name}();")
+    for name in sorted(data_targets):
+        info = defs.get(name)
+        if info is None or info["blob"] is None:
+            continue
+        if info["pointers"]:
+            words = (len(info["blob"]) + 7) // 8
+            target_decls.append(f"extern uint64_t {name}[{words}];")
+        else:
+            target_decls.append(f"extern unsigned char {name}[];")
+    if target_decls:
+        f.write("/* declarations needed by symbolic pointer initializers */\n")
+        for line in target_decls:
+            f.write(line + "\n")
+        f.write("\n")
+
+    ordered = []
+    for name, info in defs.items():
+        addr = info["addr"] if info["addr"] is not None else (1 << 64)
+        ordered.append((addr, name, info))
+    for addr, name, info in sorted(ordered, key=lambda item: (item[0], item[1])):
+        if info["blob"] is None:
+            f.write(f"/* {name}: {info['detail']}; zero placeholder */\n")
             f.write(f"_Alignas(16) unsigned char {name}[8] = {{0}};\n")
+            continue
+        blob = info["blob"]
+        detail = info["detail"]
+        pointers = info["pointers"]
+        if pointers:
+            words = (len(blob) + 7) // 8
+            padded = blob + b"\0" * (words * 8 - len(blob))
+            f.write(f"/* {name}: {len(blob)} byte(s) from {detail} @ 0x{addr:x}; "
+                    "symbolic pointer(s) */\n")
+            f.write(f"_Alignas(16) uint64_t {name}[{words}] = {{\n")
+            for i in range(words):
+                off = i * 8
+                if off in pointers:
+                    f.write(f"    {pointers[off]}, /* +0x{off:x} */\n")
+                else:
+                    value = int.from_bytes(padded[off:off + 8], "little")
+                    f.write(f"    0x{value:016x}ull,\n")
+            f.write("};\n")
             continue
         f.write(f"/* {name}: {len(blob)} byte(s) from {detail} @ 0x{addr:x} */\n")
         if not any(blob):
@@ -388,6 +657,11 @@ def cmd_dec(args) -> int:
         print(f"no function matched (min-size {args.min_size}); "
               "try --min-size 0", file=sys.stderr)
         return 1
+    if lang == "c":
+        d.apply_global_aliases(
+            results, annotate_asm=args.asm,
+            string_comments=bool(getattr(args, "string_comments", False))
+            and not args.out and not args.all)
     total = sum(len(r.unmodeled) for r in results)
     if total:
         first = min(addr for r in results for addr, _, _ in r.unmodeled)

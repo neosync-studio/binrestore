@@ -5,7 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.3.3] - 2026-12-20
+
+Pro Preview release. Research code, not a stable product.
+
+### Added
+- `scripts/verify_global_pointers.py` covers 29 cases for global pointer
+  materialization, shorter-than-word strings, internal pointers into arrays and
+  objects, and two internal aliases to one base object (PE).
+- `scripts/verify_elf_global_pointers.py` covers the same pointer paths on ELF
+  (6 checks).
+- `scripts/verify_merge_mem.py` covers 11 memory-read cases through base
+  registers at block merges.
+- `scripts/verify_div_neg.py` covers 10 signed/unsigned division cases at `-O0`
+  and `-O1`, 32-bit and 64-bit, including negative constant divisors.
 
 ### Fixed
 - x87 `fcmovb`/`fcmove`/`fcmovbe`/`fcmovu` and their `nb`/`ne`/`nbe`/`nu`
@@ -30,6 +43,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Added `scripts/verify_globals_materialize.py` covering strings, constant
   arrays, writable scalar, BSS, double and uint64 globals with `-Werror`
   recompilation and 32 ctypes comparisons.
+- Global and internal pointer materialization now uses the new `storage.py`
+  range helper: objects reachable only through an internal pointer, short
+  string literals and pointers into arrays/objects resolve to the base symbol
+  plus a byte offset instead of keeping raw image addresses, with a data-region
+  fallback when no symbol covers the target. This fixes crashes when the base
+  object itself is never referenced by code. ELF data-symbol relocations use
+  the same path.
+- Block-merge memory reads now materialize the base address register before
+  emitting the dereference, instead of leaving a stale register expression.
+- A stack-slot pointer value is no longer mistaken for a direct stack slot, so
+  dereferencing it emits `*p` rather than collapsing to `p`.
+- 64-bit signed `cqo` + `idiv` sequences stay in native 64-bit division instead
+  of being widened to `__int128`, which previously produced `__divti3` /
+  `__modti3` calls that failed to link.
+- Negative constant divisors are interpreted at the operand width, so
+  `(int64_t)a / 0xfffffff9` is emitted as a signed negative divisor rather than
+  a positive 4294967289; fixes the `sdiv_negconst` `-O0` mismatch.
+- Indirect calls through a global after alias rewriting now render the base
+  object plus offset (`(*(br_fn*)((uintptr_t)&g_base + off))`) instead of the
+  old symbol name, which had become undeclared after the extern was renamed.
+
+### Verification
+- `selftest`: 38 passed / 0 failed. `scripts/smoke.py`: ALL OK (10/10).
+- All 43 `scripts/verify_*.py` scripts exited 0 in the release-gate run; logs
+  are under `out/verify/release_gate/`. After the final indirect-global-call
+  alias fix, the affected scripts (`verify_global_pointers`,
+  `verify_emit_safety`, `verify_globals_materialize`, `verify_lang`,
+  `verify_div_neg`) and `selftest` were rerun and passed. Key totals:
+  `verify_global_pointers` 29/0,
+  `verify_elf_global_pointers` 6/0, `verify_merge_mem` 11/0, `verify_div_neg`
+  10/0, `verify_opt_copy` 30/0, `verify_stack` 48/48,
+  `verify_expected_failures` 15/0, `verify_x87_long_double` 49/0 (Windows path
+  is compile-only; runtime comparison is skipped there).
+- Windows compile gate with `-Wall -Wextra -Werror -n 300`: `notepad.exe`,
+  `msvcrt.dll`, `kernel32.dll` and `advapi32.dll` each reported 301 files, 0
+  failed, 0 expected.
 
 ## [0.5.3.2] - 2026-12-17
 

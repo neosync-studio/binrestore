@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: Pro preview build v0.5.3.2. Research code, not a product.
+> Status: Pro preview build v0.5.3.3. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -748,13 +748,12 @@ in [`docs/exit-codes.md`](docs/exit-codes.md) and
   above is a Windows result. x87 is modelled now: `/bin/ls --all` and
   `/bin/cat --all` leave no unmodeled instructions across their 176 and 59
   functions, and `scripts/verify_x87.py` pins the semantics by running the
-  lifted code against the original over 348 argument sets. What is left of x87
-  is deliberate: the status-word compare (`fcom` / `fcomp` + `fnstsw` + `sahf`)
-  stays a comment because the lifter does not model the x87 status word, and
-  `fistp` is assumed to run under a "round toward zero" control word, which is
-  what compilers set before a C cast and not what a program that selects another
-  rounding mode gets. `--strict` still turns any remaining gap into a refusal,
-  which is why it is not the default.
+  lifted code against the original over 348 argument sets. The status-word
+  compare (`fcom` / `fcomp` + `fnstsw` + `sahf`) and `fcmov*` are modeled; what
+  remains deliberate is `fistp` being assumed to run under a "round toward
+  zero" control word, which is what compilers set before a C cast and not what
+  a program that selects another rounding mode gets. `--strict` still turns any
+  remaining gap into a refusal, which is why it is not the default.
 - See through packers, OLLVM obfuscation or VMProtect virtualisation — unpack first.
 - Full ARM64 semantics (ARM64 currently gets basic disassembly only).
 - MSVC cannot build the output: the register bucket is `unsigned __int128`.
@@ -840,6 +839,7 @@ binrestore/
 │   ├── abi.py             Win64 / SysV argument registers
 │   ├── cfg.py             basic blocks, dominators, loops
 │   ├── ir.py              expression / statement IR
+│   ├── storage.py         data ranges, materialized bytes and global aliases
 │   ├── lift.py            instruction -> IR (the core)
 │   ├── structurize.py     control flow structuring
 │   ├── diffexec.py        differential execution against the original binary
@@ -873,6 +873,12 @@ binrestore/
 │                            globals-file declaration consistency
 ├── scripts/verify_data_xref.py  check direct global reads/writes, CLI
 │                            xref data-address scan and dec ref footer
+├── scripts/verify_global_pointers.py  global pointer materialization,
+│                            interior pointers and alias rendering (PE)
+├── scripts/verify_elf_global_pointers.py  the same pointer paths on ELF
+├── scripts/verify_merge_mem.py  memory reads through merged base registers
+├── scripts/verify_div_neg.py  signed/unsigned division at O0/O1, including
+│                            negative constant divisors
 ├── scripts/diff_corpus.c  18 integer functions used by `differ`
 ├── scripts/regen_examples.py  rewrite examples/*.c from the system binaries
 ├── scripts/smoke.py       run every subcommand once

@@ -199,11 +199,13 @@ def fold_constants(e: Binary) -> Optional[Const]:
 
 class Emitter:
     def __init__(self, lf: LiftedFunction, annotate_asm: bool = False,
-                 display_globals: Optional[Dict[str, str]] = None):
+                 display_globals: Optional[Dict[str, str]] = None,
+                 global_aliases: Optional[Dict[int, tuple]] = None):
         """Start an emitter for one lifted function."""
         self.lf = lf
         self.annotate_asm = annotate_asm
         self.display_globals = display_globals or {}
+        self.global_aliases = global_aliases or {}
         self.used_vars: Dict[str, Var] = {}
         self.var_width: Dict[str, int] = {}
         self.used_funcs: set = set()
@@ -234,6 +236,15 @@ class Emitter:
         name = e.name or f"g_{e.addr:x}"
         self.used_globals.add(name)
         return c_name(self.global_name(name))
+
+    def _global_parts(self, e: Global) -> tuple:
+        """C object name and byte offset, following interior alias redirection."""
+        alias = self.global_aliases.get(e.addr)
+        if alias is not None:
+            base, offset = alias
+            self.used_globals.add(base)
+            return c_name(self.global_name(base)), offset
+        return self._global_object(e), 0
 
     def _is_fp(self, e: Expr) -> bool:
         """True when the expression is a floating-point value, not its bits."""
@@ -363,6 +374,12 @@ class Emitter:
         if not kind:
             return e.target
         if kind == "global":
+            te = getattr(e, "target_expr", None)
+            if isinstance(te, Global):
+                obj, off = self._global_parts(te)
+                if off:
+                    return f"(*(br_fn*)((uintptr_t)&{obj} + 0x{off:x}))"
+                return f"(*(br_fn*)&{obj})"
             return f"(*(br_fn*)&{c_name(e.target)})"
         te = getattr(e, "target_expr", None)
         inner = self.expr(te, 1) if te is not None else self._indirect_inner(e.target)
@@ -396,17 +413,22 @@ class Emitter:
             return self.var_name(e)
 
         if isinstance(e, Global):
-            name = e.name or f"g_{e.addr:x}"
             if e.is_code:
+                name = e.name or f"g_{e.addr:x}"
                 return f"(uint64_t)(uintptr_t)&{c_name(name)}"
-            obj = self._global_object(e)
+            obj, off = self._global_parts(e)
+            if off:
+                return f"(uint64_t)((uintptr_t)&{obj} + 0x{off:x})"
             return f"(uint64_t)(uintptr_t)&{obj}"
 
         if isinstance(e, Load):
             inner = e.addr
             t = type_of(e.width, fp=e.fp)
             if isinstance(inner, Global):
-                return f"*({t}*)&{self._global_object(inner)}"
+                obj, off = self._global_parts(inner)
+                if off:
+                    return f"*({t}*)((uintptr_t)&{obj} + 0x{off:x})"
+                return f"*({t}*)&{obj}"
             if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
                 return f"*({t}*)&{self.var_name(inner.target)}"
             return f"*({t}*)({self._ptr_operand(inner)})"
@@ -512,11 +534,17 @@ class Emitter:
                     and e.right.value == 0 and not self._is_fp(e.left)):
                 right = "br_zero()"
             elif (e.op in ("/", "%") and isinstance(e.right, Const)
-                    and 0x80000000 <= e.right.value <= 0xFFFFFFFF
-                    and e.right.width <= 32
                     and isinstance(e.left, Cast) and e.left.signed
                     and e.left.width >= 64):
-                right = f"{right} /* divisor sign unverified */"
+                w = e.right.width or 32
+                if 1 <= w <= 64 and (1 << (w - 1)) <= e.right.value < (1 << w):
+                    signed_value = e.right.value - (1 << w)
+                    if signed_value == -(1 << (w - 1)):
+                        low = -(1 << (w - 1)) + 1
+                        value_text = f"({low} - 1)"
+                    else:
+                        value_text = str(signed_value)
+                    right = f"({type_of(w, True)})({value_text})"
             text = f"{left} {e.op} {right}"
             return f"({text})" if parent_prec > prec else text
 
@@ -592,7 +620,11 @@ class Emitter:
                                              or value < -(1 << (width - 1))):
                     src = f"({type_of(width)})({src})"
             if isinstance(s.dst, Global):
-                dst = f"*(uint64_t*)&{self._global_object(s.dst)}"
+                obj, off = self._global_parts(s.dst)
+                if off:
+                    dst = f"*(uint64_t*)((uintptr_t)&{obj} + 0x{off:x})"
+                else:
+                    dst = f"*(uint64_t*)&{obj}"
             else:
                 dst = self.expr(s.dst)
             lines.append(f"{pad}{dst} = {src};")
@@ -745,7 +777,8 @@ class Emitter:
                     if node.is_code:
                         self.used_funcs.add(name)
                     else:
-                        self.used_globals.add(name)
+                        alias = self.global_aliases.get(node.addr)
+                        self.used_globals.add(alias[0] if alias else name)
                 elif isinstance(node, Var):
                     if not node.is_param:
                         self.used_vars.setdefault(node.key, node)
@@ -881,10 +914,12 @@ class Emitter:
 
 def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
            annotate_asm: bool = False,
-           display_globals: Optional[Dict[str, str]] = None) -> str:
+           display_globals: Optional[Dict[str, str]] = None,
+           global_aliases: Optional[Dict[int, tuple]] = None) -> str:
     """Render a lifted function to C source."""
     em = Emitter(lf, annotate_asm=annotate_asm,
-                 display_globals=display_globals)
+                 display_globals=display_globals,
+                 global_aliases=global_aliases)
     has_ret = (any(isinstance(s, Return) and s.value is not None for s in _flat(body))
                or lf.ret_expr is not None)
     for e in Emitter._iter_exprs(body):

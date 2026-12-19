@@ -70,7 +70,7 @@ SIGNATURE_RE = re.compile(
     r"^(void|(?:unsigned\s+)?(?:__int128|u?int(?:8|16|32|64)_t))\s+(\w+)\s*\(",
     re.MULTILINE,
 )
-EXTERN_RE = re.compile(r"^extern uint64_t (\w+);$", re.MULTILINE)
+EXTERN_RE = re.compile(r"^extern unsigned char (\w+)\[\];$", re.MULTILINE)
 
 
 def _walk_stmts(sts: Sequence[Stmt]):
@@ -358,7 +358,10 @@ def harness_source(items: Sequence[dict]) -> str:
         for name, value in it["globals"].items():
             defined.setdefault(name, value)
     for name in sorted(defined):
-        out.append("uint64_t %s = 0x%xull;" % (name, defined[name]))
+        value = defined[name]
+        raw = ", ".join("0x%02x" % ((value >> (8 * i)) & 0xff)
+                        for i in range(8))
+        out.append("_Alignas(16) unsigned char %s[8] = { %s };" % (name, raw))
     if defined:
         out.append("")
     for it in items:

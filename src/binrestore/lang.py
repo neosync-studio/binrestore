@@ -52,11 +52,13 @@ class BaseEmitter:
     lang = "base"
 
     def __init__(self, lf: LiftedFunction, annotate_asm: bool = False,
-                 display_globals: Optional[Dict[str, str]] = None):
+                 display_globals: Optional[Dict[str, str]] = None,
+                 global_aliases: Optional[Dict[int, tuple]] = None):
         """Start an emitter for one lifted function."""
         self.lf = lf
         self.annotate_asm = annotate_asm
         self.display_globals = display_globals or {}
+        self.global_aliases = global_aliases or {}
         self.used_vars: Dict[str, Var] = {}
         self.var_width: Dict[str, int] = {}
         self.used_funcs: set = set()
@@ -452,7 +454,8 @@ class CEmitter(BaseEmitter):
                annotate_asm: bool = False) -> str:
         """Render through the legacy C path, which is the compatibility baseline."""
         return _render_c(self.lf, body, params=params, annotate_asm=annotate_asm,
-                         display_globals=self.display_globals)
+                         display_globals=self.display_globals,
+                         global_aliases=self.global_aliases)
 
 
 class RustEmitter(BaseEmitter):
@@ -745,18 +748,21 @@ def _flat(sts: List[Stmt]):
 
 def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
            annotate_asm: bool = False, lang: str = "c",
-           display_globals: Optional[Dict[str, str]] = None) -> str:
+           display_globals: Optional[Dict[str, str]] = None,
+           global_aliases: Optional[Dict[int, tuple]] = None) -> str:
     """Render a lifted function in the requested display language."""
     key = (lang or "c").lower()
     if key == "c":
         return CEmitter(lf, annotate_asm=annotate_asm,
-                        display_globals=display_globals).render(
+                        display_globals=display_globals,
+                        global_aliases=global_aliases).render(
                             body, params=params, annotate_asm=annotate_asm)
     emitter_cls = EMITTERS.get(key)
     if emitter_cls is None:
         raise ValueError(f"unsupported language: {lang}")
     em = emitter_cls(lf, annotate_asm=annotate_asm,
-                     display_globals=display_globals)
+                     display_globals=display_globals,
+                     global_aliases=global_aliases)
     has_ret = (any(isinstance(s, Return) and s.value is not None for s in _flat(body))
                or lf.ret_expr is not None)
     for e in BaseEmitter._iter_exprs(body):
