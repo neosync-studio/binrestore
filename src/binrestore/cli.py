@@ -24,6 +24,7 @@ import sys
 from typing import List
 
 from . import __version__
+from .emit import c_name
 from .lift import UnmodeledInstruction
 from .loader import BadImage, StrictRejection, UnsupportedFormat
 from .pipeline import Decompiler, DiscoveryTimeout
@@ -241,6 +242,92 @@ def report_code_map(d, path: str = "") -> int:
     return total
 
 
+MATERIALIZE_SYMBOL_CAP = 4096
+MATERIALIZE_UNKNOWN_CAP = 256
+
+
+def _materialized_bytes(image, addr: int, shown: str):
+    """Raw bytes for a global, or (None, reason) when no storage exists.
+
+    Read-only strings use their exact decoded size. Other data uses the gap
+    to the next symbol (capped) or a small bounded slice. Imports and
+    executable addresses stay symbolic.
+    """
+    if addr in image.imports:
+        return None, "import slot"
+    sec = image.section_of(addr)
+    if sec is None:
+        return None, "unmapped address"
+    if sec.executable:
+        return None, "executable address"
+    off = addr - sec.va
+    text = image.display_strings.get(addr)
+    if text is not None:
+        label = image.display_globals.get(f"g_{addr:x}", "")
+        wide = label.startswith("wstr_")
+        if not wide and text and off + 1 < len(sec.data):
+            wide = (sec.data[off] == ord(text[0]) and sec.data[off + 1] == 0)
+        if wide:
+            exact = text.encode("utf-16-le") + b"\0\0"
+        else:
+            exact = text.encode("ascii", "replace") + b"\0"
+        raw = sec.data[off:off + len(exact)]
+        if len(raw) == len(exact):
+            return raw, sec.name
+    logical = sec.vsize or sec.raw_size or len(sec.data)
+    avail = max(0, logical - off)
+    nxt = None
+    for va in image.symbols:
+        if va <= addr:
+            continue
+        if image.section_of(va) is sec and (nxt is None or va < nxt):
+            nxt = va
+    if nxt is not None:
+        size = min(nxt - addr, MATERIALIZE_SYMBOL_CAP)
+    else:
+        size = min(avail, MATERIALIZE_UNKNOWN_CAP)
+    size = min(size, avail)
+    if size <= 0:
+        return None, "no file-backed or virtual bytes"
+    raw = sec.data[off:off + size]
+    if len(raw) < size:
+        raw += b"\0" * (size - len(raw))
+    return raw, sec.name
+
+
+def _write_global_defs(f, d, names: List[str], results) -> None:
+    """Write byte-array storage for every global the emitted code references."""
+    by_name = {}
+    for r in results:
+        for addr, g in getattr(r.lifted, "globals", {}).items():
+            raw = g.name or f"g_{addr:x}"
+            shown = c_name(d.image.display_globals.get(raw, raw))
+            by_name.setdefault(shown, (addr, raw))
+    ordered = []
+    for name in set(names):
+        info = by_name.get(name)
+        if info is None:
+            ordered.append((1 << 64, name, None))
+        else:
+            ordered.append((info[0], name, info[1]))
+    for addr, name, _raw in sorted(ordered, key=lambda item: (item[0], item[1])):
+        blob, detail = (_materialized_bytes(d.image, addr, name)
+                        if addr < (1 << 64) else (None, "unmapped"))
+        if blob is None:
+            f.write(f"/* {name}: {detail}; zero placeholder */\n")
+            f.write(f"_Alignas(16) unsigned char {name}[8] = {{0}};\n")
+            continue
+        f.write(f"/* {name}: {len(blob)} byte(s) from {detail} @ 0x{addr:x} */\n")
+        if not any(blob):
+            f.write(f"_Alignas(16) unsigned char {name}[{len(blob)}] = {{0}};\n")
+            continue
+        f.write(f"_Alignas(16) unsigned char {name}[{len(blob)}] = {{\n")
+        for i in range(0, len(blob), 16):
+            row = blob[i:i + 16]
+            f.write("    " + ", ".join(f"0x{b:02x}" for b in row) + ",\n")
+        f.write("};\n")
+
+
 def cmd_dec(args) -> int:
     """Decompile one function, or every function into a folder."""
     lang = getattr(args, "lang", "c")
@@ -360,19 +447,17 @@ def cmd_dec(args) -> int:
                 f.write(r.code + "\n")
             written += 1
             for line in r.code.splitlines():
-                if (line.startswith("extern uint64_t ") and line.endswith(";")
-                        and not line.endswith("();")):
-                    externs.append(line[len("extern uint64_t "):-1])
+                prefix = "extern unsigned char "
+                if line.startswith(prefix) and line.endswith("[];"):
+                    externs.append(line[len(prefix):-3])
         globals_c = os.path.join(args.out, "binrestore_globals.c")
         with open(globals_c, "w", encoding="utf-8") as f:
-            f.write(f"// {os.path.basename(args.file)}  tentative definitions of "
+            f.write(f"// {os.path.basename(args.file)}  materialized storage for "
                     f"every global the module touches\n")
             f.write("// compile together with the function .c files; without this "
                     "file the link fails\n")
             f.write('#include "' + PRELUDE_NAME + '"\n\n')
-            raw_order = {shown: raw for raw, shown in d.image.display_globals.items()}
-            for name in sorted(set(externs), key=lambda n: raw_order.get(n, n)):
-                f.write(f"uint64_t {name};\n")
+            _write_global_defs(f, d, externs, results)
         if written != len(results):
             warn(f"wrote {written} file(s) for {len(results)} function(s)")
         print(f"wrote {written} file(s) + {os.path.basename(prelude_path)} "

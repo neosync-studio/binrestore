@@ -266,9 +266,14 @@ def lift(outdir: Path, names) -> tuple:
                            "rc=%d" % proc.returncode))
             continue
         for path in one.glob("*_globals.c"):
-            for line in path.read_text(encoding="utf-8").splitlines():
+            globals_text = path.read_text(encoding="utf-8")
+            for line in globals_text.splitlines():
                 if re.match(r"^[A-Za-z_][\w \*]*g_[0-9a-fA-F]+;", line):
                     globals_seen.add(line.strip())
+            for match in re.finditer(
+                    r"_Alignas\(16\) unsigned char (g_[0-9a-fA-F]+)\[[^\]]*\]\s*=\s*\{.*?\};",
+                    globals_text, re.S):
+                globals_seen.add(match.group(0))
             path.unlink()
         if prelude is None:
             for path in one.glob("*prelude.h"):

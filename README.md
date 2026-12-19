@@ -399,16 +399,25 @@ binrestore dec module.dll --all --out out
 gcc -std=gnu11 -I out -c out/fn_0001.c            # add -lm when linking
 ```
 
-`binrestore_globals.c` holds tentative definitions, so globals that stay
-symbolic link but have no initial contents. A fixed-address load the lifter can
-resolve inside `.rdata` / `.rodata` without crossing a relocation — an
-8/16/32/64-bit scalar, a 32/64-bit float constant (through `br_f32_bits` /
-`br_f64_bits`), an 80-bit x87 constant (through `br_f80_bits`), or a 128-bit
-bitwise mask — is folded into the emitted expression rather than read from a
-global. Constant arrays, relocated pointers and writable globals still come
-out zero; supply those bytes yourself. Rebuilt functions are code-equivalent
-and exact for folded constants, not a full data reconstruction. Single-function output still shows the text of read-only
-strings, either in the `referenced globals` footer or inline with
+`binrestore_globals.c` gives every referenced data global its own aligned byte
+array (`extern unsigned char name[];` in the function files) and fills it from
+the image: strings use their exact decoded bytes including the terminator;
+other globals copy bytes from their section up to the next symbol in that
+section (capped at 4096 bytes, or 256 bytes for the last symbol in a section),
+with BSS tails zero-filled. A global's address is emitted as `&name`, and
+loads/stores go through width-specific pointer views, so strings, constant
+arrays, writable scalars and floating-point globals can round-trip instead of
+being `uint64_t` zero placeholders. Imports and unmapped addresses keep an
+8-byte zero placeholder. Relocated pointers stored inside data are not
+relocated, each global is a separate copy rather than one shared section
+image, and slices are capped; supply those bytes or pointer tables yourself
+when they matter. A fixed-address load the lifter can resolve inside
+`.rdata` / `.rodata` without crossing a relocation — an 8/16/32/64-bit scalar,
+a 32/64-bit float constant (through `br_f32_bits` / `br_f64_bits`), an 80-bit
+x87 constant (through `br_f80_bits`), or a 128-bit bitwise mask — is still
+folded into the emitted expression. Rebuilt functions are code-equivalent, not
+a full data reconstruction. Single-function output still shows the text of
+read-only strings, either in the `referenced globals` footer or inline with
 `--string-comments`.
 
 With `--lang rust` or `--lang py`, `--out` writes `.rs`/`.py` files instead.

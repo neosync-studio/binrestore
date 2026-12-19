@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `x == x` folds that had collapsed to the constant parity of zero. Added
   `scripts/verify_fp_parity.py` with 60 strict-lift, `-Werror` and runtime
   checks for single and double precision, `setcc` and branch forms.
+- Global references in emitted C now use real storage instead of `uint64_t`
+  zero placeholders. `binrestore_globals.c` writes aligned byte arrays filled
+  from the image (exact string bytes, section slices up to the next symbol or
+  a cap, zero-filled BSS); `lea` emits `&name`, loads/stores use width-specific
+  pointer views, and stores to globals snapshot deferred register expressions
+  so `add [g], a; mov [g], eax; ret` no longer re-reads the updated global.
+  Added `scripts/verify_globals_materialize.py` covering strings, constant
+  arrays, writable scalar, BSS, double and uint64 globals with `-Werror`
+  recompilation and 32 ctypes comparisons.
 
 ## [0.5.3.2] - 2026-12-17
 

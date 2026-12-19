@@ -2973,7 +2973,7 @@ class Lifter:
                     raw = self._read_only_bytes(addr.addr, 16)
                     if raw is not None:
                         return Const(int.from_bytes(raw, "little"), 128)
-                return addr
+                return Load(addr=addr, width=w)
             if self._is_stack_var(addr):
                 if addr.key in self._fp_slot_keys:
                     return Load(addr=AddrOf(target=addr), width=op.width or 64)
@@ -3107,7 +3107,10 @@ class Lifter:
             if target is None:
                 return []
             if isinstance(target, Global):
-                return [Assign(dst=target, src=self._simplify(value))]
+                width = op.width or 64
+                pre = self._snapshot_global(target.addr)
+                return pre + [Assign(dst=Load(addr=target, width=width),
+                                     src=self._simplify(value))]
             if self._is_stack_var(target):
                 pre = self._snapshot_stack_slot(target)
                 if target.key in self._fp_slot_keys:
@@ -3207,6 +3210,51 @@ class Lifter:
         self.carry = self._pin_if_mentions(self.carry, key, out)
         self.overflow = self._pin_if_mentions(self.overflow, key, out)
         self.x87_sw = self._pin_if_mentions(self.x87_sw, key, out)
+        return out
+
+    @staticmethod
+    def _mentions_global(e: Optional[Expr], addr: int) -> bool:
+        """True when an expression reads or names a global at this address."""
+        if e is None:
+            return False
+        return any(isinstance(node, Global) and node.addr == addr
+                   for node in walk_expr(e))
+
+    def _snapshot_global(self, addr: int) -> List[Stmt]:
+        """Pin deferred reads of a global before overwriting its storage.
+
+        Registers hold expressions, not values. When `add [g], a` leaves the
+        sum in a register, a following store to `[g]` must first copy that sum
+        to a temporary; otherwise a later return re-reads the updated global
+        and adds the operand twice.
+        """
+        out: List[Stmt] = []
+        for reg, expr in list(self.regs.items()):
+            if expr is None or reg in self.materialize or canon_reg(reg) != reg:
+                continue
+            if not self._mentions_global(expr, addr):
+                continue
+            tgt = self._reg_var(reg)
+            out.append(Assign(dst=tgt, src=self._simplify(expr)))
+            self.regs[reg] = tgt
+            if reg == "RAX":
+                self.regs["EAX"] = tgt
+        for i, expr in enumerate(self.x87):
+            if self._mentions_global(expr, addr):
+                tmp = self._new_temp_var(getattr(expr, "width", 0) or 64)
+                out.append(Assign(dst=tmp, src=self._simplify(expr)))
+                self.x87[i] = tmp
+        if self.cmp is not None:
+            a, b = self.cmp
+            for side, val in enumerate((a, b)):
+                if self._mentions_global(val, addr):
+                    tmp = self._new_temp_var(getattr(val, "width", 0) or 64)
+                    out.append(Assign(dst=tmp, src=self._simplify(val)))
+                    if side == 0:
+                        a = tmp
+                    else:
+                        b = tmp
+            self.cmp = (a, b)
         return out
 
     def _snapshot_dependents(self, var: Var, skip: str) -> List[Stmt]:

@@ -78,9 +78,9 @@ def main() -> int:
         ("ascii renamed", has_ascii and mapping.get(ascii_raw, "") in body),
         ("wide renamed", has_wide and mapping.get(wide_raw, "") in body),
         ("globals command", proc.returncode == 0),
-        ("globals declaration", f"uint64_t {mapping.get(ascii_raw, '')};"
-         in globals_text),
-        ("no raw string declaration", f"uint64_t {ascii_raw};" not in globals_text),
+        ("globals declaration", f"unsigned char {mapping.get(ascii_raw, '')}["
+         in globals_text and " = {" in globals_text),
+        ("no raw string declaration", f"unsigned char {ascii_raw}[" not in globals_text),
         ("writable global untouched", "str_" not in mutable
          and "wstr_" not in mutable and "g_" in mutable),
         ("string contents in refs", cli.returncode == 0

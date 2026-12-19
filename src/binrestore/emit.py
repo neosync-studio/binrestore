@@ -222,6 +222,19 @@ class Emitter:
         """Display name for a global; the raw name remains the internal key."""
         return self.display_globals.get(name, name)
 
+    def _global_object(self, e: Global) -> str:
+        """C object identifier for a data global, registering its declaration.
+
+        Globals are emitted as byte arrays in binrestore_globals.c, so every
+        access goes through the object address and a width-specific pointer
+        view. Using the bare identifier as an integer would read its first
+        eight bytes instead of producing the address for `lea`/pointer
+        arithmetic.
+        """
+        name = e.name or f"g_{e.addr:x}"
+        self.used_globals.add(name)
+        return c_name(self.global_name(name))
+
     def _is_fp(self, e: Expr) -> bool:
         """True when the expression is a floating-point value, not its bits."""
         if isinstance(e, Load):
@@ -386,16 +399,14 @@ class Emitter:
             name = e.name or f"g_{e.addr:x}"
             if e.is_code:
                 return f"(uint64_t)(uintptr_t)&{c_name(name)}"
-            self.used_globals.add(name)
-            return self.global_name(name)
+            obj = self._global_object(e)
+            return f"(uint64_t)(uintptr_t)&{obj}"
 
         if isinstance(e, Load):
             inner = e.addr
             t = type_of(e.width, fp=e.fp)
             if isinstance(inner, Global):
-                if e.fp:
-                    return f"*({t}*)&{self.expr(inner)}"
-                return self.expr(inner)
+                return f"*({t}*)&{self._global_object(inner)}"
             if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
                 return f"*({t}*)&{self.var_name(inner.target)}"
             return f"*({t}*)({self._ptr_operand(inner)})"
@@ -580,7 +591,11 @@ class Emitter:
                 if width and width < 64 and (value >= 1 << width
                                              or value < -(1 << (width - 1))):
                     src = f"({type_of(width)})({src})"
-            lines.append(f"{pad}{self.expr(s.dst)} = {src};")
+            if isinstance(s.dst, Global):
+                dst = f"*(uint64_t*)&{self._global_object(s.dst)}"
+            else:
+                dst = self.expr(s.dst)
+            lines.append(f"{pad}{dst} = {src};")
 
         elif isinstance(s, CallStmt):
             lines.append(f"{pad}{self.expr(s.call)};")
@@ -813,7 +828,7 @@ class Emitter:
             ret = self.ret_type if n == own else "uint64_t"
             out.append(f"extern {ret} {c_name(n)}();")
         for g in globs:
-            out.append(f"extern uint64_t {c_name(self.global_name(g))};")
+            out.append(f"extern unsigned char {c_name(self.global_name(g))}[];")
         return out
 
     def function_text(self, body: List[Stmt], params: int,
