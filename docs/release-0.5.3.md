@@ -64,7 +64,7 @@ Research code, not a product; every known gap below is still a gap.
 
 ## Verification
 
-Windows release regression, 2026-12-17, Python 3.14.8, `D:\2x\.venv\Scripts\python.exe`,
+Windows release regression, 2026-12-17, Python 3.14.8, `.venv\Scripts\python.exe`,
 zig cc. Every log lives under `out/qa_final/release_0.5.3/`:
 
 - `selftest`: 38 passed / 0 failed (9.3 s).

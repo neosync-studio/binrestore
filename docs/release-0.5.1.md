@@ -19,7 +19,7 @@ changes only where the old output was wrong or failed `-Werror`.
 
 ## Verification
 
-Windows, `D:\2x\.venv\Scripts\python.exe` (Python 3.14.8):
+Windows, `.venv\Scripts\python.exe` (Python 3.14.8):
 
 - `selftest`: 37 passed / 0 failed.
 - 16 `scripts\verify_*.py`: all rc=0. Totals include 23/23 CLI edges,

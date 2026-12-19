@@ -79,7 +79,7 @@ entirely. Reasoning per entry is in `docs/expected-failures.md`.
 
 ## Verification
 
-Windows, `D:\2x\.venv\Scripts\python.exe` (Python 3.14.8, zig cc):
+Windows, `.venv\Scripts\python.exe` (Python 3.14.8, zig cc):
 
 - `selftest`: 38 passed / 0 failed.
 - 21 `scripts\verify_*.py`: all rc=0, 319 checks. New: `verify_memory_error` 6,

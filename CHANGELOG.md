@@ -35,6 +35,9 @@ Pro Preview release. Research code, not a stable product.
 
 ## [0.5.3.1] - 2026-12-17
 
+Known regression / yanked: superseded by 0.5.3.2, which fixes the -O1 x87
+stack-slot aliasing miscompilation.
+
 ### Fixed
 - `funcs` no longer caches every instruction during the direct-call prescan.
   A streaming `scan_direct_calls` walk in 16 KiB windows keeps memory flat:

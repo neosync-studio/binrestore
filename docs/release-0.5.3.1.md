@@ -6,6 +6,10 @@ silent x87 long double miscompilation, and the --report flag failing to write
 when --out is omitted. Research code, not a product; the known gaps from 0.5.3
 are still open.
 
+Known regression: 0.5.3.1 was later found to miscompile two-argument long
+double functions at -O1 when gcc reuses one stack slot for two fild
+operations. It is superseded by 0.5.3.2 and should be treated as yanked.
+
 What changed
 
 funcs memory use
@@ -55,7 +59,7 @@ sharedtail and anchor.
 
 Verification
 
-Windows source tree D:\2x_Projects, Python 3.14.8, zig cc. Logs live under
+Windows source tree, Python 3.14.8, zig cc. Logs live under
 out/qa_final/release_0.5.3.1/.
 
 - selftest: 38 passed / 0 failed.

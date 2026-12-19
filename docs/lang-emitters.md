@@ -159,14 +159,14 @@ C 输出除只读字符串显示名外也不受影响。
 ## 6. 测试
 
 ```powershell
-$env:PYTHONPATH = 'D:\2x_Projects\src'
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\verify_demangle.py'
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\verify_lang.py'
-& 'D:\2x\.venv\Scripts\python.exe' -m binrestore selftest
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\verify_abi.py'
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\verify_stack.py'
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\verify_recovery.py'
-& 'D:\2x\.venv\Scripts\python.exe' 'D:\2x_Projects\scripts\smoke.py' --portable
+$env:PYTHONPATH = '.\src'
+python .\scripts\verify_demangle.py
+python .\scripts\verify_lang.py
+python -m binrestore selftest
+python .\scripts\verify_abi.py
+python .\scripts\verify_stack.py
+python .\scripts\verify_recovery.py
+python .\scripts\smoke.py --portable
 ```
 
 五条 demangle 主用例：

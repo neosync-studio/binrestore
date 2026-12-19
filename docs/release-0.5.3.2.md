@@ -24,7 +24,7 @@ compilation and ctypes runtime comparisons against the original library.
 
 Verification
 
-Windows source tree D:\2x_Projects, Python 3.14.8, zig cc. Logs live under
+Windows source tree, Python 3.14.8, zig cc. Logs live under
 out/qa_final/release_0.5.3.2/.
 
 - selftest: 38 passed / 0 failed.
