@@ -101,6 +101,13 @@ X87_MNEMS = {
     "fcom", "fcomp", "fcomi", "fcomip", "fcompi", "fucom", "fucomp", "fucomi",
     "fucomip", "fucompi",
     "fabs", "fchs", "fsqrt", "fld1", "fldz", "fldpi",
+    "fcmovb", "fcmove", "fcmovbe", "fcmovu",
+    "fcmovnb", "fcmovne", "fcmovnbe", "fcmovnu",
+}
+
+X87_FCMOV_CC = {
+    "fcmovb": "jb", "fcmove": "je", "fcmovbe": "jbe", "fcmovu": "jp",
+    "fcmovnb": "jae", "fcmovne": "jne", "fcmovnbe": "ja", "fcmovnu": "jnp",
 }
 
 X87_ARITH = {
@@ -1162,7 +1169,8 @@ class Lifter:
             a = self._fp_operand(insn.ops[0], insn, w)
             b = self._fp_operand(insn.ops[1], insn, w)
             self.cmp = (a, b)
-            self.cmp_width = 64
+            self.cmp_width = w
+            self.cmp_fp = True
             self.carry = self._simplify(Binary("<", a, b, w))
             self.overflow = Const(0, 64)
             return
@@ -1187,6 +1195,12 @@ class Lifter:
     def _build_condition(self, insn: Insn) -> Optional[Expr]:
         """Condition expression for a jcc, from the pending flags."""
         m = self._mnem(insn)
+        if m not in JCC_COND:
+            return None
+        return self._flag_condition(m)
+
+    def _flag_condition(self, m: str) -> Optional[Expr]:
+        """Condition on the pending flags, named by a jcc mnemonic or alias."""
         if m not in JCC_COND:
             return None
         if m in ("jo", "jno"):
@@ -2438,6 +2452,8 @@ class Lifter:
             return self._x87_arith(insn)
         if m in X87_CMP or m in X87_CMP_SW:
             return self._x87_compare(insn)
+        if m in X87_FCMOV_CC:
+            return self._x87_fcmov(insn)
         return self._x87_simple(insn)
 
     def _sahf_follows(self, blk: Block, idx: int) -> bool:
@@ -2578,6 +2594,34 @@ class Lifter:
         self._x87_write_at = self._cur_addr
         if pop:
             self._x87_pop()
+        return []
+
+    def _x87_fcmov(self, insn: Insn) -> Optional[List[Stmt]]:
+        """`fcmovcc st(0), st(i)`: conditionally copy ST(i) over ST(0).
+
+        The condition reads the integer flags left by a previous `fcomi`/
+        `fucomi` (or an integer compare, which is already in the same state).
+        If no flag-setting instruction is pending the destination would be
+        guessed, so the instruction stays unmodeled instead.
+        """
+        if len(insn.ops) < 2:
+            return None
+        dst_i = self._st_index(insn.ops[0])
+        src_i = self._st_index(insn.ops[1])
+        if dst_i != 0 or src_i is None:
+            return None
+        if src_i == 0:
+            return []
+        top = self._x87_top(0)
+        src = self._x87_top(src_i)
+        if top is None or src is None:
+            return None
+        cond = self._flag_condition(X87_FCMOV_CC[insn.mnem])
+        if cond is None:
+            return None
+        self.x87[0] = self._simplify(Select(cond=cond, a=src, b=top,
+                                            width=X87_WIDTH))
+        self._x87_write_at = self._cur_addr
         return []
 
     def _x87_compare(self, insn: Insn, sw: bool = False) -> Optional[List[Stmt]]:

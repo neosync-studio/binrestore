@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- x87 `fcmovb`/`fcmove`/`fcmovbe`/`fcmovu` and their `nb`/`ne`/`nbe`/`nu`
+  forms are now lifted as a conditional `Select` over ST(0) and ST(i), using
+  the integer flags left by the previous `fcomi`/`fucomi`. If no flags are
+  modeled the instruction still stays unmodeled instead of guessing. Added
+  `scripts/verify_x87_fcmov.py` covering all eight forms with strict lifting,
+  `-Werror` recompilation and 120 runtime comparisons against the original
+  library.
+- Scalar SSE compares (`ucomiss`/`ucomisd`/`comiss`/`comisd`) now set the
+  floating-point compare state, so `setp`/`setnp` and `jp`/`jnp` emit an
+  unordered check instead of an integer parity of `a - b`. This fixes `x != x`
+  and `x == x` folds that had collapsed to the constant parity of zero. Added
+  `scripts/verify_fp_parity.py` with 60 strict-lift, `-Werror` and runtime
+  checks for single and double precision, `setcc` and branch forms.
+
 ## [0.5.3.2] - 2026-12-17
 
 Pro Preview release. Research code, not a stable product.
