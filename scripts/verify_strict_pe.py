@@ -3,7 +3,7 @@ Strict PE refusal.
 
 A PE whose headers are unusable used to be mapped as one flat blob with a
 loader warning nobody reads, and the run still succeeded. The default stays
-that way, because a batch script may rely on it, but `--strict-pe` turns the
+that way, because a batch script may rely on it, but --strict-pe turns the
 salvage into a hard refusal: exit code 1, a message naming the reason, and no
 output files. Both halves are pinned here.
 """
@@ -54,7 +54,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

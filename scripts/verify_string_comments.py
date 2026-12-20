@@ -1,9 +1,9 @@
 """
 Opt-in string-comment checks.
 
-`--string-comments` is a render-time decoration: the annotator only appends
+--string-comments is a render-time decoration: the annotator only appends
 text to the finished function body, so the default path, batch output and
-`--out` files must stay byte-identical. This script unit-tests the annotator
+--out files must stay byte-identical. This script unit-tests the annotator
 with synthetic maps and then drives the CLI on a real read-only string sample.
 """
 
@@ -110,7 +110,7 @@ def strip_comments(lines: list, comment: str) -> list:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     return subprocess.run([sys.executable, "-m", "binrestore"] + args,
@@ -118,7 +118,7 @@ def run_cli(args: list) -> subprocess.CompletedProcess:
 
 
 def compile_one(code: str, header_dir: Path) -> tuple:
-    """Compile annotated output against the prelude written by `--out`."""
+    """Compile annotated output against the prelude written by --out."""
     source = OUT / "annotated.c"
     source.write_text('#include "binrestore_prelude.h"\n\n' + code + "\n",
                       encoding="utf-8")

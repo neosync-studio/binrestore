@@ -67,11 +67,11 @@ FOLDED_PREFIXES = ("notrack",)
 def _bare_mnem(mnem: str) -> str:
     """Mnemonic without the CET prefix Capstone folds into it.
 
-    A binary built with `-fcf-protection` spells an indirect branch
-    `notrack jmp`. The branch is an ordinary indirect jump; leaving the prefix
+    A binary built with -fcf-protection spells an indirect branch
+    notrack jmp. The branch is an ordinary indirect jump; leaving the prefix
     in the mnemonic made every consumer miss it, including the control-flow
     splitter, which then treated the dispatch as an ordinary fall through.
-    `lock` and `rep` stay: the lifter reads them for their own meaning.
+    lock and rep stay: the lifter reads them for their own meaning.
     """
     text = (mnem or "").lower()
     parts = text.split()
@@ -205,12 +205,12 @@ class Disassembler:
     def decode_lite(self, va: int) -> Optional[Tuple[str, int, bool]]:
         """Decode one instruction without its operands.
 
-        Returns `(mnemonic, size, is_data)`. Discovery only needs to know where
+        Returns (mnemonic, size, is_data). Discovery only needs to know where
         the instruction ends and whether the bytes are data rather than code, and
         building the operand list for every candidate costs more than the answer
-        is worth. The handle carries the same `skipdata` setting as `_md`, so a
+        is worth. The handle carries the same skipdata setting as _md, so a
         byte sequence that is not code comes back as a pseudo instruction with
-        `is_data` set, exactly as `decode_one` would report it.
+        is_data set, exactly as decode_one would report it.
         """
         if not self.image.is_executable(va):
             return None

@@ -135,7 +135,7 @@ class BaseEmitter:
 
     @staticmethod
     def _indirect_inner(name: str) -> str:
-        """The expression inside the lifter's `(*x)` / `(*(x))` notation."""
+        """The expression inside the lifter's (*x) / (*(x)) notation."""
         inner = name[name.index("(*") + 2:]
         if inner.endswith(")"):
             inner = inner[:-1]
@@ -486,7 +486,7 @@ class RustEmitter(BaseEmitter):
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
                   param_fp: Optional[Dict[int, int]] = None) -> str:
-        """Rust `fn` declaration with typed arguments and return type."""
+        """Rust fn declaration with typed arguments and return type."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
         widths = param_widths or {}
@@ -502,7 +502,7 @@ class RustEmitter(BaseEmitter):
         return f"fn {self.safe_name()}({', '.join(args)}) -> {ret}"
 
     def declare_locals(self, stmts: List[Stmt]) -> List[str]:
-        """Rust `let mut` declarations; every recovered local starts at zero."""
+        """Rust let mut declarations; every recovered local starts at zero."""
         self.note_refs(stmts)
         out = []
         for v in self._locals():
@@ -621,7 +621,7 @@ class PythonEmitter(BaseEmitter):
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
                   param_fp: Optional[Dict[int, int]] = None) -> str:
-        """Python `def` line with type annotations."""
+        """Python def line with type annotations."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
         widths = param_widths or {}

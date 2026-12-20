@@ -1,16 +1,16 @@
 """
 Regression checks for the three defects recorded against 0.4.0.
 
-Issue 1: `minsd` / `maxsd` / `minss` / `maxss` had no lifter handler, so
-`--strict` aborted and non-strict output lost the floating-point return value.
+Issue 1: minsd / maxsd / minss / maxss had no lifter handler, so
+--strict aborted and non-strict output lost the floating-point return value.
 The helpers are now compared bit for bit against the intrinsics, including NaN,
 signed zero and equal operands.
 
-Issue 2: `int3` ended a function scan even when the byte was not padding, and
+Issue 2: int3 ended a function scan even when the byte was not padding, and
 the instructions after it were dropped without a warning. The fixture below has
 four live instructions after the trap.
 
-Issue 3: batch `--out` built paths from the function name alone and could
+Issue 3: batch --out built paths from the function name alone and could
 overwrite an earlier file. The path helper is exercised with colliding labels,
 and an end-to-end batch run is checked against the number of files on disk.
 """
@@ -58,7 +58,7 @@ def build(src: Path, dll: Path, extra: list | None = None) -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run the checkout through `python -m binrestore`."""
+    """Run the checkout through python -m binrestore."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

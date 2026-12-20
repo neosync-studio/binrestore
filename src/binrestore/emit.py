@@ -6,7 +6,7 @@ IR -> C source.
 The goal is not compilable code but readable pseudo C:
     * uint8/16/32/64_t express the real access width
     * expressions are parenthesised by precedence so there is no ambiguity
-    * instructions we could not lift survive as `// [WARN] Unmodeled instruction: ...`
+    * instructions we could not lift survive as // [WARN] Unmodeled instruction: ...
 """
 
 from __future__ import annotations
@@ -120,7 +120,7 @@ LIB_COLLISIONS = frozenset({
 
 
 def c_name(name: str) -> str:
-    """The identifier emitted for a symbol, with the `imp_` prefix when reserved."""
+    """The identifier emitted for a symbol, with the imp_ prefix when reserved."""
     if name in LIB_COLLISIONS:
         return f"imp_{name}"
     if len(name) > 2 and name[-1] in "fl" and name[:-1] in LIB_COLLISIONS:
@@ -132,11 +132,11 @@ SETJMP_CALL = re.compile(r"[A-Za-z0-9_]*setjmp\s*\(")
 
 
 def _calls_setjmp(lines: Sequence[str]) -> bool:
-    """True when the rendered body calls a `returns_twice` function.
+    """True when the rendered body calls a returns_twice function.
 
-    The name is not always plain `setjmp`: the PE side routes the call through
-    the prelude (`intrinsic_setjmp`), and `x_`-prefixed symbols appear once the
-    name is reserved. Anything whose identifier ends in `setjmp` counts, which
+    The name is not always plain setjmp: the PE side routes the call through
+    the prelude (intrinsic_setjmp), and x_-prefixed symbols appear once the
+    name is reserved. Anything whose identifier ends in setjmp counts, which
     covers every one of those spellings.
     """
     return any(SETJMP_CALL.search(line) for line in lines)
@@ -163,7 +163,7 @@ def type_of(width: int, signed: bool = False, fp: bool = False) -> str:
 def fold_constants(e: Binary) -> Optional[Const]:
     """Fold a binary operation whose operands are both constants.
 
-    The lifter keeps the operands apart (`0x7fffffffffffffff + 1`), which is
+    The lifter keeps the operands apart (0x7fffffffffffffff + 1), which is
     correct arithmetic but an overflow diagnostic in C and, for a compiler,
     not necessarily the bits the machine produced. Folding in the target
     width gives the value the instruction actually computed.
@@ -230,7 +230,7 @@ class Emitter:
         Globals are emitted as byte arrays in binrestore_globals.c, so every
         access goes through the object address and a width-specific pointer
         view. Using the bare identifier as an integer would read its first
-        eight bytes instead of producing the address for `lea`/pointer
+        eight bytes instead of producing the address for lea/pointer
         arithmetic.
         """
         name = e.name or f"g_{e.addr:x}"
@@ -265,7 +265,7 @@ class Emitter:
 
         SSE bitwise instructions treat an XMM register as bits. When the same
         parameter is also read by scalar float instructions it is declared
-        `float`, and `float & integer` is not valid C, so the operand is read
+        float, and float & integer is not valid C, so the operand is read
         back through a pointer view instead.
         """
         if isinstance(e, Var):
@@ -280,8 +280,8 @@ class Emitter:
         """Render a returned expression, routing a stack address through a call.
 
         A recovered function can legitimately return a pointer into its own
-        frame (`lea rax, [rsp+0x10]`). Printing `&v1` directly makes the file
-        fail `-Wreturn-stack-address`, so the address goes through `br_addr`,
+        frame (lea rax, [rsp+0x10]). Printing &v1 directly makes the file
+        fail -Wreturn-stack-address, so the address goes through br_addr,
         which is the same value with no warning.
         """
         inner = e
@@ -337,7 +337,7 @@ class Emitter:
         """An address held in an integer, ready to be dereferenced.
 
         A cast to a pointer from a narrower integer is a hard error in C99 and
-        later, so the value is widened through `uintptr_t` when the expression's
+        later, so the value is widened through uintptr_t when the expression's
         own type is 32 bit or less.
         """
         text = self.expr(e, 1)
@@ -360,7 +360,7 @@ class Emitter:
 
     @staticmethod
     def _indirect_inner(name: str) -> str:
-        """The expression inside the lifter's `(*x)` / `(*(x))` notation."""
+        """The expression inside the lifter's (*x) / (*(x)) notation."""
         inner = name[name.index("(*") + 2:]
         if inner.endswith(")"):
             inner = inner[:-1]
@@ -584,9 +584,9 @@ class Emitter:
 
         Every value in the register model is 64 bits, so a cast to 32 means
         "keep the low half, then zero- or sign-extend back". Printing
-        `(uint32_t)x` would hand C a 32-bit operand: `(uint32_t)a +
-        (uint32_t)b` wraps at 32 bits and drops the carry before it reaches the
-        64-bit destination, which turned `1 + 0xffffffff` into `0xffffffff`.
+        (uint32_t)x would hand C a 32-bit operand: (uint32_t)a +
+        (uint32_t)b wraps at 32 bits and drops the carry before it reaches the
+        64-bit destination, which turned 1 + 0xffffffff into 0xffffffff.
         Wrapping the narrow cast in a widening one keeps the arithmetic in the
         width the lifter assumes.
         """
@@ -793,11 +793,11 @@ class Emitter:
                        volatile: bool = False) -> List[str]:
         """Declare the locals the body uses.
 
-        `volatile` is set when the body calls `setjmp`: a local that is written
-        after the call and read after a `longjmp` back into it is exactly what
-        `-Wclobbered` reports, and the storage class is the honest answer -- the
+        volatile is set when the body calls setjmp: a local that is written
+        after the call and read after a longjmp back into it is exactly what
+        -Wclobbered reports, and the storage class is the honest answer -- the
         value really can be reloaded from memory instead of a register. Without
-        it `sub_de60` from `/bin/ls` fails the `-Werror` gate on a warning about
+        it sub_de60 from /bin/ls fails the -Werror gate on a warning about
         the shape of the original program, not about the lift.
         """
         self.note_refs(stmts)
@@ -846,7 +846,7 @@ class Emitter:
 
         Without this block the C is not compilable: a call to an undeclared
         function has been an error since C99, and a global has no storage at all.
-        Prototypes use `()` (unspecified arguments) because the exact parameter
+        Prototypes use () (unspecified arguments) because the exact parameter
         list of a callee in another file is not known here.
         """
         own = self.lf.fn.name

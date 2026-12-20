@@ -1,23 +1,23 @@
 """
-Jump-table recovery: the gcc `base=Reg` layout and guard-matching gaps.
+Jump-table recovery: the gcc base=Reg layout and guard-matching gaps.
 
 Three shapes are exercised with synthetic instruction streams and a stub
 image, so the checks do not depend on a compiler being installed:
 
-1. gcc -O0 -fPIC: the case index is scaled by a bare `lea` into a temporary,
+1. gcc -O0 -fPIC: the case index is scaled by a bare lea into a temporary,
    the load adds the table base from another register with scale 1, the
-   32-bit offset is sign-extended by `cdqe`, the base is added back and the
-   dispatch is `jmp rax`. The guard compares a frame slot, not a register.
+   32-bit offset is sign-extended by cdqe, the base is added back and the
+   dispatch is jmp rax. The guard compares a frame slot, not a register.
    The table has 20000 entries, which used to be rejected twice over: the
    layout was unknown and MAX_CASES was 4096.
-2. clang: the guard compares a global directly (`cmp dword ptr [rip+x], 4`)
+2. clang: the guard compares a global directly (cmp dword ptr [rip+x], 4)
    and the index was loaded from that same global a few instructions later.
-3. clang: the index is zero-extended into the dispatch register by `movzx`,
-   so the guard names the narrower source register (`cmp r9b, 0x48`) while
+3. clang: the index is zero-extended into the dispatch register by movzx,
+   so the guard names the narrower source register (cmp r9b, 0x48) while
    the table load uses the widened copy.
 
 The negative checks make sure a guard that cannot be tied to the index --
-dropping the `movzx`, or loading the index from a different global -- still
+dropping the movzx, or loading the index from a different global -- still
 returns None instead of inventing a table.
 """
 
@@ -83,7 +83,7 @@ def imm(value: int, width: int = 32) -> Operand:
 
 def mem(base: str = "", index: str = "", scale: int = 1, disp: int = 0,
         rip: bool = False, width: int = 32) -> Operand:
-    """Memory operand; `rip` marks an address relative to the next instruction."""
+    """Memory operand; rip marks an address relative to the next instruction."""
     return Operand(kind="mem", width=width,
                    mem=MemRef(base=base, index=index, scale=scale, disp=disp,
                               width=width, rip_relative=rip))
@@ -95,19 +95,19 @@ def insn(addr: int, size: int, mnem: str, *ops: Operand) -> Insn:
 
 
 def rip_to(addr: int, size: int, target: int, width: int = 64) -> Operand:
-    """RIP-relative memory operand reaching `target` from an instruction at `addr`."""
+    """RIP-relative memory operand reaching target from an instruction at addr."""
     return mem(base="RIP", disp=target - (addr + size), rip=True, width=width)
 
 
 def table_bytes(targets):
-    """Encode relative offsets for `targets`, each stored as a signed 32-bit value."""
+    """Encode relative offsets for targets, each stored as a signed 32-bit value."""
     return b"".join(
         (t - TABLE_AT).to_bytes(4, "little", signed=True) for t in targets
     )
 
 
 def gcc_shape(guard: int) -> list:
-    """gcc -O0 -fPIC switch: `lea idx*4` -> load -> cdqe -> add base -> jmp."""
+    """gcc -O0 -fPIC switch: lea idx*4 -> load -> cdqe -> add base -> jmp."""
     return [
         insn(0x1000, 1, "push", reg("RBP")),
         insn(0x1001, 3, "mov", reg("RBP"), reg("RSP")),

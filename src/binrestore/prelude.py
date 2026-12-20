@@ -4,14 +4,14 @@ binrestore.prelude
 The C prelude that makes emitted code compile.
 
 Every lane-wise SSE instruction is printed as a call named after the instruction
-(`xmm0 = __v_cvtdq2pd(xmm1)`) and every one-operand multiply exposes its high
-half as `__mulhi_u32(a, b)`. Those names do not exist in C, so a `.c` file on
-its own is not compilable -- `binrestore dec --out` writes this header next to
+(xmm0 = __v_cvtdq2pd(xmm1)) and every one-operand multiply exposes its high
+half as __mulhi_u32(a, b). Those names do not exist in C, so a .c file on
+its own is not compilable -- binrestore dec --out writes this header next to
 the sources and each file includes it.
 
 The helpers are plain C, no intrinsics, so the result compiles with GCC or
-Clang. `unsigned __int128` (vector registers) and `__builtin_parity` /
-`__builtin_bswap*` are compiler extensions: MSVC cannot build this output and
+Clang. unsigned __int128 (vector registers) and __builtin_parity /
+__builtin_bswap* are compiler extensions: MSVC cannot build this output and
 binrestore says so in the README instead of pretending otherwise.
 """
 
@@ -21,15 +21,15 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
  *
  * Why this file exists
  * --------------------
- * binrestore models a 128-bit XMM register as one `unsigned __int128` value. A
+ * binrestore models a 128-bit XMM register as one unsigned __int128 value. A
  * scalar SSE instruction reaches it through a pointer view
- * (`*(double*)(&xmm0)`), but a lane-wise instruction has no C expression, so it
+ * (*(double*)(&xmm0)), but a lane-wise instruction has no C expression, so it
  * is printed as a call named after the instruction itself:
  *
  *     xmm0 = __v_cvtdq2pd(xmm1);      // 2 x int32 -> 2 x double
  *     xmm0 = __v_psrlq(xmm0, 8);      // per-64-bit-lane shift
  *
- * `mul`/`imul` need the high half of the product as well, printed as
+ * mul/imul need the high half of the product as well, printed as
  *
  *     rdx = __mulhi_u32(rax, rcx);
  *
@@ -41,10 +41,10 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
  *
  * Conventions
  * -----------
- * - operand order is the instruction's own: `__v_paddd(dst, src)` is
- *   `paddd dst, src`, the return value is the new dst;
- * - lane layout is the instruction's: `f[4]`/`d[4]` for packed single,
- *   `df[2]`/`qw[2]` for packed double, `b[16]`/`w[8]`/`d[4]`/`qw[2]` for
+ * - operand order is the instruction's own: __v_paddd(dst, src) is
+ *   paddd dst, src, the return value is the new dst;
+ * - lane layout is the instruction's: f[4]/d[4] for packed single,
+ *   df[2]/qw[2] for packed double, b[16]/w[8]/d[4]/qw[2] for
  *   integer lanes;
  * - floating point is plain C arithmetic. x86 SSE and C both follow IEEE-754
  *   single/double, so results match; MXCSR rounding modes and exception masks
@@ -60,13 +60,13 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 #include <stdint.h>
 
 /* No <math.h> and no <string.h> on purpose. Both of them declare names that a
- * binary also exports (msvcrt's `_atof_l`, mingw's `_HUGE`, `wcsnlen`, ...), and
- * a real prototype turns the generated `uint64_t` call into a conflicting
+ * binary also exports (msvcrt's _atof_l, mingw's _HUGE, wcsnlen, ...), and
+ * a real prototype turns the generated uint64_t call into a conflicting
  * declaration. Everything the emitted code calls is declared by the .c files
- * themselves as `extern uint64_t name();`; only the helpers below and the
+ * themselves as extern uint64_t name();; only the helpers below and the
  * compiler builtins keep a real signature.
  *
- * clang also knows the real prototype of `strcspn`, `memcpy` and friends and
+ * clang also knows the real prototype of strcspn, memcpy and friends and
  * checks the integer arguments the decompiler hands them, so that check is
  * silenced for this translation unit rather than for the whole program. */
 #if defined(__clang__)
@@ -75,7 +75,7 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 
 /* The rest of this block stays in force until the end of the translation unit
  * on purpose: every diagnostic it silences is triggered by the generated code
- * *below* the include, not by this header, so there is no `pop` here and a
+ * below the include, not by this header, so there is no pop here and a
  * caller who wants them back can push/pop around their own code.
  *
  * - unused-function: a .c that calls three helpers leaves sixty-nine unused;
@@ -88,11 +88,11 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
  *   caller passes a value there and never sees it read back. That is the same
  *   mechanical output as the line above, named differently by clang;
  * - deprecated-non-prototype / implicit-function-declaration (clang only):
- *   `extern uint64_t name();` is the only honest prototype for a callee whose
+ *   extern uint64_t name(); is the only honest prototype for a callee whose
  *   real parameter list is unknown, and C23 turned that spelling into an error.
- *   Compile the output as C11/C17 (`-std=gnu11`), not as C23;
+ *   Compile the output as C11/C17 (-std=gnu11), not as C23;
  * - infinite-recursion (clang only): a stub that jumps back to its own entry
- *   becomes `Beep(Beep(...))` in the output, which the compiler is right to
+ *   becomes Beep(Beep(...)) in the output, which the compiler is right to
  *   flag and which the analysis cannot undo. */
 #if defined(__GNUC__) || defined(__clang__)
 #  pragma GCC diagnostic push
@@ -111,14 +111,14 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 
 typedef unsigned __int128 br_u128;
 
-/* An indirect call is printed as `((br_fn)(uintptr_t)rax)(a1, a2)`: the target
+/* An indirect call is printed as ((br_fn)(uintptr_t)rax)(a1, a2): the target
  * is an address the decompiler could only describe, never a typed pointer.
- * `()` leaves the parameter list unspecified, so any argument count compiles. */
+ * () leaves the parameter list unspecified, so any argument count compiles. */
 typedef uint64_t (*br_fn)();
 
 /* A recovered function can return a pointer into its own frame
- * (`lea rax, [rsp+0x10]`). The value is faithful, but printing `&v1` in a
- * return statement trips `-Wreturn-stack-address`, so the address is passed
+ * (lea rax, [rsp+0x10]). The value is faithful, but printing &v1 in a
+ * return statement trips -Wreturn-stack-address, so the address is passed
  * through this helper: same pointer, no diagnostic. */
 static __inline uintptr_t br_addr(const void *p)
 {
@@ -126,7 +126,7 @@ static __inline uintptr_t br_addr(const void *p)
 }
 
 /* The original code divides by a constant zero (it traps at run time). A
- * literal `x / 0` is a compile error under -Werror, so the zero is loaded
+ * literal x / 0 is a compile error under -Werror, so the zero is loaded
  * through a volatile local: still zero, still traps, still builds. */
 static __inline int64_t br_zero(void)
 {
@@ -137,11 +137,11 @@ static __inline int64_t br_zero(void)
 /* ------------------------------------------------------------------ *
  * 0.  instruction-set probes
  *
- * binrestore prints `br_cpuid(eax, ecx)`, `br_xgetbv(ecx)` and
- * `br_fastfail(code)` where the binary tests CPU features. The MSVC spellings
+ * binrestore prints br_cpuid(eax, ecx), br_xgetbv(ecx) and
+ * br_fastfail(code) where the binary tests CPU features. The MSVC spellings
  * of those intrinsics would clash with the ones clang declares for its own
- * `__fastfail`, hence the `br_` prefix: the emitter owns these names.
- * *side effect* has to be faithful: the decompiler models the registers the
+ * __fastfail, hence the br_ prefix: the emitter owns these names.
+ * side effect has to be faithful: the decompiler models the registers the
  * instructions write as fresh opaque values either way.
  * ------------------------------------------------------------------ */
 static inline void br_fastfail(uint64_t code)
@@ -229,7 +229,7 @@ static inline long double br_f80_bits(uint64_t lo, uint16_t hi)
  *
  * Out-of-range values (and NaN) give the "integer indefinite" 0x80000000,
  * which is what CVTPS2DQ / CVTPD2DQ / CVTT* return. A plain C cast is
- * undefined behaviour there, and `lrint` silently saturates to LONG_MIN
+ * undefined behaviour there, and lrint silently saturates to LONG_MIN
  * instead, so the two range checks below are part of the semantics, not
  * decoration.
  * ------------------------------------------------------------------ */
@@ -1010,7 +1010,7 @@ static inline uint64_t __mulhi_s64(int64_t a, int64_t b)
 /* ------------------------------------------------------------------ *
  * 3.y  arithmetic shift right
  *
- * `sar` is not `>>` on a value the lifter types `uint64_t`: the instruction
+ * sar is not >> on a value the lifter types uint64_t: the instruction
  * shifts in the sign bit and the C operator shifts in zero. One helper per
  * width keeps the result unsigned, so nothing downstream sees a signed type;
  * the count is the raw register value because the caller has already applied
@@ -1036,9 +1036,9 @@ static inline uint64_t __sar64(uint64_t v, uint64_t n)
     return (uint64_t)((int64_t)v >> (n & 0x3fu));
 }
 
-/* `bsr` is the index of the highest set bit; a zero source leaves the
+/* bsr is the index of the highest set bit; a zero source leaves the
  * destination untouched on hardware, so zero is what the model returns for it.
- * `tzcnt` is the low-bit counterpart and is defined at zero: it yields the
+ * tzcnt is the low-bit counterpart and is defined at zero: it yields the
  * operand width. Both are expressed through the builtins, which are the same
  * instructions when the target has them. */
 static inline uint64_t __bsr16(uint64_t v)
@@ -1075,21 +1075,21 @@ static inline uint64_t __ctz64(uint64_t v)
     return v ? (uint64_t)(uint32_t)__builtin_ctzll(v) : 64;
 }
 
-/* no `#pragma GCC diagnostic pop` on purpose: the diagnostics silenced at the
+/* no #pragma GCC diagnostic pop on purpose: the diagnostics silenced at the
  * top of the file are the ones the generated code triggers, see the long
  * comment there */
 
 /* ------------------------------------------------------------------ *
  * 4.  x87 support
  *
- * ST(i) lives in a `long double`, which on x86-64 GCC and Clang is the same
- * 80-bit extended format the hardware uses, so `fld`/`fstp` move values without
- * touching them and `fadd`/`fmul` round exactly once, like the instruction.
+ * ST(i) lives in a long double, which on x86-64 GCC and Clang is the same
+ * 80-bit extended format the hardware uses, so fld/fstp move values without
+ * touching them and fadd/fmul round exactly once, like the instruction.
  *
- * `fistp` truncates. The instruction rounds by the current x87 control word,
- * and compilers set that word to "toward zero" right before a `fistp` that
+ * fistp truncates. The instruction rounds by the current x87 control word,
+ * and compilers set that word to "toward zero" right before a fistp that
  * implements a C cast, which is the case this model is aimed at. A program that
- * deliberately selects another rounding mode keeps it in a `fldcw` this
+ * deliberately selects another rounding mode keeps it in a fldcw this
  * decompiler does not replay.
  * ------------------------------------------------------------------ */
 static inline int64_t br_x87_fistp_64(long double x)
@@ -1134,7 +1134,7 @@ HELPER_NAMES = frozenset(
 
 
 def write_into(directory: str) -> str:
-    """Write the header into `directory` and return its path."""
+    """Write the header into directory and return its path."""
     import os
 
     path = os.path.join(directory, PRELUDE_NAME)

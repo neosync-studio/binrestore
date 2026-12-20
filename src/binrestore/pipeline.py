@@ -22,7 +22,7 @@ from .ir import (
 )
 from .lift import Lifter, LiftedFunction, UnmodeledInstruction
 from .loader import Image, load
-from .naming import rename_locals
+from .naming import c_ident, rename_locals
 from .opt import (
     annotate_undefined_reads, const_copy_prop, fix_unsigned_guards,
     prune_dead_stores, simplify_casts,
@@ -108,7 +108,8 @@ class Decompiler:
                 continue
             blob, _ = materialized_bytes(self.image, addr, name)
             if blob:
-                anchors[addr] = (addr + len(blob), name)
+                clean = c_ident(name, "", "g_") or f"g_{addr:x}"
+                anchors[addr] = (addr + len(blob), clean)
         for addr in sorted(self.image.display_strings):
             if addr in anchors:
                 continue
@@ -235,7 +236,7 @@ class Decompiler:
                 prologue: bool = True) -> List[Function]:
         """Run function discovery and remember how long it took.
 
-        `timeout` is a wall-clock budget for discovery itself, which on a
+        timeout is a wall-clock budget for discovery itself, which on a
         hundred-megabyte blob can cost more than every later stage together.
         Once it is spent the scan stops with DiscoveryTimeout instead of
         continuing quietly and only honouring the budget during lifting.
@@ -428,7 +429,7 @@ class Decompiler:
     def data_xrefs(self) -> Dict[int, Dict[str, List[str]]]:
         """Direct global reads and writes, keyed by the data address.
 
-        Only `Global` nodes produced by the lifter are considered. An indirect
+        Only Global nodes produced by the lifter are considered. An indirect
         access through a computed pointer is therefore absent by construction;
         the index deliberately prefers a missing reference over a guessed one.
         """

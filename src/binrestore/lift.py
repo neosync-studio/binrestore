@@ -264,7 +264,7 @@ class Lifter:
         """
         Drop the standalone call statement when the same block also uses the
         result. The check is per block on purpose: a call whose result is
-        returned by a *different* block (a loop body returning the last call)
+        returned by a different block (a loop body returning the last call)
         must stay where it is, otherwise the body loses the call entirely.
         """
         for lb in lifted.values():
@@ -290,7 +290,7 @@ class Lifter:
 
     def _promote_cross_block_calls(self, lifted: Dict[int, LiftedBlock]) -> None:
         """
-        `call` in one block, `ret` in another: keep the call where it happens
+        call in one block, ret in another: keep the call where it happens
         and return its result through a register variable.
         """
         owners: Dict[int, int] = {}
@@ -432,7 +432,7 @@ class Lifter:
         Carry the x87 register stack across a block boundary.
 
         The stack is part of the machine state, but unlike the integer registers
-        it has no fixed names: a value pushed in one block is read by `faddp` in
+        it has no fixed names: a value pushed in one block is read by faddp in
         the next one. A single predecessor hands its stack over verbatim. With
         two or more predecessors the depth may differ per path, so the slots are
         kept but their values become unknown -- an instruction that reads one of
@@ -458,11 +458,11 @@ class Lifter:
         """
         Adopt the exit state of a unique predecessor.
 
-        Address order is not control-flow order: a `jcc` target that sits after
+        Address order is not control-flow order: a jcc target that sits after
         the fall-through block is lifted later, and by then the running register
         state belongs to the other path. Every value the branch computed was
         thrown away with it, so the target read a fresh uninitialised register --
-        `a * b + 100` came out as `rax + 100`.
+        a * b + 100 came out as rax + 100.
         """
         if len(blk.pred) != 1:
             return
@@ -496,8 +496,8 @@ class Lifter:
     def _reads_same_reg(ops, reg: str) -> bool:
         """True when a later register operand aliases the first one.
 
-        `movsxd rsi, esi` reads and writes RSI; treating the destination as
-        write-only drops the incoming parameter and leaves `rsi = 0`.
+        movsxd rsi, esi reads and writes RSI; treating the destination as
+        write-only drops the incoming parameter and leaves rsi = 0.
         """
         for j, other in enumerate(ops):
             if j and other.kind == "reg" and canon_reg(other.reg) == reg:
@@ -541,11 +541,11 @@ class Lifter:
         return out
 
     def _first_read_pos(self, reg: str, limit: Optional[int] = None) -> Optional[int]:
-        """Index of the instruction that first reads `reg` before writing it.
+        """Index of the instruction that first reads reg before writing it.
 
         A mnemonic outside NON_WRITE_FIRST writes its first operand, which is
-        why `movq rsi, xmm0` must not count as a read of `rsi` even though
-        `movq` is missing from WRITES_FIRST. `limit` truncates the scan to a
+        why movq rsi, xmm0 must not count as a read of rsi even though
+        movq is missing from WRITES_FIRST. limit truncates the scan to a
         prologue window, which is all the raw-ABI vote is allowed to see.
         """
         insns = self.fn.insns if limit is None else self.fn.insns[:limit]
@@ -570,19 +570,19 @@ class Lifter:
         return None
 
     def _reads_before_write(self, reg: str) -> bool:
-        """Does the function read `reg` before any instruction writes it?"""
+        """Does the function read reg before any instruction writes it?"""
         return self._first_read_pos(reg) is not None
 
     def _abi_evidence(self) -> Dict[str, int]:
         """Stack furniture that hints at a convention, beyond argument reads.
 
-        Win64 stores incoming arguments to `[rsp+8..0x20]` (home space),
-        reserves shadow space with one `sub rsp, 0x20..0x80`, and reads its
-        first stack argument at `[rbp+0x30]`; SysV reads it at `[rbp+0x10]`.
-        Only the prologue is considered. `rsp`-relative offsets are compared
+        Win64 stores incoming arguments to [rsp+8..0x20] (home space),
+        reserves shadow space with one sub rsp, 0x20..0x80, and reads its
+        first stack argument at [rbp+0x30]; SysV reads it at [rbp+0x10].
+        Only the prologue is considered. rsp-relative offsets are compared
         against the entry stack pointer by subtracting the frame size seen so
         far, so a local frame no longer hides the stack arguments, while
-        `rbp`-relative reads keep their fixed offsets and accept every
+        rbp-relative reads keep their fixed offsets and accept every
         argument slot above the return address, not just the first one.
         """
         ev = {"home": 0, "shadow": 0, "sysv_stack": 0, "win_stack": 0}
@@ -639,7 +639,7 @@ class Lifter:
         return SYSV if sysv > win else WIN64
 
     def _first_xmm_read_pos(self, reg: str) -> Optional[int]:
-        """Index of the first instruction that reads `reg` instead of writing it."""
+        """Index of the first instruction that reads reg instead of writing it."""
         for n, insn in enumerate(self.fn.insns):
             m = (insn.mnem or "").lower()
             for i, op in enumerate(insn.ops):
@@ -657,8 +657,8 @@ class Lifter:
 
         Win64 numbers both register files by position, so the register's index
         is the slot. SysV keeps two independent sequences, which means a
-        signature like `f(int a, double x)` has to decide whether `xmm0` is
-        `a1` or `a2`; the order in which the callee first reads the incoming
+        signature like f(int a, double x) has to decide whether xmm0 is
+        a1 or a2; the order in which the callee first reads the incoming
         registers is the only evidence a stripped function offers, and at -O0
         it follows source order. When only one register class is read, the
         register index is kept, since there is no interleaving to resolve.
@@ -683,7 +683,7 @@ class Lifter:
 
         Two paths that both compute a value have nowhere in common to keep it
         unless it lives in a variable; the alternative is that the merge reads an
-        uninitialised local (`abs()` came out as `return 0;`).
+        uninitialised local (abs() came out as return 0;).
         """
         need: Set[str] = set()
         for blk in cfg.blocks.values():
@@ -696,7 +696,7 @@ class Lifter:
         """Adopt the incoming flags if every predecessor ends with the same ones.
 
         The width travels with the operands: a block entered through a 64-bit
-        `sub` must not be read at the width of a 32-bit compare left over from
+        sub must not be read at the width of a 32-bit compare left over from
         the block that happened to be lifted before it.
         """
         vals = [flags_out.get(p) for p in blk.pred]
@@ -733,9 +733,9 @@ class Lifter:
     def _xmm_var(self, reg: str) -> Var:
         """
         XMM registers are modelled as one 128-bit bucket each: scalar
-        instructions read the low lane through a `double`/`float` view, packed
+        instructions read the low lane through a double/float view, packed
         instructions call a helper named after the instruction. Keeping a single
-        storage object makes `movaps`/`xorps`/`addsd` agree about where the
+        storage object makes movaps/xorps/addsd agree about where the
         value lives.
         """
         key = f"vec:{reg}"
@@ -767,13 +767,13 @@ class Lifter:
 
     def _fix_float_returns(self, lifted: Dict[int, LiftedBlock]) -> None:
         """
-        Turn `return <rax>` into the xmm0 view when the function returns a float.
+        Turn return <rax> into the xmm0 view when the function returns a float.
 
         The decision has to wait until every block is lifted: a block is read in
-        address order, so at the time its `ret` is lifted the later block that
+        address order, so at the time its ret is lifted the later block that
         proves xmm0 carries the result has not been seen yet. Only plain register
         returns are rewritten -- a tail call already leaves its result in xmm0 by
-        itself, and `ret imm` has no return value to speak of.
+        itself, and ret imm has no return value to speak of.
         """
         width = self._xmm0_width
         if width not in (32, 64):
@@ -945,14 +945,14 @@ class Lifter:
     def _writeback_flags_result(self, dst: Operand, out: List[Stmt], cc: str = "") -> None:
         """
         Materialise the result of an arithmetic instruction that is immediately
-        consumed by a jcc, e.g. `sub r10, 1; je`. Without this the decrement
+        consumed by a jcc, e.g. sub r10, 1; je. Without this the decrement
         only exists inside the folded predicate and the printed condition
         refers to a value that was never updated.
 
-        Unsigned relational branches are the exception. `sub eax, 5; ja` tests
+        Unsigned relational branches are the exception. sub eax, 5; ja tests
         the borrow as well as the zero flag, so rewriting it as
-        `(x - 5) > 0` is wrong for every `x < 5`; keep the original operands
-        and render `x > 5` instead.
+        (x - 5) > 0 is wrong for every x < 5; keep the original operands
+        and render x > 5 instead.
         """
         width = dst.width or 64
         new = self.regs.get(dst.reg)
@@ -1059,7 +1059,7 @@ class Lifter:
     def _as_width(self, e: Expr, w: int, signed: bool) -> Expr:
         """
         View an expression through the operand width of the comparison. A 32-bit
-        `cmp` ignores the upper half of the register, so `a1 >= a2` on the
+        cmp ignores the upper half of the register, so a1 >= a2 on the
         64-bit parameters is wrong whenever the high bits differ.
         """
         if w >= 64 or w <= 0:
@@ -1125,8 +1125,8 @@ class Lifter:
     def _boolish(e: Optional[Expr]) -> bool:
         """
         True when an expression already is a 0/1 predicate, so that wrapping it
-        in `!= 0` only adds noise. The multiply-overflow tests come back as a
-        `?:` over two comparisons and read better without the extra layer.
+        in != 0 only adds noise. The multiply-overflow tests come back as a
+        ?: over two comparisons and read better without the extra layer.
         """
         if isinstance(e, Select):
             return True
@@ -1138,9 +1138,9 @@ class Lifter:
 
     def _parity_condition(self, m: str) -> Optional[Expr]:
         """
-        PF is the parity of the low byte of the result, so `jp`/`jnp` are
-        `__builtin_parity((uint8_t)(a - b)) == 0` / `!= 0`. This is what makes
-        NaN checks (`ucomisd; jp`) readable instead of a comment.
+        PF is the parity of the low byte of the result, so jp/jnp are
+        __builtin_parity((uint8_t)(a - b)) == 0 / != 0. This is what makes
+        NaN checks (ucomisd; jp) readable instead of a comment.
         """
         if self.cmp is None:
             return None
@@ -1335,7 +1335,7 @@ class Lifter:
         Emit a recovered dispatch as a switch over the case index.
 
         The index is whatever the register held before the table load overwrote
-        it -- in a `switch (c - '0')` dispatch that is the subtraction itself, so
+        it -- in a switch (c - '0') dispatch that is the subtraction itself, so
         the case numbers are the offsets from the low case, not the characters.
         Arms that lead to the same block share one label.
         """
@@ -1354,8 +1354,8 @@ class Lifter:
     def _handle_jmp(self, insn: Insn, stmts: List[Stmt]) -> bool:
         """
         A jump that leaves the function is a tail call, not a control-flow edge.
-        Rendering it as `return f(...)` is what turns an import thunk
-        (`jmp qword ptr [rip + iat]`) from an empty body into a forwarder.
+        Rendering it as return f(...) is what turns an import thunk
+        (jmp qword ptr [rip + iat]) from an empty body into a forwarder.
 
         Returns False for a dispatch the caller could not recover, so the caller
         reports it as unmodeled. An index-scaled load out of image data is a
@@ -1428,10 +1428,10 @@ class Lifter:
         """
         Expression for one shift instruction.
 
-        `sar` shifts the sign bit in, and every value here is typed `uint64_t`,
-        so `x >> n` would shift zero in and lose the sign: signed division by a
-        constant is a `sar` of the sign mask away from being right, which is how
-        `/ 7` came out two low. The width-specific helper does the sign
+        sar shifts the sign bit in, and every value here is typed uint64_t,
+        so x >> n would shift zero in and lose the sign: signed division by a
+        constant is a sar of the sign mask away from being right, which is how
+        / 7 came out two low. The width-specific helper does the sign
         extension without giving the expression a signed C type.
         """
         if m == "sar":
@@ -2086,9 +2086,9 @@ class Lifter:
         """
         Lift movs/stos/lods, honouring the direction flag.
 
-        `rep` forms become library calls (`memcpy` / `memset`); the single form
-        becomes one load or store plus the pointer step. `scas`/`cmps` are
-        compare loops whose flags feed the following `jcc`, so they stay as
+        rep forms become library calls (memcpy / memset); the single form
+        becomes one load or store plus the pointer step. scas/cmps are
+        compare loops whose flags feed the following jcc, so they stay as
         comments instead of being guessed.
         """
         bits = STRING_MNEMS[m]
@@ -2142,7 +2142,7 @@ class Lifter:
         return out
 
     def _descend(self, ptr: Expr, count: Expr, size: int, w: int) -> Expr:
-        """Start pointer of a descending `rep` block: ptr - (count - 1) * size."""
+        """Start pointer of a descending rep block: ptr - (count - 1) * size."""
         last = Binary("-", count, Const(1, w), w)
         off = Binary("*", last, Const(size, w), w) if size > 1 else last
         return self._simplify(Binary("-", ptr, off, w))
@@ -2177,7 +2177,7 @@ class Lifter:
 
     def _packed(self, insn: Insn, m: str, ops) -> List[Stmt]:
         """
-        Lane-wise SSE lifts to `dst = __v_<insn>(dst[, src][, imm])`.
+        Lane-wise SSE lifts to dst = __v_<insn>(dst[, src][, imm]).
 
         The helper keeps the instruction's own operand order and exact lane
         semantics (see the README table), which is the only honest way to expose
@@ -2366,7 +2366,7 @@ class Lifter:
         """
         Give every live x87 slot a name at the start of a block.
 
-        A value pushed in one block is read by `faddp` in the next, so the stack
+        A value pushed in one block is read by faddp in the next, so the stack
         has to survive a block boundary. Naming the slots at the entry makes
         that explicit in the output, and stops an expression from pointing at a
         stack variable that a later block overwrites.
@@ -2390,7 +2390,7 @@ class Lifter:
 
     @staticmethod
     def _st_index(op: Operand) -> Optional[int]:
-        """Register number of an `st(i)` operand, or None for anything else."""
+        """Register number of an st(i) operand, or None for anything else."""
         if op.kind != "reg" or not op.reg:
             return None
         name = op.reg.strip().upper()
@@ -2476,10 +2476,10 @@ class Lifter:
 
     def _sahf_follows(self, blk: Block, idx: int) -> bool:
         """
-        Is this `fcom`/`fcomp` immediately read back by `fnstsw %ax; sahf`?
+        Is this fcom/fcomp immediately read back by fnstsw %ax; sahf?
 
         The status word is the only way to see an x87 comparison that did not
-        use `fcomi`, and `sahf` is what moves C0/C2/C3 into CF/PF/ZF. The two
+        use fcomi, and sahf is what moves C0/C2/C3 into CF/PF/ZF. The two
         instructions have to be the next two in the block: anything between
         them would mean the status word is being consumed some other way, and
         the flags this lifter would set no longer describe what the code tests.
@@ -2496,7 +2496,7 @@ class Lifter:
         return self._mnem(load) == "sahf"
 
     def _x87_load(self, insn: Insn) -> Optional[List[Stmt]]:
-        """`fld` and `fild`: push a value, widening it to 80-bit on the way."""
+        """fld and fild: push a value, widening it to 80-bit on the way."""
         m = insn.mnem
         if not insn.ops:
             return None
@@ -2520,7 +2520,7 @@ class Lifter:
         return []
 
     def _x87_store(self, insn: Insn) -> Optional[List[Stmt]]:
-        """`fst`/`fstp`/`fist`/`fistp`: write the top of the stack somewhere."""
+        """fst/fstp/fist/fistp: write the top of the stack somewhere."""
         m = insn.mnem
         if not insn.ops:
             return None
@@ -2560,7 +2560,7 @@ class Lifter:
         return out
 
     def _x87_fxch(self, insn: Insn) -> Optional[List[Stmt]]:
-        """`fxch`: swap the top with ST(i). The stack is symbolic, so nothing prints."""
+        """fxch: swap the top with ST(i). The stack is symbolic, so nothing prints."""
         if not insn.ops:
             return None
         idx = self._st_index(insn.ops[-1])
@@ -2615,10 +2615,10 @@ class Lifter:
         return []
 
     def _x87_fcmov(self, insn: Insn) -> Optional[List[Stmt]]:
-        """`fcmovcc st(0), st(i)`: conditionally copy ST(i) over ST(0).
+        """fcmovcc st(0), st(i): conditionally copy ST(i) over ST(0).
 
-        The condition reads the integer flags left by a previous `fcomi`/
-        `fucomi` (or an integer compare, which is already in the same state).
+        The condition reads the integer flags left by a previous fcomi/
+        fucomi (or an integer compare, which is already in the same state).
         If no flag-setting instruction is pending the destination would be
         guessed, so the instruction stays unmodeled instead.
         """
@@ -2644,14 +2644,14 @@ class Lifter:
 
     def _x87_compare(self, insn: Insn, sw: bool = False) -> Optional[List[Stmt]]:
         """
-        `fcomi`/`fucomi` set the integer flags; `fcom`/`fcomp` only set C0/C2/C3
+        fcomi/fucomi set the integer flags; fcom/fcomp only set C0/C2/C3
         in the x87 status word.
 
-        Both write the status word, so `self.x87_sw` is recorded either way and
-        a later `fnstsw` can hand out the real bits -- `test $0x400, %ax` is how
-        compilers ask "is this unordered?" without going through `sahf`. The
+        Both write the status word, so self.x87_sw is recorded either way and
+        a later fnstsw can hand out the real bits -- test $0x400, %ax is how
+        compilers ask "is this unordered?" without going through sahf. The
         integer flags are only touched when the caller has checked that
-        `fnstsw %ax; sahf` follows (`sw=True`), because otherwise a `jcc` in
+        fnstsw %ax; sahf follows (sw=True), because otherwise a jcc in
         between would be tested against a comparison that never reached the
         flags it reads.
         """
@@ -2688,7 +2688,7 @@ class Lifter:
 
         C0 (bit 8) is "below or unordered", C2 (bit 10) is "unordered" and
         C3 (bit 14) is "equal or unordered"; those three are exactly what
-        `sahf` copies out, and exactly what a `test`/`and` sequence reads.
+        sahf copies out, and exactly what a test/and sequence reads.
         C1 and the low byte stay zero, which is what the hardware leaves after
         a compare.
         """
@@ -2746,7 +2746,7 @@ class Lifter:
         Keep an instruction we cannot lift as a comment -- and mark what it wrote.
 
         Leaving the previous value in the register model makes every later read
-        silently wrong: `cvtdq2pd xmm0, xmm1; movq rax, xmm0` used to hand back
+        silently wrong: cvtdq2pd xmm0, xmm1; movq rax, xmm0 used to hand back
         the old xmm0 through rax with no hint that anything was missing.
         """
         if dests is None:
@@ -2798,7 +2798,7 @@ class Lifter:
     def _fp_addr(target: Expr) -> Expr:
         """
         A stack slot is an object with an address, not a pointer: the float view of
-        `v9` has to be `*(double*)(&v9)`, otherwise the emitted C dereferences the
+        v9 has to be *(double*)(&v9), otherwise the emitted C dereferences the
         slot's contents as a pointer.
         """
         if isinstance(target, Var) and target.key.startswith("stk:"):
@@ -2865,7 +2865,7 @@ class Lifter:
         The condition code a later branch in this block will consume.
 
         Flags outlive instructions that do not write them, so a multiply can be
-        followed by a `mov` and only then by `jo`. Anything that does write
+        followed by a mov and only then by jo. Anything that does write
         flags (or is a compare) shields the branch from this instruction, so
         the search stops there.
         """
@@ -2882,7 +2882,7 @@ class Lifter:
         """
         True when a flag expression would read a register after it is rewritten.
 
-        `imul rdx, rax` puts the product in rdx, and the `jo` that follows tests
+        imul rdx, rax puts the product in rdx, and the jo that follows tests
         CF/OF against that same register. Without copying rdx into a temporary
         first, the emitted predicate multiplies the product by rax again. Only
         a materialised destination needs the copy: symbolic values are already
@@ -2899,7 +2899,7 @@ class Lifter:
         return isinstance(dst, Var) and dst.key == self._reg_var(canon).key
 
     def _track_carry(self, m: str, dst: Expr, src: Expr, res: Expr, width: int) -> None:
-        """Keep expressions for CF and OF so that `sbb` / `jo` have something to test."""
+        """Keep expressions for CF and OF so that sbb / jo have something to test."""
         if m == "sub":
             self.cmp = (dst, src)
             self.cmp_width = width
@@ -2946,8 +2946,8 @@ class Lifter:
         """
         CF/OF of a multiply, as a bit predicate: the product does not fit the
         destination, i.e. the high half of the 2*width product is not just the
-        sign (or zero, unsigned) extension of the truncated result. `imul` sets
-        both CF and OF to this value, which is what a trailing `jo` tests.
+        sign (or zero, unsigned) extension of the truncated result. imul sets
+        both CF and OF to this value, which is what a trailing jo tests.
         """
         if width not in (8, 16, 32, 64):
             return None
@@ -3002,9 +3002,9 @@ class Lifter:
     def _read_only_scalar(self, addr: int, width: int) -> Optional[Const]:
         """Constant a fixed read-only data load carries, or None.
 
-        `.rdata` / `.rodata` never changes at run time, so a scalar load whose
+        .rdata / .rodata never changes at run time, so a scalar load whose
         address is fixed is the bytes the image holds. Without this a byte
-        load such as `movsx eax, byte ptr [rip+x]` collapsed into the global
+        load such as movsx eax, byte ptr [rip+x] collapsed into the global
         symbol and the emitted C read the placeholder's low byte rather than
         the string's first character. Relocation targets, import slots and
         writable or executable sections stay globals: their contents are not
@@ -3068,7 +3068,7 @@ class Lifter:
 
     @classmethod
     def _stack_var_of_load(cls, e: Optional[Expr]) -> Optional[Var]:
-        """Stack slot addressed by a `Load(AddrOf(slot))` expression, if any."""
+        """Stack slot addressed by a Load(AddrOf(slot)) expression, if any."""
         if (isinstance(e, Load) and isinstance(e.addr, AddrOf)
                 and cls._is_stack_var(e.addr.target)):
             return e.addr.target
@@ -3143,8 +3143,8 @@ class Lifter:
                        shift: int = 0) -> List[Stmt]:
         """Write a byte/word lane and keep the rest of the register.
 
-        `shift` is 8 for the legacy high-byte registers (`ah`, `bh`, `ch`,
-        `dh`): they address the second byte of the same register `al` names the
+        shift is 8 for the legacy high-byte registers (ah, bh, ch,
+        dh): they address the second byte of the same register al names the
         first byte of, and were modelled as if they were that first byte.
         """
         canon = canon_reg(reg)
@@ -3189,7 +3189,7 @@ class Lifter:
 
     def _pin_if_mentions(self, expr: Optional[Expr], key: str,
                          out: List[Stmt]) -> Optional[Expr]:
-        """Materialize `expr` into a temporary when it reads the given slot."""
+        """Materialize expr into a temporary when it reads the given slot."""
         if expr is None or not self._mentions(expr, {key}):
             return expr
         tmp = self._new_temp_var(getattr(expr, "width", 0) or 64)
@@ -3201,7 +3201,7 @@ class Lifter:
 
         A stack slot is mutable storage, but register values, pending flags and
         x87 stack entries hold expressions rather than copied values. If a stale
-        expression mentions the slot (for example `fild [rsp-0x10]`) and a later
+        expression mentions the slot (for example fild [rsp-0x10]) and a later
         store reuses the same address, evaluating the expression after the store
         reads the new contents. Snapshot the affected expressions first.
         """
@@ -3241,8 +3241,8 @@ class Lifter:
     def _snapshot_global(self, addr: int) -> List[Stmt]:
         """Pin deferred reads of a global before overwriting its storage.
 
-        Registers hold expressions, not values. When `add [g], a` leaves the
-        sum in a register, a following store to `[g]` must first copy that sum
+        Registers hold expressions, not values. When add [g], a leaves the
+        sum in a register, a following store to [g] must first copy that sum
         to a temporary; otherwise a later return re-reads the updated global
         and adds the operand twice.
         """
@@ -3281,11 +3281,11 @@ class Lifter:
         return tmp
 
     def _snapshot_dependents(self, var: Var, skip: str) -> List[Stmt]:
-        """Copy values that alias `var` before it is overwritten.
+        """Copy values that alias var before it is overwritten.
 
         A register holding an expression that mentions a materialised variable
-        does not hold a value, it holds a promise: `mov r8, rdx` followed by
-        `xor edx, edx` made the divisor zero. The fix is the same one a compiler
+        does not hold a value, it holds a promise: mov r8, rdx followed by
+        xor edx, edx made the divisor zero. The fix is the same one a compiler
         does -- spilling the aliased value before the store.
         """
         out: List[Stmt] = []
@@ -3381,10 +3381,10 @@ class Lifter:
         return out
 
     def _param(self, idx: int) -> Var:
-        """The argument variable for slot `idx`, created once.
+        """The argument variable for slot idx, created once.
 
-        Callers take `idx` from `_assign_arg_slots` and check it against
-        `Abi.capacity` first, so a register outside the convention's table can
+        Callers take idx from _assign_arg_slots and check it against
+        Abi.capacity first, so a register outside the convention's table can
         never be printed as a parameter that does not exist.
         """
         self.params_used.add(idx)
@@ -3395,15 +3395,15 @@ class Lifter:
         return var
 
     def _first_xmm_is_read(self, reg: str) -> bool:
-        """Does the earliest instruction touching `reg` read it rather than write it?"""
+        """Does the earliest instruction touching reg read it rather than write it?"""
         return self._first_xmm_read_pos(reg) is not None
 
     def _xmm_arg_index(self, name: str) -> Optional[int]:
         """Parameter slot an SSE register stands for, or None when unknown.
 
-        Both conventions are resolved in `_assign_arg_slots`; this is only the
+        Both conventions are resolved in _assign_arg_slots; this is only the
         bounds-checked lookup, so a slot beyond the register capacity never
-        becomes `a7`/`a15`.
+        becomes a7/a15.
         """
         idx = self._arg_slot.get(name)
         if idx is None or idx >= self.abi.capacity:
@@ -3427,7 +3427,7 @@ class Lifter:
             self._xmm0_width = width
 
     def _return_value(self) -> Optional[Expr]:
-        """Expression the current `ret` really hands back."""
+        """Expression the current ret really hands back."""
         if self.x87_enabled:
             top = self._x87_top(0)
             if top is not None and self._x87_write_at > self._write_at.get("RAX", -1):
@@ -3510,17 +3510,17 @@ class Lifter:
 
         An rbp frame has fixed positive offsets above the saved frame pointer
         and return address. A leaf function without rbp instead uses the
-        entry-relative `rsp_rel` to recover the same slots, but only while the
+        entry-relative rsp_rel to recover the same slots, but only while the
         instruction stream is linear and still inside the argument window. In
         both cases a slot is promoted when the first access is a read, matching
         the register rule; a slot written first is a local or a parameter spill
-        and stays a local. `fp_width` marks a scalar floating-point access so
-        the promoted parameter can be typed as `float` or `double`.
+        and stays a local. fp_width marks a scalar floating-point access so
+        the promoted parameter can be typed as float or double.
 
-        Promotion stops after `MAX_STACK_PARAM_SLOTS` slots. A read far above
+        Promotion stops after MAX_STACK_PARAM_SLOTS slots. A read far above
         the incoming window is a local inside a very large frame, not argument
         number 32765: without the cap one 357-instruction function in
-        `big_o0.dll` recovered 32,797 parameters and the emitted file could not
+        big_o0.dll recovered 32,797 parameters and the emitted file could not
         be compiled at all.
         """
         disp = mem.disp
@@ -3560,7 +3560,7 @@ class Lifter:
         """Offset of the first incoming stack slot for this memory base.
 
         An rbp frame uses the fixed after-frame offset. An rsp-only leaf uses
-        the entry-relative `rsp_rel` and is accepted only in the first 16
+        the entry-relative rsp_rel and is accepted only in the first 16
         instructions, where incoming arguments are actually read; a block
         reached across a control-flow edge has no trustworthy rsp delta and is
         rejected rather than guessed.
@@ -3641,7 +3641,7 @@ class Lifter:
         return sum(1 for b in raw if 0x20 <= b < 0x7F) >= 6
 
     def _simplify(self, e: Optional[Expr]) -> Optional[Expr]:
-        """Fold constants and drop identities such as `x + 0`."""
+        """Fold constants and drop identities such as x + 0."""
         if e is None:
             return None
         if isinstance(e, Binary):
@@ -3716,7 +3716,7 @@ class Lifter:
 
         Snapshotting pending flags and register aliases before a materialised
         store may pin a condition that the following branch never uses, for
-        example the carry and overflow forms of a `cmp` consumed by `jne`.
+        example the carry and overflow forms of a cmp consumed by jne.
         Unused temporaries both bloat the output and fail -Wunused-but-set-
         variable under the compile gate, so remove assignments to temps that no
         remaining expression reads. Expressions containing a call are kept
@@ -3807,8 +3807,8 @@ class Lifter:
                    cap: int = 0) -> int:
         """
         Printed size of an expression: shared subterms count once per use, so
-        `x * k + (x >> 2)` costs more than `x` even though both point at the same
-        object. Iterative on purpose -- these trees get deep. With `cap` set the
+        x * k + (x >> 2) costs more than x even though both point at the same
+        object. Iterative on purpose -- these trees get deep. With cap set the
         walk stops as soon as the value is already too big, which is the only
         thing the caller wants to know.
         """

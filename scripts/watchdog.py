@@ -6,7 +6,7 @@ output raises an English popup, "Still running, please do not close.", and a
 heartbeat line on stderr. A full interval with no output is treated as stuck:
 the whole process tree is killed, a timeout line is printed, and the exit
 status is 124. On Windows the popup is a message box; elsewhere notify-send or
-zenity is used when available. `--no-popup` keeps CI and tests silent.
+zenity is used when available. --no-popup keeps CI and tests silent.
 """
 
 from __future__ import annotations
@@ -163,7 +163,7 @@ def _write_report(path: str | None, data: dict) -> None:
 
 
 def _parse(argv: list) -> argparse.Namespace:
-    """Parse options followed by `--` and the command to run."""
+    """Parse options followed by -- and the command to run."""
     ap = argparse.ArgumentParser(
         description="Check a long command every interval; no output means stuck.")
     ap.add_argument("--interval", type=float, default=DEFAULT_INTERVAL,

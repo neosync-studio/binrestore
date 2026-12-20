@@ -1,24 +1,24 @@
 """
 A conditional jump whose flags were set in another block.
 
-`sub rcx, rdx; jle L; ...; L: jns M` is ordinary compiler output: the `jns`
-reads the sign flag the `sub` left, and there is a whole block between them.
-The lifter walks blocks in address order, so by the time it reaches `L` the
+sub rcx, rdx; jle L; ...; L: jns M is ordinary compiler output: the jns
+reads the sign flag the sub left, and there is a whole block between them.
+The lifter walks blocks in address order, so by the time it reaches L the
 pending comparison belongs to whatever block happens to sit before it -- here
-the positive arm, which ends in `jmp` and therefore cannot fall into `L` at
-all. `L` used to be treated as the fallthrough of that arm, the comparison was
-never restored from its real predecessor, and the `jns` came out as
-`// [WARN] Unmodeled instruction:` -- the jump was dropped and control fell
-through, which for `a == b` returns 101 instead of 1.
+the positive arm, which ends in jmp and therefore cannot fall into L at
+all. L used to be treated as the fallthrough of that arm, the comparison was
+never restored from its real predecessor, and the jns came out as
+// [WARN] Unmodeled instruction: -- the jump was dropped and control fell
+through, which for a == b returns 101 instead of 1.
 
 Two things are checked:
 
-1. The lifted function reports no unmodeled instructions under `--strict`.
+1. The lifted function reports no unmodeled instructions under --strict.
 2. It computes what the original computes. Three inputs cover the three arms:
    greater, equal, less.
 
 The block layout is the point of the fixture: nothing here is reachable by
-fallthrough into the `jns`, so a lifter that assumes layout adjacency instead
+fallthrough into the jns, so a lifter that assumes layout adjacency instead
 of edges gets it wrong.
 """
 
@@ -99,7 +99,7 @@ def recompile(src: Path, outdir: Path) -> Path:
 
 
 def call(lib: Path, a: int, b: int) -> int:
-    """Call `xbf` through ctypes and return the value."""
+    """Call xbf through ctypes and return the value."""
     fn = ctypes.CDLL(str(lib)).xbf
     fn.restype = ctypes.c_int64
     fn.argtypes = [ctypes.c_int64, ctypes.c_int64]

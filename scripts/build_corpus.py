@@ -1,11 +1,11 @@
 """
 Build the differential corpus
 =============================
-Compiles `scripts/diff_corpus.c` into a shared library that `binrestore differ` can
+Compiles scripts/diff_corpus.c into a shared library that binrestore differ can
 load, using whatever x86_64 compiler the machine has.
 
 The corpus is eighteen small integer functions: switch, nested if, do/while,
-rotates, mixed widths, div/mul pairs and sign extension. `differ` screens them,
+rotates, mixed widths, div/mul pairs and sign extension. differ screens them,
 calls the survivors with random inputs and compares the original against the
 decompiled copy.
 
@@ -13,7 +13,7 @@ decompiled copy.
     python scripts/build_corpus.py -o build/corpus.dll
     BINRESTORE_CC=clang python scripts/build_corpus.py
 
-Windows targets: `-target x86_64-windows-gnu` is passed when the compiler is zig,
+Windows targets: -target x86_64-windows-gnu is passed when the compiler is zig,
 so a Linux or macOS host produces the same PE the tool is being tested against.
 """
 

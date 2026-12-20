@@ -12,10 +12,10 @@ Strategy, strongest evidence first:
 Evidence is also what decides where a walk stops. A recursive descent that
 keeps decoding whatever follows the last instruction will eventually decode
 data as code, and once one instruction is misaligned every instruction after
-it is too: `0x154ca` in `/bin/ls` is the second byte of `mov $0x20,%esi`, and
+it is too: 0x154ca in /bin/ls is the second byte of mov $0x20,%esi, and
 the walk built 54 489 bytes of "function" out of the 653-byte one in front of
 it. Three things stop that here -- a byte range already owned by another
-function, a `skipdata` pseudo instruction, and a failure to decode -- and each
+function, a skipdata pseudo instruction, and a failure to decode -- and each
 one is recorded instead of dropped, because a silent stop is how the bad
 instruction reached the call graph in the first place.
 """
@@ -94,7 +94,7 @@ class FunctionFinder:
         self.anchor_stops = 0
 
     def _span_covering(self, addr: int) -> Optional[int]:
-        """Start of the function whose byte range contains `addr`, if any.
+        """Start of the function whose byte range contains addr, if any.
 
         One entry per function, not per instruction: a range check has to answer
         "does this address belong to code somebody already owns", and the answer
@@ -110,20 +110,20 @@ class FunctionFinder:
         """Addresses a walk may not cross: the next known entry point.
 
         A walk that runs past the start of the next function is not describing
-        one function, it is describing a decoding accident. `sub_98f0` in
-        `/bin/ls` claimed 54 489 bytes where the next entry point is 653 bytes
+        one function, it is describing a decoding accident. sub_98f0 in
+        /bin/ls claimed 54 489 bytes where the next entry point is 653 bytes
         away, and the 25 functions behind it were then rejected as overlapping
         something a misaligned walk had already taken.
         """
         self.anchors = sorted(set(a for a in addrs if a))
 
     def _next_anchor(self, addr: int) -> Optional[int]:
-        """First anchor strictly after `addr`."""
+        """First anchor strictly after addr."""
         i = bisect.bisect_right(self.anchors, addr)
         return self.anchors[i] if i < len(self.anchors) else None
 
     def _own_span(self, start: int, end: int) -> None:
-        """Record that `start` owns the bytes up to `end`."""
+        """Record that start owns the bytes up to end."""
         if end <= start:
             return
         self.spans[start] = end
@@ -148,7 +148,7 @@ class FunctionFinder:
         return end
 
     def _terminator_before(self, addr: int) -> bool:
-        """True when an instruction that never falls through ends exactly at `addr`."""
+        """True when an instruction that never falls through ends exactly at addr."""
         for back in range(1, 9):
             prev = addr - back
             got = self.dis.decode_lite(prev)
@@ -161,7 +161,7 @@ class FunctionFinder:
 
     @staticmethod
     def _inside_decoded(insns: List[Insn], target: int) -> bool:
-        """True when `target` lands inside an instruction this walk already decoded.
+        """True when target lands inside an instruction this walk already decoded.
 
         The walk decodes forward, so the only instructions that can contain a new
         target are the last few; scanning back from the end and stopping at the
@@ -179,7 +179,7 @@ class FunctionFinder:
     def _prologue_plausible(self, start: int) -> bool:
         """Does a guessed entry point decode as a function for its first few instructions?
 
-        A byte-pattern hit is one guess among many: `55 48 89 e5` occurs inside
+        A byte-pattern hit is one guess among many: 55 48 89 e5 occurs inside
         immediates and jump tables. Accept it only when the first instruction
         looks like a prologue and the following ones decode without meeting a
         byte that is data, so a hit in the middle of data is rejected here
@@ -453,7 +453,7 @@ class FunctionFinder:
         Two hits 16 bytes apart describe one candidate, not two: the pattern is
         four bytes long and the bytes in front of a real prologue are data as
         often as they are code. Take the first of each window and let
-        `_prologue_plausible` decide the rest.
+        _prologue_plausible decide the rest.
         """
         out: List[int] = []
         last = None

@@ -1,15 +1,15 @@
 """A function the scan had to cut short must be reported, not written as code.
 
-`Function.truncated` was set in three places in `funcs.py` and read in none: a
-body that hit `MAX_INSNS` was simply shorter than the binary's function, and the
-emitted file looked like a complete recovery. `Decompiler.decompile` refuses
-such a function now, and `decompile_all` turns the refusal into a placeholder
+Function.truncated was set in three places in funcs.py and read in none: a
+body that hit MAX_INSNS was simply shorter than the binary's function, and the
+emitted file looked like a complete recovery. Decompiler.decompile refuses
+such a function now, and decompile_all turns the refusal into a placeholder
 file -- but the placeholder is a comment that compiles, and the run still ended
-with `wrote 3 file(s)` and no warning at all, so the only honest signal was
+with wrote 3 file(s) and no warning at all, so the only honest signal was
 missing.
 
 This drives both halves with a deliberately lowered limit: the scan flags the
-function, `decompile` refuses it, and the CLI says so on stderr while still
+function, decompile refuses it, and the CLI says so on stderr while still
 leaving a file behind.
 """
 

@@ -4,8 +4,8 @@ Emitter safety checks.
 Three shapes used to produce C the compiler refused: a float parameter read as
 bits by an SSE bitwise instruction, a division by a constant zero, and a
 recovered function returning a pointer into its own frame. The first broke type
-checking (`float & uint64_t`), the second is a hard error, the third is
-`-Wreturn-stack-address` under `-Werror`. Each case is decompiled, compiled and
+checking (float & uint64_t), the second is a hard error, the third is
+-Wreturn-stack-address under -Werror. Each case is decompiled, compiled and
 checked for the construct that makes it build.
 """
 

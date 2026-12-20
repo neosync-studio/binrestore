@@ -1,14 +1,14 @@
 """
 Global storage materialization checks.
 
-Recovered C used to declare every global as a `uint64_t` placeholder and print
-the bare identifier for both loads and addresses. That made `lea` produce the
+Recovered C used to declare every global as a uint64_t placeholder and print
+the bare identifier for both loads and addresses. That made lea produce the
 contents instead of the address, read-only arrays all zero, and writes to
-globals with `add [g], a` re-read the updated value on return.
+globals with add [g], a re-read the updated value on return.
 
 This fixture compiles constant arrays, strings, writable scalars, a BSS slot,
 floating-point globals and a 64-bit scalar; decompiles every function; links
-the recovered sources against `binrestore_globals.c`; and compares behavior
+the recovered sources against binrestore_globals.c; and compares behavior
 through ctypes on both sides.
 """
 

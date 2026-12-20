@@ -1,15 +1,15 @@
 """An x87 comparison whose result travels through the status word.
 
-`fcomi` puts the comparison straight into CF/PF/ZF. The older form does not:
-`fcom`/`fcomp` write C0/C2/C3 in the x87 status word, `fnstsw %ax` copies that
-word into AX, and `sahf` lands its high half in the integer flags -- the three
+fcomi puts the comparison straight into CF/PF/ZF. The older form does not:
+fcom/fcomp write C0/C2/C3 in the x87 status word, fnstsw %ax copies that
+word into AX, and sahf lands its high half in the integer flags -- the three
 bits line up on purpose (SW bit 8 is CF, bit 10 is PF, bit 14 is ZF).
 
-The lifter modelled `fcomi` and refused the status-word form, so a function
-built this way lifted with `// [WARN] Unmodeled instruction:` on the `fcom`,
-no comparison at all, and a `ja` that tested whatever flags happened to be
+The lifter modelled fcomi and refused the status-word form, so a function
+built this way lifted with // [WARN] Unmodeled instruction: on the fcom,
+no comparison at all, and a ja that tested whatever flags happened to be
 pending -- a dropped branch, not a missing comment. The triple is folded into
-one flag-setting compare now, and only when `fnstsw %ax` and `sahf` are the
+one flag-setting compare now, and only when fnstsw %ax and sahf are the
 next two instructions, so a status word read any other way stays unmodeled.
 
 The fixture compares two doubles loaded onto the x87 stack and returns 1 when
@@ -114,7 +114,7 @@ def recompile(src: Path, outdir: Path) -> Path:
 
 
 def load(lib: Path):
-    """`sw_gt` as a (double, double) -> uint64 callable."""
+    """sw_gt as a (double, double) -> uint64 callable."""
     fn = getattr(ctypes.CDLL(str(lib)), "sw_gt")
     fn.restype = ctypes.c_uint64
     fn.argtypes = [ctypes.c_double, ctypes.c_double]

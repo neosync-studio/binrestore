@@ -8,13 +8,13 @@ recognises the three prefixes the reverse-engineering path meets most often:
     ??...   MSVC C++ ABI (also ?name@Class@@...)
     _R...   Rust v0 or legacy Rust symbols
 
-The contract is one pure function, ``demangle``. Any malformed input, unknown
+The contract is one pure function, demangle. Any malformed input, unknown
 substitution, or unsupported encoding is returned byte-for-byte unchanged.
 The result is a display name only: callers must never use it as an address
 key, an index, or a cross-reference key.
 
 Limitations are intentional. Template arguments, ABI substitutions, operator
-overloads beyond the MSVC `??4` family, and arbitrary Rust v0 paths are not
+overloads beyond the MSVC ??4 family, and arbitrary Rust v0 paths are not
 fully expanded; those forms fall back to the original symbol instead of
 guessing a plausible-looking but wrong name.
 """
@@ -52,7 +52,7 @@ def _length_name(text: str, start: int):
 
 
 def _itanium(name: str):
-    """Decode the display-name part of an Itanium `_Z` symbol."""
+    """Decode the display-name part of an Itanium _Z symbol."""
     body = name[2:]
     if not body:
         return None
@@ -101,7 +101,7 @@ def _itanium(name: str):
 
 
 def _msvc(name: str):
-    """Decode the display-name part of an MSVC `??` / `?name@Class` symbol."""
+    """Decode the display-name part of an MSVC ?? / ?name@Class symbol."""
     body = name[1:]
     if not body:
         return None

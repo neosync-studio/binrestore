@@ -7,8 +7,8 @@ The CLI is subcommand based, so the shape is:
     python test_run.py --cmd info <binary>
     python test_run.py --cmd dec <binary> --func greet --asm
 
-With no subcommand it runs `dec --all -n 3` and prints pseudo C for the first
-few functions. The module is started with `-m binrestore`, so no installed
+With no subcommand it runs dec --all -n 3 and prints pseudo C for the first
+few functions. The module is started with -m binrestore, so no installed
 console script is required.
 """
 

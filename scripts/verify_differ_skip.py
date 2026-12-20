@@ -6,15 +6,15 @@ mismatches or were never reported:
 
 * the original export raises on a random argument (atol in msvcrt.dll takes a
   string pointer; the screen cannot see the read because it happens past a
-  tail jump, and the original faulted on `0xFFFFFFFFFFFFFFFF`). That is the
+  tail jump, and the original faulted on 0xFFFFFFFFFFFFFFFF). That is the
   original failing to be probeable, not a defect in the recovered code;
-* the function reads the SSE control/status word (`stmxcsr`) or the x87
-  control word (`fnstcw`). The lifter keeps those in a zero-initialised local
+* the function reads the SSE control/status word (stmxcsr) or the x87
+  control word (fnstcw). The lifter keeps those in a zero-initialised local
   on purpose, so ours returns the harness's placeholder, not the word the
   original read;
-* no instruction writes rax (`_CrtSetDbgBlockType` in the same DLL is a bare
-  `ret`). The original hands back the caller's stale register, the lift says
-  `return 0`, and neither value is a result.
+* no instruction writes rax (_CrtSetDbgBlockType in the same DLL is a bare
+  ret). The original hands back the caller's stale register, the lift says
+  return 0, and neither value is a result.
 
 The first is pinned with a raising callable and with a real function that
 divides by zero on half its inputs; the other two with a fixture whose
@@ -99,7 +99,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

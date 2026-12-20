@@ -1,7 +1,7 @@
 """
 Regenerate the reference outputs
 ================================
-Rewrites `examples/*.c` from the binaries they came from, so a release can diff
+Rewrites examples/*.c from the binaries they came from, so a release can diff
 the new output against the checked-in copy. A function that suddenly loses five
 lines is either a real simplification or five statements that stopped being
 printed; the header line of each file says which function it is and how many
@@ -10,7 +10,7 @@ instructions it had.
     python scripts/regen_examples.py
     python scripts/regen_examples.py --dry-run
 
-Only meaningful on Windows: the sources are `notepad.exe` and `winmm.dll`.
+Only meaningful on Windows: the sources are notepad.exe and winmm.dll.
 """
 
 import argparse

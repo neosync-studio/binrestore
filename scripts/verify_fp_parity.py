@@ -1,13 +1,13 @@
 """Parity predicates after scalar SSE floating-point comparisons.
 
-`ucomiss`/`ucomisd` set PF=1 when either operand is NaN. The lifter tracks
-floating-point compares separately so `setp`/`setnp` and `jp`/`jnp` become an
-unordered check instead of an integer parity of `a - b`. Without that flag a
-`x != x` test folded to the constant parity of zero and always took the same
+ucomiss/ucomisd set PF=1 when either operand is NaN. The lifter tracks
+floating-point compares separately so setp/setnp and jp/jnp become an
+unordered check instead of an integer parity of a - b. Without that flag a
+x != x test folded to the constant parity of zero and always took the same
 branch.
 
 The fixture covers single and double precision, setcc and branch forms. Every
-function is lifted with `--strict`, recompiled with `-Wall -Wextra -Werror`,
+function is lifted with --strict, recompiled with -Wall -Wextra -Werror,
 and compared against the original library over finite, infinite and NaN
 values.
 """

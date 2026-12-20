@@ -1,7 +1,7 @@
 """
 binrestore.loader
 =================
-Normalise PE / ELF / raw binaries into a single `Image` object.
+Normalise PE / ELF / raw binaries into a single Image object.
 
 Key points:
     * Everything is addressed by virtual address (VA); a VA -> bytes map is
@@ -135,7 +135,7 @@ class Image:
         return s.raw_off + (va - s.va)
 
     def summary(self) -> str:
-        """Multi-line description of the image, printed by `binrestore info`."""
+        """Multi-line description of the image, printed by binrestore info."""
         entry_name = self.name_at(self.entry)
         lines = [
             f"file       : {os.path.basename(self.path)}",
@@ -217,7 +217,7 @@ def _clamp_section(blob: bytes, name: str, raw_off: int, raw_size: int,
                    damaged: Optional[List[str]] = None) -> Tuple[int, bytes]:
     """Return a file-bounded (raw_size, data) pair for one section header.
 
-    `damaged` collects the names of sections whose file data is missing, cut
+    damaged collects the names of sections whose file data is missing, cut
     short or out of range, which is how a truncated image is recognised later.
     """
     size = len(blob)
@@ -893,9 +893,9 @@ def _load_elf(path: str) -> Image:
 
 
 def _elf_init_array(image: Image, bits: int, endian: str) -> List[int]:
-    """Pointers stored in `.init_array`: functions the loader calls, not code called by code.
+    """Pointers stored in .init_array: functions the loader calls, not code called by code.
 
-    These are real function entry points that nothing in `.text` references, so a
+    These are real function entry points that nothing in .text references, so a
     recursive descent over call targets cannot reach them, and a byte pattern
     scan guesses at them. The section is a plain array of pointers; read it and
     keep the values that land in an executable section.

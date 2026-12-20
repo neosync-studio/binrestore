@@ -1,10 +1,10 @@
 """Watchdog heartbeat, stuck detection, exit codes and report output.
 
-`scripts/watchdog.py` wraps a command. It checks every interval whether the
+scripts/watchdog.py wraps a command. It checks every interval whether the
 child is alive and whether its stdout/stderr grew since the previous check:
 new output prints the English heartbeat line and raises a popup, no output for
 a full interval kills the process tree and exits 124. These cases use short
-intervals and `--no-popup` so the whole check stays silent and fast.
+intervals and --no-popup so the whole check stays silent and fast.
 """
 
 from __future__ import annotations

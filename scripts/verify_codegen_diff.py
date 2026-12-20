@@ -3,10 +3,10 @@
 Every other test here was written after a specific defect was found, which means
 each one only proves that defect stays fixed. This one is the other direction:
 a fixture of routine compiler output -- narrowing, sign extension, mixed-width
-comparisons, `cmov`, `bt`, rotates, byte swap, a jump table, a counted loop, a
+comparisons, cmov, bt, rotates, byte swap, a jump table, a counted loop, a
 128-bit multiply, a variable shift, floating point, and both float/integer
 conversions -- compiled by whatever compiler is on the box, lifted function by
-function under `--strict`, compiled back with `-Werror`, and then called through
+function under --strict, compiled back with -Werror, and then called through
 ctypes on both sides over the same inputs.
 
 A function that does not lift is reported on a coverage line rather than
@@ -15,17 +15,17 @@ and disagrees with the original is the failure this test exists to catch --
 that is code which compiles, prints no warning, and computes something else.
 
 Inputs are fixed rather than random so a disagreement can be reproduced, but
-they cover the shapes that break signedness: `INT64_MIN`, `INT32_MIN` widened,
-all-ones, and a `0x8000_0000` boundary.
+they cover the shapes that break signedness: INT64_MIN, INT32_MIN widened,
+all-ones, and a 0x8000_0000 boundary.
 
 Fixed-address loads from read-only data are folded by the lifter when no
-relocation crosses them, so a scalar or floating-point constant in `.rdata` /
-`.rodata` lifts to its value instead of a zero placeholder. `dfold` exercises
-that path together with the XMM argument seed; `ro64_load` does so for a
-64-bit scalar defined as a hidden `const` in a second translation unit; `dtoi`
+relocation crosses them, so a scalar or floating-point constant in .rdata /
+.rodata lifts to its value instead of a zero placeholder. dfold exercises
+that path together with the XMM argument seed; ro64_load does so for a
+64-bit scalar defined as a hidden const in a second translation unit; dtoi
 needs no constants. A
 shape whose instruction set is not modelled on a platform, such as clang's
-`cmpltsd` mask compare on Windows, is reported on the coverage line rather than
+cmpltsd mask compare on Windows, is reported on the coverage line rather than
 counted as a failure.
 """
 
@@ -238,7 +238,7 @@ def lift(outdir: Path, names) -> tuple:
     """Decompile named functions under --strict; returns (failed, output).
 
     Each function is lifted into its own directory: a run rewrites
-    `binrestore_globals.c` for the functions it saw, so lifting two functions
+    binrestore_globals.c for the functions it saw, so lifting two functions
     into one directory leaves the first one's globals undeclared and the set
     does not link. The per-function globals are unioned back together below.
     """
@@ -308,7 +308,7 @@ def recompile(sources: list, outdir: Path) -> Path:
 
 
 def load_int(lib: Path, name: str):
-    """`name` as a (u64, u64) -> u64 callable."""
+    """name as a (u64, u64) -> u64 callable."""
     fn = getattr(ctypes.CDLL(str(lib)), name)
     fn.restype = ctypes.c_uint64
     fn.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
@@ -316,7 +316,7 @@ def load_int(lib: Path, name: str):
 
 
 def load_double(lib: Path, name: str):
-    """`name` as a (double, double) -> double callable."""
+    """name as a (double, double) -> double callable."""
     fn = getattr(ctypes.CDLL(str(lib)), name)
     fn.restype = ctypes.c_double
     fn.argtypes = [ctypes.c_double, ctypes.c_double]

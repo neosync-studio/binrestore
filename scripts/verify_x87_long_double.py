@@ -3,15 +3,15 @@
 A long double argument on x86-64 System V lives on the stack and every
 operation on it uses the x87 register stack, with the result handed back in
 ST(0). Compiler-generated code therefore exercises forms that inline-assembly
-fixtures with int64 arguments never reach: `fld xword [rsp+...]`, ST(0) returns
-typed as `void`, and comparisons that read parameter stack slots as writes.
+fixtures with int64 arguments never reach: fld xword [rsp+...], ST(0) returns
+typed as void, and comparisons that read parameter stack slots as writes.
 
 The fixture below is plain C compiled with the normal driver:
 
 - build a shared ELF object from the C fixture;
-- lift every function with `--strict` and require no unmodeled instruction;
+- lift every function with --strict and require no unmodeled instruction;
 - require long double signatures and no silent void returns;
-- compile the recovered C with `-Wall -Wextra -Werror`;
+- compile the recovered C with -Wall -Wextra -Werror;
 - on Linux, run both libraries through ctypes over normal and extreme values;
 - on Windows, compile the recovered C to an object for ELF and skip runtime,
   since the fixture is a Linux target.

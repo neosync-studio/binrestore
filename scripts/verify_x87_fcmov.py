@@ -1,17 +1,17 @@
 """x87 conditional moves after a floating-point compare.
 
-`fcomi`/`fucomi` put the result of comparing ST(0) with ST(i) into the integer
-flags, and `fcmovcc st(0), st(i)` copies ST(i) over ST(0) when the named
+fcomi/fucomi put the result of comparing ST(0) with ST(i) into the integer
+flags, and fcmovcc st(0), st(i) copies ST(i) over ST(0) when the named
 condition holds. Compilers emit this pair for long-double min, abs and select
-sequences; the lifter used to leave `fcmov` as an unmodeled comment, dropping
+sequences; the lifter used to leave fcmov as an unmodeled comment, dropping
 the conditional copy.
 
 The fixture defines all eight FCMOVcc instructions over two double arguments,
 stores the selected value back through XMM0, and compares the recovered code
 against the original compiler output on Linux and Windows.
 
-Every function is lifted with `--strict`, recompiled with `-Wall -Wextra
--Werror`, and executed side by side over ordered, equal, signed-zero and NaN
+Every function is lifted with --strict, recompiled with -Wall -Wextra
+-Werror, and executed side by side over ordered, equal, signed-zero and NaN
 inputs.
 """
 

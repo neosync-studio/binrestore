@@ -4,14 +4,14 @@ compile_gate
 Compile gate: decompile real binaries and compile every emitted .c file.
 
 This is the check behind the "output is valid C" claim. It is not part of
-`binrestore selftest` because it needs a C compiler; run it on a machine that has
+binrestore selftest because it needs a C compiler; run it on a machine that has
 gcc, clang or zig, and it fails loudly if any generated file does not compile.
 
     python scripts/compile_gate.py C:\Windows\System32\notepad.exe -n 300
     python scripts/compile_gate.py <dll> <dll> -n 200 --cc "zig cc"
     python scripts/compile_gate.py <dll> -n 100 --no-werror      # keep warnings
 
-Warnings count as failures by default: with `-Wall -Wextra -Werror` the current
+Warnings count as failures by default: with -Wall -Wextra -Werror the current
 corpora build clean -- msvcrt.dll 1521 files, ucrtbase.dll 1201, kernel32.dll
 801, advapi32.dll 601, and two Linux executables built by the same compiler
 (43 + 48 files) -- and anything that stops being clean is a regression worth
@@ -21,8 +21,8 @@ seeing. An ELF pair is made with zig itself:
     zig cc -target x86-linux-musl   -O1 t.c -o t32.elf
     python scripts/compile_gate.py t64.elf t32.elf -n 500
 
-No `-fno-builtin` here on purpose -- the emitted code has to survive a compiler
-that knows what `strspn` is.
+No -fno-builtin here on purpose -- the emitted code has to survive a compiler
+that knows what strspn is.
 """
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def find_cc(explicit: str) -> str:
             return f"{sys.executable} -m ziglang cc"
     except Exception:
         pass
-    raise SystemExit("no C compiler found: install gcc/clang or `pip install ziglang`")
+    raise SystemExit("no C compiler found: install gcc/clang or pip install ziglang")
 
 
 def load_expected(path: str) -> dict:
@@ -88,7 +88,7 @@ def expected_hit(entry: dict, name: str, log: str) -> bool:
 def emit(binary: str, outdir: str, limit: int) -> int:
     """Decompile a binary into a folder, returning the CLI exit code.
 
-    The CLI signals a refusal two ways: a raised `SystemExit` for the argument
+    The CLI signals a refusal two ways: a raised SystemExit for the argument
     parser and a returned status for everything it rejects after that (a 32-bit
     image, a truncated section). Both are read here, because a gate that treats
     "refused" as "zero files, zero failures" reports OK on a binary it never

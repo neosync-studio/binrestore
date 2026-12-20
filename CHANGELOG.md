@@ -63,6 +63,18 @@ Pro Preview release. Research code, not a stable product.
 - Indirect calls through a global after alias rewriting now render the base
   object plus offset (`(*(br_fn*)((uintptr_t)&g_base + off))`) instead of the
   old symbol name, which had become undeclared after the extern was renamed.
+- Data-symbol anchors used by the global alias map now pass through `c_ident`,
+  so data symbols with C++ mangling (for example
+  `??_7__non_rtti_object@@6B@` in `msvcrt.dll`) no longer produce invalid C
+  identifiers when only interior references are lifted.
+  `scripts/verify_compile_names.py` adds two checks for the sanitized anchor
+  and its interior alias.
+
+### Changed
+- Markdown-style prose markers were removed from source comments, docstrings,
+  emitted prelude comments and descriptive strings. The only remaining
+  triple-backtick occurrence is the LLM reply parser regex in `naming.py`; the
+  cleanup changed text only.
 
 ### Verification
 - `selftest`: 38 passed / 0 failed. `scripts/smoke.py`: ALL OK (10/10).

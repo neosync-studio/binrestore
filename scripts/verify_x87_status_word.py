@@ -1,7 +1,7 @@
-"""Reading the x87 status word without going through `sahf`.
+"""Reading the x87 status word without going through sahf.
 
-`fcom`/`fcomp` do not touch the integer flags. The result lives in C0/C2/C3 of
-the status word, and `fnstsw %ax` copies that word into AX. Compilers use the
+fcom/fcomp do not touch the integer flags. The result lives in C0/C2/C3 of
+the status word, and fnstsw %ax copies that word into AX. Compilers use the
 copy directly when they only want "is this unordered?":
 
     fcomp %st(1)
@@ -9,20 +9,20 @@ copy directly when they only want "is this unordered?":
     and $0x400, %ax
     jnz  unordered
 
-The lifter had `fnstsw` write the control word (`fpucw` -- the rounding and
-precision settings) into AX, so `0x400` was tested against a value that has
+The lifter had fnstsw write the control word (fpucw -- the rounding and
+precision settings) into AX, so 0x400 was tested against a value that has
 nothing to do with the comparison: the branch resolved to a concrete but wrong
-answer instead of being flagged unknown. `fcomp` was also refused outright when
-`sahf` did not follow, so the whole comparison dropped out.
+answer instead of being flagged unknown. fcomp was also refused outright when
+sahf did not follow, so the whole comparison dropped out.
 
 The status word is now an expression over the two compared values, with C0 =
 below-or-unordered (bit 8), C2 = unordered (bit 10) and C3 = equal-or-unordered
-(bit 14), and `fnstsw` writes it to the register or the memory slot it is
-pointed at. If no compare has run, `fnstsw` stays unmodeled rather than handing
+(bit 14), and fnstsw writes it to the register or the memory slot it is
+pointed at. If no compare has run, fnstsw stays unmodeled rather than handing
 out a value.
 
-Three fixtures: the `and $0x400` shape, all three condition codes masked at
-once, and a pair of compares that only line up if `fcomp` pops. Each is executed
+Three fixtures: the and $0x400 shape, all three condition codes masked at
+once, and a pair of compares that only line up if fcomp pops. Each is executed
 both as the original library and as the recovered code compiled back.
 """
 
@@ -187,7 +187,7 @@ def recompile(srcs: list, outdir: Path) -> Path:
 
 
 def load(lib: Path, name: str, argc: int):
-    """`name` from the library as a uint64-returning double-taking callable."""
+    """name from the library as a uint64-returning double-taking callable."""
     fn = getattr(ctypes.CDLL(str(lib)), name)
     fn.restype = ctypes.c_uint64
     fn.argtypes = [ctypes.c_double] * argc

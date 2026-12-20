@@ -58,7 +58,7 @@ def build() -> None:
 
     The loop must stay a loop and must stay in registers: vectorising it or
     unrolling it with alignment padding would either close-form it away or plant
-    a `nop word ptr [rax + rax]` that the screen reads as a memory access.
+    a nop word ptr [rax + rax] that the screen reads as a memory access.
     """
     OUT.mkdir(parents=True, exist_ok=True)
     SOURCE.write_text(BODY, encoding="utf-8")
@@ -77,7 +77,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

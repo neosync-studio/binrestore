@@ -21,7 +21,7 @@ from typing import List, Optional, Tuple
 
 
 class Expr:
-    """Base class for all expressions. `width` is the result width in bits."""
+    """Base class for all expressions. width is the result width in bits."""
 
     width: int = 64
 
@@ -44,7 +44,7 @@ class Const(Expr):
 
 @dataclass(eq=True)
 class Reg(Expr):
-    """Physical register. `name` is the canonical 64-bit form, e.g. RAX."""
+    """Physical register. name is the canonical 64-bit form, e.g. RAX."""
 
     name: str
     width: int = 64
@@ -56,7 +56,7 @@ class Reg(Expr):
 
 @dataclass(eq=True)
 class Var(Expr):
-    """Local variable or parameter. `key` is stable, `name` is for display."""
+    """Local variable or parameter. key is stable, name is for display."""
 
     key: str
     name: str = ""
@@ -72,9 +72,9 @@ class Var(Expr):
 class Global(Expr):
     """Reference to global data at a fixed address.
 
-    `is_code` marks an address inside an executable section: x86 keeps a code
+    is_code marks an address inside an executable section: x86 keeps a code
     address in the same 64-bit register as a data address, but the C value is
-    `(uint64_t)(uintptr_t)&function`, not the contents of a global.
+    (uint64_t)(uintptr_t)&function, not the contents of a global.
     """
 
     addr: int
@@ -155,9 +155,9 @@ class Cast(Expr):
 class Call(Expr):
     """Function call. The return value lands in RAX.
 
-    `target` is text, because an indirect call is described rather than named.
-    `indirect` says how to read it: "value" for `(*rax)` (the register holds the
-    callee address), "slot" for `(*(rcx + 0x18))` (the slot holds it). `refs`
+    target is text, because an indirect call is described rather than named.
+    indirect says how to read it: "value" for (*rax) (the register holds the
+    callee address), "slot" for (*(rcx + 0x18)) (the slot holds it). refs
     keeps the expressions the text mentions so the emitter declares them.
     """
 

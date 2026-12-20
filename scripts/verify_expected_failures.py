@@ -58,7 +58,7 @@ def run_gate(extra: list, cwd: Path | None = None) -> subprocess.CompletedProces
     """Invoke the gate as a subprocess so its exit code is the result.
 
     Keep runs are pointed at a directory inside OUT: the gate writes its
-    sources under `gate_out` relative to the working directory and deletes
+    sources under gate_out relative to the working directory and deletes
     whatever was already there, which must never be the repository root.
     """
     env = dict(os.environ)

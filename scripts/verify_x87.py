@@ -1,24 +1,25 @@
 """
 x87 modelling coverage.
 
-The lifter keeps the x87 register stack as a list of `long double`
+The lifter keeps the x87 register stack as a list of long double
 expressions. This checks that end to end:
 
 1. A fixture built from inline assembly exercises the forms the compiler emits
    around floating point: push and pop, the reversed and popping arithmetic,
-   `fistp` under a "round toward zero" control word, `fcomip` with its integer
+   fistp under a "round toward zero" control word, fcomip with its integer
    flags, the loop whose accumulator lives on the stack across block
    boundaries, and 80-bit round trips.
-2. Every fixture function is decompiled with `--strict`, so a single unmodeled
-   instruction fails the run, then the generated C is compiled with `-Werror`.
+2. Every fixture function is decompiled with --strict, so a single unmodeled
+   instruction fails the run, then the generated C is compiled with -Werror.
 3. Both libraries are called through ctypes with the same arguments and the
-   results must match exactly, `int64` bit for bit and `double` bit for bit.
-4. The status-word compare (`fcom` + `fnstsw` + `sahf`) has no model, and the
-   script asserts it is still reported as unmodeled instead of being silently
-   lifted into something that looks plausible.
+   results must match exactly, int64 bit for bit and double bit for bit.
+4. Two older status-word fixtures (x87_status and x87_statusword) still hit
+   paths without a model, and the script asserts they are reported as
+   unmodeled instead of being silently lifted into something that looks
+   plausible.
 
 The stack depth of every fixture function is balanced on purpose: a function
-that leaves a value behind would break the *next* call, and the mismatch would
+that leaves a value behind would break the next call, and the mismatch would
 look like a lifter bug.
 """
 

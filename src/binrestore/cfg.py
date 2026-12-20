@@ -134,7 +134,7 @@ class CFG:
 
     @staticmethod
     def _inside_instruction(target: int, insns: List[Insn]) -> bool:
-        """True when `target` falls strictly inside an instruction of this function."""
+        """True when target falls strictly inside an instruction of this function."""
         lo, hi = 0, len(insns) - 1
         while lo <= hi:
             mid = (lo + hi) // 2

@@ -1,8 +1,8 @@
 """
 Packed integer unpack checks.
 
-`punpck*` used to be unmodeled, so every SSE interleave fell back to an
-asm comment. The lifts now call `__v_punpck*` helpers. Two things are pinned
+punpck* used to be unmodeled, so every SSE interleave fell back to an
+asm comment. The lifts now call __v_punpck* helpers. Two things are pinned
 here: the helpers must match the hardware lane order bit-for-bit, and the
 lifter must reach for them instead of giving up.
 """

@@ -1,8 +1,8 @@
 """
 Direct global read/write cross-reference checks.
 
-The index is built from lifted `Global` nodes only, so a `mov eax, [rip+...]`
-or `mov [rip+...], eax` becomes a read or write entry; an access through a
+The index is built from lifted Global nodes only, so a mov eax, [rip+...]
+or mov [rip+...], eax becomes a read or write entry; an access through a
 computed pointer must not appear.
 """
 

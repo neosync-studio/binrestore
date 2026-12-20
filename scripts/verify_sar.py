@@ -1,8 +1,8 @@
 """
-`sar` shifts the sign bit in, `>>` on a `uint64_t` shifts zero in.
+sar shifts the sign bit in, >> on a uint64_t shifts zero in.
 
 Signed division by a constant is the shape that exposes it. Compilers turn
-`x / 7` into a multiply high, an arithmetic shift of the product, and a
+x / 7 into a multiply high, an arithmetic shift of the product, and a
 correction built from the sign mask:
 
     movabs $0x4924924924924925,%rdx
@@ -13,13 +13,13 @@ correction built from the sign mask:
     mov    %rdx,%rax
     sub    %rdi,%rax
 
-That last `sar` of the parameter by 63 is the sign mask. Lifted as `a1 >> 63`
+That last sar of the parameter by 63 is the sign mask. Lifted as a1 >> 63
 it yields 1 instead of -1, so the correction goes the wrong way and the result
-is off by two for every negative input -- `differ` caught it on a fixture and
-reported `orig ...3e19` against `ours ...3e17`.
+is off by two for every negative input -- differ caught it on a fixture and
+reported orig ...3e19 against ours ...3e17.
 
 The fixture holds the four shapes that matter: signed divide, signed modulo,
-a plain arithmetic shift, and a 32-bit `sar` (where the operand sits in the low
+a plain arithmetic shift, and a 32-bit sar (where the operand sits in the low
 half of a 64-bit value and the sign bit is at 31). Each recovered function is
 compared against the original library, loaded through ctypes, on inputs that
 include negative values.
@@ -89,8 +89,8 @@ def build() -> None:
 def lift(outdir: Path) -> tuple:
     """Decompile the fixture one named function at a time.
 
-    `--all` would also walk the CRT code the linker folds into the image, which
-    on Windows uses `tzcnt`; `--strict` then aborts on a function this test is
+    --all would also walk the CRT code the linker folds into the image, which
+    on Windows uses tzcnt; --strict then aborts on a function this test is
     not about. Naming the six functions keeps the scope on the shifts.
     """
     env = dict(os.environ)
@@ -159,7 +159,7 @@ def main() -> int:
 
     joined = "".join(p.read_text(encoding="utf-8", errors="replace")
                      for p in sources)
-    check("no bare `>>` left where the code asked for a sign fill",
+    check("no bare >> left where the code asked for a sign fill",
           "__sar64(" in joined and "__sar32(" in joined,
           "sar was lifted as a logical shift")
 

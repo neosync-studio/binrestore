@@ -6,7 +6,7 @@ Runs every documented subcommand once and reports whether it produced output.
 The point is not to validate the decompiler (selftest does that) but to catch the
 embarrassing class of breakage: a command that raises on import, a flag that was
 renamed, a path that only worked on the machine it was written on. Run it after
-touching `cli.py` or anything in the loader.
+touching cli.py or anything in the loader.
 
 Windows uses notepad.exe when it is there; every other host falls back to the
 bundled raw sample, so the same command runs in CI without any system file.
@@ -32,9 +32,9 @@ RAW_ARGS = ["--mode", "raw", "--base", "0x1000", "--bits", "64"]
 
 
 def child_env(installed=False):
-    """Environment that makes `python -m binrestore` resolve to this checkout.
+    """Environment that makes python -m binrestore resolve to this checkout.
 
-    With `installed`, the checkout is taken off the path so the interpreter
+    With installed, the checkout is taken off the path so the interpreter
     resolves whatever wheel is installed in the environment instead.
     """
     env = dict(os.environ)

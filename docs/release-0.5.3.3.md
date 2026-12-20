@@ -34,6 +34,13 @@ Negative constant divisors are interpreted at the operand width, so a divisor
 such as 0xfffffff9 is emitted as a signed negative value rather than the
 positive 4294967289. This fixes the sdiv_negconst -O0 mismatch.
 
+- Data-symbol anchors in the global alias map are sanitized with c_ident, so
+  mangled data symbols such as ??_7__non_rtti_object@@6B@ in msvcrt.dll no
+  longer emit invalid C identifiers. scripts/verify_compile_names.py covers
+  this with two new checks.
+- Markdown-style prose markers were stripped from source comments, docstrings,
+  emitted prelude comments and descriptive strings. Text only; no logic change.
+
 Regression coverage
 - scripts/verify_global_pointers.py: 29 passed / 0 failed (PE).
 - scripts/verify_elf_global_pointers.py: 6 passed / 0 failed (ELF).
@@ -50,8 +57,12 @@ The 43 scripts/verify_*.py scripts all exited 0 in the release-gate run.
 After the final one-line _call_target global-alias fix, the affected scripts
 (verify_global_pointers, verify_emit_safety, verify_globals_materialize,
 verify_lang and verify_div_neg) and selftest were rerun and passed, and all
-four compile gates were rerun on the final tree. scripts/smoke.py reported
-ALL OK (10/10); binrestore selftest reported 38 passed / 0 failed. Key totals:
+four compile gates were rerun on the final tree. After the prose cleanup and
+data-anchor sanitization, the full 43-script suite was rerun on the final tree
+(all exited 0; logs in out/verify/final_clean/), and compile gates on
+notepad.exe and msvcrt.dll with -n 100 each reported 101 files, 0 failed, 0
+expected. scripts/smoke.py reported ALL OK (10/10); binrestore selftest
+reported 38 passed / 0 failed. Key totals:
 verify_stack 48/48, verify_expected_failures 15/0, verify_x87_long_double 49/0
 (Windows path is compile-only; runtime comparison is skipped there),
 verify_global_pointers 29/0, verify_elf_global_pointers 6/0,

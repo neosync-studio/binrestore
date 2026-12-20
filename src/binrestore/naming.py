@@ -188,20 +188,20 @@ def c_ident(name: str, fallback: str = "", reserved_prefix: str = "x_") -> str:
     """Turn a linker symbol into a legal C identifier.
 
     Two things otherwise stop a generated file from compiling at all: C++ mangled
-    exports (`??0exception@@QEAA@AEBV0@@Z` is not an identifier) and exports
-    whose name is already taken by the C library (`free`, `terminate`). Both are
+    exports (??0exception@@QEAA@AEBV0@@Z is not an identifier) and exports
+    whose name is already taken by the C library (free, terminate). Both are
     rewritten here, once, instead of at every emission site.
 
     Underscores are kept exactly as the linker spelled them. Collapsing runs of
-    them turned `__popcountdi2` into `popcountdi2`, which is legal C and names
+    them turned __popcountdi2 into popcountdi2, which is legal C and names
     nothing: a call to a library symbol has to carry that symbol's name or the
-    link fails on a function the reader never touched. `__foo` is a legal
+    link fails on a function the reader never touched. __foo is a legal
     identifier, so only the characters a C compiler cannot accept are replaced.
 
-    `reserved_prefix` keeps functions and data apart when both are called `free`:
-    the function becomes `x_free`, the data `g_free`. The same applies to a
-    reserved name with underscores in front of it: the compiler treats `_exit`
-    as its own builtin, declares it `void (int)` and rejects our definition as an
+    reserved_prefix keeps functions and data apart when both are called free:
+    the function becomes x_free, the data g_free. The same applies to a
+    reserved name with underscores in front of it: the compiler treats _exit
+    as its own builtin, declares it void (int) and rejects our definition as an
     incompatible redeclaration, so the leading underscores do not make a name
     free -- they only stop it from being spelled like the builtin while still
     being one.

@@ -182,7 +182,7 @@ class Structurer:
 
         Every edge is written out explicitly here: a block with no statements of
         its own still carries a label and its jump, because dropping it made a
-        `goto` land on a label that was never defined.
+        goto land on a label that was never defined.
         """
         leftovers = sorted(
             b for b in self.cfg.reachable()
@@ -242,8 +242,8 @@ class Structurer:
         """Blocks of the loop closed by the edge tail -> head.
 
         Two conditions, and both matter: a block belongs to the loop only if the
-        header dominates it *and* it can still reach the latch. Dominance alone
-        also catches the exit block, which turned every `while` into a shape the
+        header dominates it and it can still reach the latch. Dominance alone
+        also catches the exit block, which turned every while into a shape the
         structurer could not express.
         """
         can_reach_tail: Set[int] = set()
@@ -472,14 +472,14 @@ class Structurer:
 
     def _emit_loop(self, head: int,
                    depth: int) -> Optional[Tuple[List[Stmt], Optional[int]]]:
-        """Structure the loop starting at `head`, or None if it cannot be one.
+        """Structure the loop starting at head, or None if it cannot be one.
 
         None means the back edge is not a conditional jump, i.e. the block only
         looks like a loop header because the CFG found a cycle. Emitting
-        `do { ... } while (1);` there produces a loop with no exit: everything
-        after the body becomes unreachable and the real exit (a `jcc` out of the
+        do { ... } while (1); there produces a loop with no exit: everything
+        after the body becomes unreachable and the real exit (a jcc out of the
         loop) is lost. The caller then emits the header as a plain block and the
-        back edge comes out as `goto loc_xxx`.
+        back edge comes out as goto loc_xxx.
         """
         loop = self.loops.get(head, {head})
         blk = self.blocks[head]
@@ -528,7 +528,7 @@ class Structurer:
         return [While(cond=latch_cond, body=body, do_while=True)], exit_id
 
     def _has_latch_edge(self, head: int, loop: Set[int]) -> bool:
-        """True when some block in the loop jumps back to `head` on a condition."""
+        """True when some block in the loop jumps back to head on a condition."""
         for b in loop:
             raw = self.cfg.id_map.get(b)
             if raw is None or raw.term != "jcc" or raw.target is None:
@@ -603,7 +603,7 @@ class Structurer:
         return [s for s in out if s is not None]
 
     def _reach(self, start: Optional[int], limit: int = 300) -> Dict[int, int]:
-        """Block ids reachable from `start`, with their distance.
+        """Block ids reachable from start, with their distance.
 
         Cached: the graph never changes, and the join test runs at every
         conditional jump, so recomputing the walk made a 300-instruction
@@ -649,7 +649,7 @@ class Structurer:
         The first common block is only a guess at where the compiler merged
         the two arms: a shared tail can be entered from one arm only, and then
         the real join lies past the guess. Trying a few candidates in cost
-        order is what recovers those functions from a chain of `goto`.
+        order is what recovers those functions from a chain of goto.
         """
         key = (a, b)
         if key in self._join_list_cache:
@@ -695,7 +695,7 @@ class Structurer:
         """
         A block that more than one path can reach, or that some goto already
         names, must carry a label at the place where it is emitted. Otherwise a
-        later `goto loc_x` would land on an empty label and the code of that
+        later goto loc_x would land on an empty label and the code of that
         block would be unreachable -- silently dropping a branch.
         """
         if bid in self.labeled:
@@ -714,10 +714,10 @@ class Structurer:
     def _merge_label_branches(self, stmts: List[Stmt]) -> List[Stmt]:
         """Fold consecutive jumps to the same label into one condition.
 
-        A compiler turns `x == 1 || x == 2 || x == 3` into one compare and jump
+        A compiler turns x == 1 || x == 2 || x == 3 into one compare and jump
         per value, all landing on the same block. Keeping them apart triples the
         statement count and reads nothing like source, so the runs are folded
-        back into a single `||` chain. Only `goto` bodies are folded: any other
+        back into a single || chain. Only goto bodies are folded: any other
         statement kind would change how often the body runs.
         """
         out: List[Stmt] = []
@@ -761,11 +761,11 @@ class Structurer:
         return merged
 
     def _drop_fallthrough_jumps(self, stmts: List[Stmt]) -> List[Stmt]:
-        """Remove `goto L` when the very next statement is `L:`.
+        """Remove goto L when the very next statement is L:.
 
         The fallback emitter has to write every edge explicitly, which leaves a
         jump in front of its own label. The C is correct either way, but a
-        `goto` that the next line already performs is pure noise.
+        goto that the next line already performs is pure noise.
         """
         for st in stmts:
             if isinstance(st, If):
@@ -811,7 +811,7 @@ class Structurer:
         """Replace case-target gotos with single-block case bodies when safe.
 
         The switch node is built by the lifter, not by this module: its cases
-        carry `goto loc_<target>` and the targets are emitted later as leftovers.
+        carry goto loc_<target> and the targets are emitted later as leftovers.
         This pass only rearranges that existing tree. A switch is left untouched
         unless every case target is a single basic block, all non-return cases
         converge on one join block, and no case falls through to another case.

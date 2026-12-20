@@ -2,7 +2,7 @@
 Memory-error reporting.
 
 A MemoryError used to fall through the generic handler, which printed
-`error: MemoryError:` with nothing after the colon: the exception carries no
+error: MemoryError: with nothing after the colon: the exception carries no
 message of its own. These checks pin the replacement text, the exit code, and
 the fact that a MemoryError raised deep inside a handler still reaches it.
 """

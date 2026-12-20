@@ -2,7 +2,7 @@
 Regression check for the dense control-flow jump table.
 
 The sample forces a real table by giving every case a distinct arithmetic
-body. `-O0` keeps the table and the guard; the old resolver lost the table
+body. -O0 keeps the table and the guard; the old resolver lost the table
 when the index was copied through a temporary register and a frame slot.
 """
 

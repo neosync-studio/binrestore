@@ -106,7 +106,7 @@ def build(triple: str, dest: Path, flags: list[str]) -> None:
 
 
 def signature(code: str) -> str:
-    """First non-indented `... {` line: the emitted function header."""
+    """First non-indented ... { line: the emitted function header."""
     for line in code.splitlines():
         stripped = line.strip()
         if stripped.endswith("{") and "(" in stripped and not line.startswith(" "):

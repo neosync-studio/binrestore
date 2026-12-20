@@ -4,7 +4,7 @@ Call-loss audit
 Checks that every call the lifter saw in the basic blocks still appears in the
 emitted text.
 
-The compile gate cannot see this class of bug: a dropped `call` produces code
+The compile gate cannot see this class of bug: a dropped call produces code
 that compiles and runs, it just does something else. The audit walks the lifted
 statements of each function, collects every call target, and matches it against
 the function names present in the printed C.
@@ -25,7 +25,7 @@ from binrestore.pipeline import Decompiler
 
 
 def collect_targets(node, out):
-    """Walk a dataclass tree and collect every integer `target` attribute."""
+    """Walk a dataclass tree and collect every integer target attribute."""
     if isinstance(node, (list, tuple)):
         for item in node:
             collect_targets(item, out)

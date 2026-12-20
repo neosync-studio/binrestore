@@ -195,7 +195,7 @@ def report_code_map(d, path: str = "") -> int:
     functions both claim, and a walk that ended on data. Each one used to be
     silent, so a wrong instruction could reach the call graph with nothing in
     the log to say so. They are counted here, printed once, and written to a
-    file when `--report` asks for one.
+    file when --report asks for one.
     """
     walk = d.code_map.get("overlapping_code", [])
     branch_sites = set()
@@ -763,7 +763,7 @@ def cmd_dec(args) -> int:
 
 
 def _finish_code_map(d, args) -> int:
-    """Report the code map, and fail the run when `--strict-code-map` asks for it."""
+    """Report the code map, and fail the run when --strict-code-map asks for it."""
     total = report_code_map(d, getattr(args, "report", ""))
     if total and getattr(args, "strict_code_map", False):
         warn(f"{total} code-map finding(s); --strict-code-map turns that into a failure")

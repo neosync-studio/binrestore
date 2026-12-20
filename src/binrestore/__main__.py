@@ -1,7 +1,7 @@
 """
 binrestore.__main__
 ===================
-Entry point for `python -m binrestore`.
+Entry point for python -m binrestore.
 """
 
 import sys

@@ -4,10 +4,10 @@ binrestore.abi
 Register tables for the two x86-64 calling conventions we can meet.
 
 The lifter needs more than "which register holds argument N": it also needs to
-know which registers are *not* arguments at all, so a function that reads
-`rdi` without ever writing it is not silently promoted to a parameter under
-Win64, and a SysV function that reads `rdi` first is not left as a plain
-register. Raw blobs carry no format, so `resolve` returns None there and the
+know which registers are not arguments at all, so a function that reads
+rdi without ever writing it is not silently promoted to a parameter under
+Win64, and a SysV function that reads rdi first is not left as a plain
+register. Raw blobs carry no format, so resolve returns None there and the
 lifter votes per function using the first argument register each convention
 would read.
 """
@@ -58,7 +58,7 @@ CHOICES = ("auto", "win64", "sysv")
 
 @dataclass(frozen=True)
 class DetectWeights:
-    """Point values used by `detect`; one place to tune raw-blob voting."""
+    """Point values used by detect; one place to tune raw-blob voting."""
 
     rdi: int = 3
     rsi: int = 2
@@ -91,7 +91,7 @@ def resolve(override: str, fmt: str) -> Optional[Abi]:
 def score(first_read: Dict[str, Optional[int]],
           evidence: Optional[Dict[str, int]] = None,
           weights: DetectWeights = WEIGHTS) -> Tuple[int, int]:
-    """Return `(sysv, win64)` point totals for one function."""
+    """Return (sysv, win64) point totals for one function."""
     ev = evidence or {}
     sysv = weights.rdi * (first_read.get("RDI") is not None)
     sysv += weights.rsi * (first_read.get("RSI") is not None)
@@ -112,12 +112,12 @@ def detect(first_read: Dict[str, Optional[int]],
 
     Two families of hints, weighted because none is conclusive alone:
 
-    * argument registers read before any write. `rdi`/`rsi` only mean an
-      argument under SysV; `rcx`/`r8`/`r9` lean Win64, though SysV also uses
-      them (`rcx` is the fourth argument, `r8`/`r9` the fifth and sixth).
-    * stack furniture. A store into `[rsp+8..0x20]` is Win64 home space, a
-      `sub rsp, 0x20..0x80` is its shadow space, `[rbp+0x30]` is the first
-      Win64 stack argument, and `[rbp+0x10]` is the first SysV one.
+    * argument registers read before any write. rdi/rsi only mean an
+      argument under SysV; rcx/r8/r9 lean Win64, though SysV also uses
+      them (rcx is the fourth argument, r8/r9 the fifth and sixth).
+    * stack furniture. A store into [rsp+8..0x20] is Win64 home space, a
+      sub rsp, 0x20..0x80 is its shadow space, [rbp+0x30] is the first
+      Win64 stack argument, and [rbp+0x10] is the first SysV one.
 
     A tie stays with Win64: raw dumps come from Windows more often than not.
     """

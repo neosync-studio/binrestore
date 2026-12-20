@@ -1,27 +1,27 @@
 """
 Discovery must not report data as code, and must say so when it cannot tell.
 
-`/bin/ls` behaved like this before this fixture existed:
+/bin/ls behaved like this before this fixture existed:
 
     0x154c8  be 20 00 00 00     mov $0x20,%esi        the real instruction
     0x154ca      20 00 00 00 e8  add byte ptr [rax],al  the walk starts mid-instruction
     0x154ce               7e f4  jle 0x154c4           and again, one instruction later
     0x154d0                fe     .byte 0xfe           a skipdata pseudo instruction
 
-Nothing in the discovery path noticed. `sub_98f0` claimed 54 489 bytes where the
-next entry point is 653 bytes away, `0x154d0` reached the stack analysis and the
+Nothing in the discovery path noticed. sub_98f0 claimed 54 489 bytes where the
+next entry point is 653 bytes away, 0x154d0 reached the stack analysis and the
 call graph, and the 25 functions behind it were rejected as overlapping a range
 a misaligned walk had already taken.
 
 The checks here are the ones that would have failed then:
 
-1. `0x154d0` and `0x154d4` are in no function's instruction list.
-2. The walk that starts at `0x98f0` ends before the next known entry point.
-3. A branch into the middle of an instruction is reported (`overlapping_code`),
+1. 0x154d0 and 0x154d4 are in no function's instruction list.
+2. The walk that starts at 0x98f0 ends before the next known entry point.
+3. A branch into the middle of an instruction is reported (overlapping_code),
    not dropped -- the hand-written blob below does exactly that at 0x1008.
-4. `--report` writes a code map with a schema version, so the counts can be
-   compared between runs, and `--strict-code-map` turns a finding into a status.
-5. `/bin/ls` keeps its current numbers: no overlapping site, and the data and
+4. --report writes a code map with a schema version, so the counts can be
+   compared between runs, and --strict-code-map turns a finding into a status.
+5. /bin/ls keeps its current numbers: no overlapping site, and the data and
    shared-tail counts do not grow past the values recorded here.
 
 The blob is raw bytes rather than C on purpose: a compiler will not emit a

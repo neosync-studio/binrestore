@@ -1,7 +1,7 @@
 """
 Cross-language render checks.
 
-The C path must be byte-identical to the frozen `emit.render`; Rust and Python
+The C path must be byte-identical to the frozen emit.render; Rust and Python
 must enter the new adapters without changing the analysis result. Run with the
 project on PYTHONPATH:
 

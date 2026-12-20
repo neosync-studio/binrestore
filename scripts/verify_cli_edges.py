@@ -2,9 +2,9 @@
 CLI edge checks.
 
 Shapes that used to fail silently: disassembling or cross-referencing an
-address outside the image returned success, `strings` printed read-only blobs
+address outside the image returned success, strings printed read-only blobs
 at full length, a batch limit of zero meant "no limit", and a bad container was
-reported with a capitalised `Error:` while every other message is lower case.
+reported with a capitalised Error: while every other message is lower case.
 Each case is pinned here, together with the short-string path that must not
 change.
 """
@@ -49,7 +49,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

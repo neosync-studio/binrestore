@@ -1,12 +1,12 @@
 """
-Multiply overflow branches and `hlt`.
+Multiply overflow branches and hlt.
 
-`jo` / `jno` after an `imul` used to fall out as unmodeled instructions: CF and
+jo / jno after an imul used to fall out as unmodeled instructions: CF and
 OF were only tracked for add/sub and the logic ops, and the flag state was
-cleared again before the branch could read it. `hlt` had no case at all and
+cleared again before the branch could read it. hlt had no case at all and
 took the generic fallback. Both lift now -- the multiply flags become a
-`__mulhi_*` comparison against the sign extension of the truncated product,
-and `hlt` becomes `br_fastfail`. Three things are pinned here: `--strict` no
+__mulhi_* comparison against the sign extension of the truncated product,
+and hlt becomes br_fastfail. Three things are pinned here: --strict no
 longer aborts on such functions, the emitted files compile with -Werror, and
 the recovered predicates agree with the real hardware on live inputs.
 """

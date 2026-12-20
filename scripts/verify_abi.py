@@ -7,7 +7,7 @@ The point is the argument registers, not the bodies:
     sysv   rdi/rsi/... are arguments, float arguments arrive in xmm0...
     win64  rcx/rdx/r8/r9 are arguments, xmm0..3 are float arguments
     raw    no container, so the lifter votes from the first argument register
-           the function reads (`rdi` before a write means SysV)
+           the function reads (rdi before a write means SysV)
 
 Usage:
 
@@ -64,7 +64,7 @@ def build(triple: str, dest: Path) -> None:
 
 
 def signature(code: str) -> str:
-    """First non-indented `... {` line: the emitted function header."""
+    """First non-indented ... { line: the emitted function header."""
     for line in code.splitlines():
         stripped = line.strip()
         if stripped.endswith("{") and "(" in stripped and not line.startswith(" "):

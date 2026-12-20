@@ -1,10 +1,10 @@
 """
 The compile gate must fail on a binary it never looked at.
 
-`compile_gate.py` decompiles a target and compiles what came out. When the
+compile_gate.py decompiles a target and compiles what came out. When the
 loader refuses the target -- a 32-bit image, a truncated section, a file that is
 not an executable at all -- the CLI exits non-zero, nothing is emitted, and the
-gate used to add zero files and zero failures: `OK: 0 file(s)`. That is a false
+gate used to add zero files and zero failures: OK: 0 file(s). That is a false
 green in the one tool that certifies a release, so the exit code is checked now,
 and an empty output directory counts as a failure by itself.
 

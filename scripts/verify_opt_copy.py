@@ -1,11 +1,11 @@
 """
 Opt-in copy/constant propagation checks.
 
-`--opt-copy-prop` rewrites single-write locals into their uses, so it has two
+--opt-copy-prop rewrites single-write locals into their uses, so it has two
 failure modes worth pinning down: it must actually replace something on
 straight-line code, and it must stay away from escaped slots, doubly written
 slots, branch bodies and parameters. This script covers both directions on
-`samples/verify/opt_copy.c`, then drives the CLI, the batch path and the
+samples/verify/opt_copy.c, then drives the CLI, the batch path and the
 compile gate.
 """
 
@@ -65,12 +65,12 @@ def body_lines(text: str) -> list:
 
 
 def count_stores(text: str) -> int:
-    """How many plain `vN = ` statements a function body still has."""
+    """How many plain vN =  statements a function body still has."""
     return len(re.findall(r"^\s+v\d+ = ", text, re.MULTILINE))
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     return subprocess.run([sys.executable, "-m", "binrestore"] + args,
@@ -88,7 +88,7 @@ def optimize(d: Decompiler, name: str) -> tuple:
 
 
 def compile_one(source: Path, header_dir: Path, cc: str) -> tuple:
-    """Compile one emitted file against the prelude from `--out`."""
+    """Compile one emitted file against the prelude from --out."""
     obj = OUT / "_gate.o"
     cmd = cc.split() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror",
                         "-I", str(header_dir), "-c", "-o", str(obj), str(source)]

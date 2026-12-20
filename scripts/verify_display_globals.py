@@ -1,7 +1,7 @@
 """
 Display-string naming checks.
 
-The raw global key must stay `g_<address>` in IR and in the internal maps;
+The raw global key must stay g_<address> in IR and in the internal maps;
 only the rendered C identifier changes. The generated globals file must use the
 same display names as the function body.
 """

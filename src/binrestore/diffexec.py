@@ -9,7 +9,7 @@ thing", as opposed to "does it compile". Everything else -- the compile gate,
 the prelude self-check -- proves syntax and helper semantics; this proves the
 lift.
 
-Only functions that are *safe to call blind* are eligible, and the screen is
+Only functions that are safe to call blind are eligible, and the screen is
 deliberately brutal:
 
     * no memory access except the function's own stack slots and read-only
@@ -25,7 +25,7 @@ without emulating the guest's address space. That is the point: a mismatch is
 then a real defect in the lift, not an artefact of the harness.
 
 Comparison is done at four widths because the C prototype is a guess: a real
-`int f(int)` leaves the upper half of rax undefined, while the recovered C
+int f(int) leaves the upper half of rax undefined, while the recovered C
 sign-extends it, so the honest question is "does it agree to the width the
 function actually returns". Each function is reported at the widest width where
 every round agrees.
@@ -98,7 +98,7 @@ def _global_value(image: Image, node: Global) -> Optional[int]:
     """Initial 8 bytes of a global the harness may reproduce, or None.
 
     A read-only table can be copied verbatim. A writable slot is only usable
-    when the file image holds zero there: that is the `.bss`/uninitialised case,
+    when the file image holds zero there: that is the .bss/uninitialised case,
     where the loader's value is zero as well. Anything else may have been set
     up by the CRT before our first call, and guessing would produce noise.
     """
@@ -122,12 +122,12 @@ def _screen_insns(fn, image: Image, allow_indirect_jump: bool = False) -> Tuple[
     This runs on the instruction stream rather than on the emitted body on
     purpose: the lifter folds reads into registers and drops registers at merge
     points, so a body-only check reports "no memory access" for a function that
-    starts with `movsxd rax, dword ptr [rdx]`.
+    starts with movsxd rax, dword ptr [rdx].
 
     The second return value says whether the arguments must avoid zero: a
     hardware divide traps on a zero divisor, and INT64_MIN / -1 traps as well.
 
-    `allow_indirect_jump` is set for functions whose structured body contains a
+    allow_indirect_jump is set for functions whose structured body contains a
     switch. A jump-table dispatch is an indirect jump whose targets the switch
     recognizer has already proved to be inside the function; treating it like a
     tail call would exclude every switch from differential testing.
@@ -197,11 +197,11 @@ def screen(body: Sequence[Stmt], image: Image, fn=None) -> dict:
 
     * the instructions, because that is ground truth. A read the lifter folded
       into a register that later got dropped appears in no statement at all, so
-      a body-only screen would call `movsxd rax, [rdx]` "pure" and then crash
+      a body-only screen would call movsxd rax, [rdx] "pure" and then crash
       the process by handing it a made-up pointer;
     * the IR, which knows about ROM globals, division and helper calls.
 
-    Returns `{"reasons": [...], "avoid_zero": bool, "globals": {name: value}}`;
+    Returns {"reasons": [...], "avoid_zero": bool, "globals": {name: value}};
     an empty reason list means eligible.
     """
     reasons: Set[str] = set()
@@ -318,14 +318,14 @@ def _semantic_gap(fn) -> Optional[str]:
 
     Two gaps are properties of the machine code, not of the screen's list:
 
-    * `known_unmodeled`: the function reads the SSE control/status word
-      (`stmxcsr`) or the x87 control word (`fnstcw`). The lifter keeps both in a
+    * known_unmodeled: the function reads the SSE control/status word
+      (stmxcsr) or the x87 control word (fnstcw). The lifter keeps both in a
       local variable that starts at zero on purpose -- the model must not
       invent a value for live CPU state -- so the recovered code returns the
       status of the harness process, not the word the original read.
-    * `undefined_return`: no instruction in the function writes rax. A bare
-      `ret` returns whatever the caller left in the register; the lift's own
-      `return 0` is its placeholder for an untouched register, and the original
+    * undefined_return: no instruction in the function writes rax. A bare
+      ret returns whatever the caller left in the register; the lift's own
+      return 0 is its placeholder for an untouched register, and the original
       side hands back the harness's stale rax. Neither number is a result.
     """
     writes_rax = False
@@ -342,7 +342,7 @@ def _semantic_gap(fn) -> Optional[str]:
 def harness_source(items: Sequence[dict]) -> str:
     """Render the harness .c: prelude, the function's own code, one wrapper."""
     out = [
-        "/* differential harness -- built by `binrestore differ`, never read by a",
+        "/* differential harness -- built by binrestore differ, never read by a",
         "   human. Read-only globals are defined with the bytes the image holds,",
         "   everything else in the module is deliberately absent. */",
         "#if defined(_WIN32)",
@@ -396,7 +396,7 @@ def find_cc(explicit: str) -> str:
             return "%s -m ziglang cc" % sys.executable
     except Exception:
         pass
-    raise SystemExit("no C compiler found: install gcc/clang or `pip install ziglang`")
+    raise SystemExit("no C compiler found: install gcc/clang or pip install ziglang")
 
 
 def build_harness(items: Sequence[dict], workdir: str, cc: str) -> str:
@@ -561,7 +561,7 @@ def _kill_tree(pid: int) -> None:
 def _spawn(python: str, job: dict, timeout: float, src_root: str) -> dict:
     """Run one worker in a subprocess with a hard deadline and parse its reply.
 
-    Returns a structured row in every case. A timeout carries `phase`: "start"
+    Returns a structured row in every case. A timeout carries phase: "start"
     when the worker never reached its first line of work (so the budget is too
     small to say anything about the code) and "compute" when it did and then ran
     over. The caller has to be able to tell those apart, because the first is
@@ -633,7 +633,7 @@ def _classify_timeout(job: dict, workdir: str, timeout: float,
 
     A budget small enough that the worker never reached its first round says
     nothing at all: the interpreter and the two library loads are all that ran.
-    That case is reported as its own skip so a tight `--timeout` cannot be read
+    That case is reported as its own skip so a tight --timeout cannot be read
     as a hang.
     """
     if job.get("where") == "start":
@@ -664,8 +664,8 @@ def collect(d: Decompiler, limit: int, min_size: int,
             ) -> Tuple[List[dict], Dict[str, int]]:
     """Decompile and screen; returns the eligible functions and skip counts.
 
-    Pass a list as `details` to collect one row per rejected function, which is
-    what `differ --explain` prints.
+    Pass a list as details to collect one row per rejected function, which is
+    what differ --explain prints.
     """
     skipped: Dict[str, int] = {}
 
@@ -740,7 +740,7 @@ def collect(d: Decompiler, limit: int, min_size: int,
 
 
 def main(argv: Sequence[str]) -> int:
-    """Entry point of `binrestore differ`."""
+    """Entry point of binrestore differ."""
     ap = argparse.ArgumentParser(
         prog="binrestore differ",
         description="run recovered functions against the original exports")

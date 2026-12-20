@@ -2,7 +2,7 @@
 Limit checks.
 
 Two promises the tool now keeps. A cut-short PE is refused instead of being
-decompiled into confident nonsense, and `--timeout` actually stops the
+decompiled into confident nonsense, and --timeout actually stops the
 structurer rather than being consulted once every sixty-four blocks. Both used
 to pass silently, which is exactly why they are pinned here.
 """
@@ -52,7 +52,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

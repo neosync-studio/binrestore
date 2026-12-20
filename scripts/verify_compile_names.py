@@ -1,24 +1,24 @@
 """
-Names and declarations that have to survive `-Werror`.
+Names and declarations that have to survive -Werror.
 
 Compiling the emitted C for a glibc binary failed on seven files, in two
 classes:
 
-1. A function whose symbol name is also a GCC builtin -- `mempcpy`, `stpcpy`,
-   `stpncpy` -- because `uint64_t mempcpy()` is not a legal redeclaration and
-   gcc answers with `-Wbuiltin-declaration-mismatch`. `naming.c_ident` now
-   carries the set of names gcc reserves (`GCC_BUILTIN_NAMES`, measured, not
-   guessed) and prefixes them like `memcpy` always was.
-2. A function that calls `setjmp`. A local written after the call and read
-   after the matching `longjmp` is exactly what `-Wclobbered` reports, and the
-   honest answer is `volatile`: the value really can be reloaded from memory.
+1. A function whose symbol name is also a GCC builtin -- mempcpy, stpcpy,
+   stpncpy -- because uint64_t mempcpy() is not a legal redeclaration and
+   gcc answers with -Wbuiltin-declaration-mismatch. naming.c_ident now
+   carries the set of names gcc reserves (GCC_BUILTIN_NAMES, measured, not
+   guessed) and prefixes them like memcpy always was.
+2. A function that calls setjmp. A local written after the call and read
+   after the matching longjmp is exactly what -Wclobbered reports, and the
+   honest answer is volatile: the value really can be reloaded from memory.
    The emitter now applies it when the rendered body calls one of the
-   `returns_twice` functions.
+   returns_twice functions.
 
 The fixture defines the colliding symbols in inline assembly on purpose: a C
-compiler refuses to define `mempcpy` itself, and the point is to hand the
+compiler refuses to define mempcpy itself, and the point is to hand the
 lifter a symbol table entry with that name at its own address. Coff has no
-`.type` / `.size`, so the assembly body differs per object format while the
+.type / .size, so the assembly body differs per object format while the
 symbol names do not.
 """
 
@@ -33,7 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from binrestore.diffexec import find_cc
+from binrestore.loader import Image, Section
 from binrestore.naming import GCC_BUILTIN_NAMES, c_ident
+from binrestore.pipeline import Decompiler
 
 OUT = ROOT / "out" / "verify" / "names"
 FIXTURE_SRC = OUT / "names_fixture.c"
@@ -145,6 +147,21 @@ def main() -> int:
               c_ident(name))
     check("prefixing is idempotent", c_ident(c_ident("mempcpy")) == "x_mempcpy",
           c_ident(c_ident("mempcpy")))
+
+    data = Section(".rdata", 0x1000, 32, 0, 32, b"A" * 32)
+    image = Image(path="sym.exe", fmt="PE", bits=64, arch="x64",
+                  image_base=0, entry=0, sections=[data],
+                  symbols={0x1000: "??_7__non_rtti_object@@6B@"})
+    dec = object.__new__(Decompiler)
+    dec.image = image
+    dec._data_anchors = dec._build_data_anchors()
+    anchor_name = dec._data_anchors[0][2] if dec._data_anchors else ""
+    check("data anchor sanitizes a C++ symbol",
+          anchor_name == "___7__non_rtti_object__6B_", anchor_name)
+    aliases = dec.global_alias_map({0x1010: "g_1010"})
+    check("interior alias uses the sanitized data anchor",
+          aliases.get(0x1010) == ("___7__non_rtti_object__6B_", 0x10),
+          str(aliases.get(0x1010)))
 
     FIXTURE_SRC.write_text(FIXTURE_C)
     build_fixture()

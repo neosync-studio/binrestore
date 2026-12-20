@@ -5,7 +5,7 @@ Cleanup passes that run after structuring and before emission.
 
 Two problems show up in every recovered function:
 
-* a store whose value is never read again (`rcx = a1; rcx = 0;`), and
+* a store whose value is never read again (rcx = a1; rcx = 0;), and
 * casts wrapped around casts, because every 32-bit operation re-asserts its
   width.
 
@@ -275,9 +275,9 @@ def _prune_goto_list(body: List[Stmt], keep: Set[str], escaped: Set[str]) -> Lis
 
 
 def fix_unsigned_guards(body: List[Stmt]) -> int:
-    """Recover `x > k` from `t = x - k; if (t > 0)`.
+    """Recover x > k from t = x - k; if (t > 0).
 
-    `sub` updates the destination before the following `ja` is rendered, so a
+    sub updates the destination before the following ja is rendered, so a
     guard that tests the borrow can survive as a comparison against the
     wrapped difference. The subtraction and the comparison are adjacent at
     -O0; rewriting the comparison to the pre-subtraction value is exact for
@@ -728,7 +728,7 @@ def _atom_keys(atom: Optional[Expr]) -> Set[str]:
 
 
 def _drop_dependents(env: Dict[str, Expr], key: str) -> None:
-    """Forget mappings that read `key`, and the mapping for `key` itself."""
+    """Forget mappings that read key, and the mapping for key itself."""
     for name in [n for n, atom in env.items() if key in _atom_keys(atom)]:
         del env[name]
     env.pop(key, None)

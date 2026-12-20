@@ -1,11 +1,11 @@
 """
 binrestore.switches
 ===================
-Recover the dense `switch` dispatch.
+Recover the dense switch dispatch.
 
 MSVC and clang agree on the shape: one compare against the top case, an
 unsigned jump past the table, a load of a 32-bit offset, an add of the table
-base and an indirect jump. The table itself lives in `.rdata` and holds offsets
+base and an indirect jump. The table itself lives in .rdata and holds offsets
 relative to its own base, which is why the emitted code adds the base back
 before jumping -- a 64-bit absolute table would not need that.
 """
@@ -57,7 +57,7 @@ class JumpTable:
 
     @property
     def cases(self) -> int:
-        """Number of dispatch arms; same as `count`."""
+        """Number of dispatch arms; same as count."""
         return len(self.targets)
 
 
@@ -84,7 +84,7 @@ _SUBWORD = re.compile(r"^(r(?:[89]|1[0-5]))(d|w|b)$")
 
 
 def parent(reg: str) -> str:
-    """64-bit register a narrower name belongs to: `eax` -> `RAX`, `r8d` -> `R8`."""
+    """64-bit register a narrower name belongs to: eax -> RAX, r8d -> R8."""
     low = (reg or "").lower()
     if low in _ALIAS:
         return _ALIAS[low]
@@ -95,7 +95,7 @@ def parent(reg: str) -> str:
 
 
 def _writes(insn: Insn, reg: str) -> bool:
-    """Does this instruction write any part of the 64-bit register `reg`?"""
+    """Does this instruction write any part of the 64-bit register reg?"""
     if not insn.ops:
         return False
     first = insn.ops[0]
@@ -105,10 +105,10 @@ def _writes(insn: Insn, reg: str) -> bool:
 
 
 def _last_write(insns: List[Insn], addr: int, reg: str) -> Optional[Insn]:
-    """The last instruction before `addr` that writes `reg`.
+    """The last instruction before addr that writes reg.
 
     The list is in decode order, not address order, while a function is still
-    being discovered, so this scans everything before `addr` instead of
+    being discovered, so this scans everything before addr instead of
     stopping at the first instruction past it.
     """
     found = None
@@ -123,7 +123,7 @@ def _last_write(insns: List[Insn], addr: int, reg: str) -> Optional[Insn]:
 
 
 def _value_of(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
-    """Absolute address the register holds at `addr`, when a lea/mov put it there."""
+    """Absolute address the register holds at addr, when a lea/mov put it there."""
     depth = 0
     cur = addr
     while depth < 3:
@@ -149,21 +149,21 @@ def _value_of(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
 def _case_count(insns: List[Insn], addr: int, reg: str) -> Optional[int]:
     """Entries implied by the guard on the dispatch index.
 
-    Two guards bound a table index. `switch (x)` where `x` is a comparison
-    result compiles to `cmp idx, n` and a jump past the table for anything
-    above it. `switch (x & 7)` needs no compare at all -- the mask is already
-    the bound, so clang and gcc emit `and idx, 7` and index straight into an
+    Two guards bound a table index. switch (x) where x is a comparison
+    result compiles to cmp idx, n and a jump past the table for anything
+    above it. switch (x & 7) needs no compare at all -- the mask is already
+    the bound, so clang and gcc emit and idx, 7 and index straight into an
     eight-entry table. Only a mask of the form 2^k - 1 describes a dense table;
-    any other `and` leaves a sparse index whose table size cannot be read off
+    any other and leaves a sparse index whose table size cannot be read off
     the instruction, and guessing it would invent cases.
 
     Optimised code often copies the index through a temporary register or a
-    stack slot before the compare (`mov [rbp-0x10], rax; mov rcx, [rbp-0x10]`).
+    stack slot before the compare (mov [rbp-0x10], rax; mov rcx, [rbp-0x10]).
     The guard then names a different register than the table load, and gcc
-    compares a global or a frame slot directly (`cmp [rip+x], 4`). Follow
+    compares a global or a frame slot directly (cmp [rip+x], 4). Follow
     register, frame-slot and global copies inside the same linear window, but
     do not cross a branch; this is deliberately weaker than a general
-    data-flow pass. `MAX_CASES` bounds how many entries one guard may claim:
+    data-flow pass. MAX_CASES bounds how many entries one guard may claim:
     a misread compare must not make the reader fetch megabytes of image data.
     """
     window = sorted((i for i in insns if i.addr < addr), key=lambda i: i.addr)[-64:]
@@ -261,7 +261,7 @@ def _value_groups(insns: List[Insn]) -> Dict[str, str]:
 
 def _entries(image: Image, read_at: int, count: int, width: int,
              base: int) -> Optional[List[int]]:
-    """Read `count` table entries at `read_at`, each an offset from `base`."""
+    """Read count table entries at read_at, each an offset from base."""
     raw = image.read(read_at, count * width)
     if raw is None or len(raw) < count * width:
         return None
@@ -296,7 +296,7 @@ def _readonly_table(image: Image, table_at: int) -> bool:
 def bare_mnem(mnem: str) -> str:
     """Mnemonic without the legacy prefixes Capstone folds into it.
 
-    A CET-enabled binary spells an indirect jump `notrack jmp`, and a `lock`
+    A CET-enabled binary spells an indirect jump notrack jmp, and a lock
     prefix reaches the mnemonic the same way. Every dispatch check wants the
     instruction itself, not the prefix.
     """
@@ -305,7 +305,7 @@ def bare_mnem(mnem: str) -> str:
 
 
 def resolve(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
-    """Recover the jump table behind an indirect `jmp`, or None when it is not one."""
+    """Recover the jump table behind an indirect jmp, or None when it is not one."""
     if bare_mnem(jmp.mnem) not in ("jmp", "ljmp") or not jmp.ops:
         return None
     op = jmp.ops[0]
@@ -318,7 +318,7 @@ def resolve(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
 
 
 def _load_write(insns: List[Insn], addr: int, reg: str) -> Optional[Insn]:
-    """The instruction that produced `reg` at `addr`, looking through widening."""
+    """The instruction that produced reg at addr, looking through widening."""
     insn = _last_write(insns, addr, reg)
     if insn is None:
         return None
@@ -332,10 +332,10 @@ def _load_write(insns: List[Insn], addr: int, reg: str) -> Optional[Insn]:
 
 def _scaled_index(insns: List[Insn], addr: int,
                   reg: str) -> Optional[Tuple[str, int, int]]:
-    """Recover `reg = index * scale` from the instruction that defined it.
+    """Recover reg = index * scale from the instruction that defined it.
 
-    gcc indexes a table by first scaling the case value with a bare `lea`
-    (`lea rdx, [rax*4]`) or a shift, then adding the table base inside the
+    gcc indexes a table by first scaling the case value with a bare lea
+    (lea rdx, [rax*4]) or a shift, then adding the table base inside the
     load. Returns the unscaled register, the scale and the defining address.
     """
     insn = _last_write(insns, addr, reg)
@@ -357,7 +357,7 @@ def _scaled_index(insns: List[Insn], addr: int,
 
 def _resolve_relative(insns: List[Insn], jmp: Insn, reg: str,
                       image: Image) -> Optional[JumpTable]:
-    """`mov t, [base + idx*w + disp]; add base, t; jmp base` -- offsets, not addresses."""
+    """mov t, [base + idx*w + disp]; add base, t; jmp base -- offsets, not addresses."""
     add = _last_write(insns, jmp.addr, reg)
     if add is None or (add.mnem or "").lower() != "add" or len(add.ops) < 2:
         return None
@@ -415,7 +415,7 @@ def _resolve_relative(insns: List[Insn], jmp: Insn, reg: str,
 
 
 def _resolve_absolute(insns: List[Insn], jmp: Insn, image: Image) -> Optional[JumpTable]:
-    """`jmp [base + idx*8]` -- the table holds absolute addresses."""
+    """jmp [base + idx*8] -- the table holds absolute addresses."""
     mem = jmp.ops[0].mem
     if mem is None or not mem.index or mem.scale not in (4, 8):
         return None

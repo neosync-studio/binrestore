@@ -1,7 +1,7 @@
 """
 Timeout coverage for function discovery.
 
-`--timeout` used to start its clock inside the lifter, so a scan of a huge text
+--timeout used to start its clock inside the lifter, so a scan of a huge text
 section could run for ten seconds before the budget was consulted once. The
 clock now starts at analyze() and a scan that overruns stops the run with
 'error: timeout exceeded during function discovery'. The per-function budget
@@ -57,7 +57,7 @@ def build() -> None:
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
-    """Run `python -m binrestore` with the source tree on the path."""
+    """Run python -m binrestore with the source tree on the path."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     env["PYTHONIOENCODING"] = "utf-8"

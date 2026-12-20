@@ -30,7 +30,7 @@
       "file": "sub_52f33.c",
       "binary": "libc.so.6",
       "diagnostic": "type-limits",
-      "reason": "A comparison of an unsigned value against zero, produced by an original `test`/`jns` pair. Warning-only; the emitted condition matches the flags the original inspects.",
+      "reason": "A comparison of an unsigned value against zero, produced by an original test/jns pair. Warning-only; the emitted condition matches the flags the original inspects.",
       "issue": 8
     }
   ]
