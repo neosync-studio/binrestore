@@ -78,19 +78,27 @@ Pro Preview release. Research code, not a stable product.
 
 ### Verification
 - `selftest`: 38 passed / 0 failed. `scripts/smoke.py`: ALL OK (10/10).
-- All 43 `scripts/verify_*.py` scripts exited 0 in the release-gate run; logs
-  are under `out/verify/release_gate/`. After the final indirect-global-call
-  alias fix, the affected scripts (`verify_global_pointers`,
-  `verify_emit_safety`, `verify_globals_materialize`, `verify_lang`,
-  `verify_div_neg`) and `selftest` were rerun and passed. Key totals:
+- All 43 `scripts/verify_*.py` scripts exited 0 in the final-tree run; logs
+  are under `out/verify/final_clean/`. Key totals:
   `verify_global_pointers` 29/0,
   `verify_elf_global_pointers` 6/0, `verify_merge_mem` 11/0, `verify_div_neg`
   10/0, `verify_opt_copy` 30/0, `verify_stack` 48/48,
   `verify_expected_failures` 15/0, `verify_x87_long_double` 49/0 (Windows path
   is compile-only; runtime comparison is skipped there).
-- Windows compile gate with `-Wall -Wextra -Werror -n 300`: `notepad.exe`,
-  `msvcrt.dll`, `kernel32.dll` and `advapi32.dll` each reported 301 files, 0
-  failed, 0 expected.
+- Windows compile gate with `-Wall -Wextra -Werror -n 300` was rerun on the
+  final tagged tree `f400fc5`: `notepad.exe`, `msvcrt.dll`, `kernel32.dll` and
+  `advapi32.dll` each reported 301 files, 0 failed, 0 expected. Logs are under
+  `out/verify/release_0.5.3.3/`.
+
+### Packaging
+- Release artifacts built from commit `f400fc5` (tag `v0.5.3.3`):
+  `binrestore-0.5.3.3-py3-none-any.whl` (182767 bytes, SHA256
+  `2bce3e354a5d96edec340c9faef66b3d2031a4f312083d66c1d59bb4fad4b95e`) and
+  `binrestore-0.5.3.3.tar.gz` (451691 bytes, SHA256
+  `18bef70f85d9e4b4d2e59c02c03aadb3501090ddd95ac5505bb5db4446c0daef`).
+- Published as GitHub pre-release `binrestore 0.5.3.3 Pro Preview` with both
+  assets. Full verification details and log hashes are in
+  `docs/release-0.5.3.3.md`.
 
 ## [0.5.3.2] - 2026-12-17
 

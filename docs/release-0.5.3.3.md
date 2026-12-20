@@ -52,41 +52,51 @@ Regression coverage
 
 Verification
 
-Windows source tree, zig cc. Logs live under out/verify/release_gate/.
-The 43 scripts/verify_*.py scripts all exited 0 in the release-gate run.
-After the final one-line _call_target global-alias fix, the affected scripts
-(verify_global_pointers, verify_emit_safety, verify_globals_materialize,
-verify_lang and verify_div_neg) and selftest were rerun and passed, and all
-four compile gates were rerun on the final tree. After the prose cleanup and
-data-anchor sanitization, the full 43-script suite was rerun on the final tree
-(all exited 0; logs in out/verify/final_clean/), and compile gates on
-notepad.exe and msvcrt.dll with -n 100 each reported 101 files, 0 failed, 0
-expected. scripts/smoke.py reported ALL OK (10/10); binrestore selftest
-reported 38 passed / 0 failed. Key totals:
-verify_stack 48/48, verify_expected_failures 15/0, verify_x87_long_double 49/0
-(Windows path is compile-only; runtime comparison is skipped there),
-verify_global_pointers 29/0, verify_elf_global_pointers 6/0,
-verify_merge_mem 11/0 and verify_div_neg 10/0.
+Windows source tree, zig cc. The 43 scripts/verify_*.py scripts all exited 0
+in the final-tree run; logs live under out/verify/final_clean/ (summary.txt
+1052 bytes, SHA256
+C6DDD3C93414E1AC2287F4D0CD7DA1D5C84500CB1EA43B7A363684E1E126381D).
+selftest reported 38 passed / 0 failed (log
+out/verify/release_0.5.3.3/selftest.log, 7765 bytes, SHA256
+65E352C203183A03EAF43F2D5DCB91665749824A87D687C77332E2ACF3315493), and
+scripts/smoke.py reported ALL OK (10/10) (log
+out/verify/release_0.5.3.3/smoke.log, 737 bytes, SHA256
+9877484F2B8AF028F75EB3286F37D44F76DE61D3551FDE5323354ECA4EEBEEBD).
+Key totals: verify_stack 48/48, verify_expected_failures 15/0,
+verify_x87_long_double 49/0 (Windows path is compile-only; runtime comparison
+is skipped there), verify_global_pointers 29/0, verify_elf_global_pointers
+6/0, verify_merge_mem 11/0 and verify_div_neg 10/0.
 
-Windows compile gate with -Wall -Wextra -Werror -n 300 reported 301 files,
-0 failed, 0 expected for each of notepad.exe, msvcrt.dll, kernel32.dll and
-advapi32.dll. The earlier 31 notepad.exe failures caused by indirect global
-calls bypassing the alias map were fixed before this run.
+Windows compile gate with -Wall -Wextra -Werror -n 300 was rerun on the
+final tagged tree f400fc5 and reported 301 files, 0 failed, 0 expected for
+each of notepad.exe, msvcrt.dll, kernel32.dll and advapi32.dll. Logs live
+under out/verify/release_0.5.3.3/.
 
-Log hashes (SHA256):
-44A013E080D125BE526DCD16F53867904D470C32A13EAE45E348C1F5EBBB3F53  selftest.log
-456448D2F55823532CED181F990ED2AAFE07D026D98082CF2633D4001DEEF107  smoke.log
-88EAA50145D7F5BE30DECD828E0E33D4DF0D917CCF14B210FC54415E56C385CB  compile_gate_notepad.log
-93D98A8538DDA8D77A8E75BCB7D3FF62417A115EF6F6EBF43195E5BFE446FDFA  compile_gate_msvcrt.log
-D4B4887DD275EDB989400EAD47436EDBC2899A77CE8B209BB0522B64AFE9AD79  compile_gate_kernel32.log
-7F7C774A51EACE347D585849A31E0DFD7541FEC292779CB29215A70A9FC0B2F6  compile_gate_advapi32.log
+Final-tree log hashes (SHA256):
+65E352C203183A03EAF43F2D5DCB91665749824A87D687C77332E2ACF3315493  selftest.log
+9877484F2B8AF028F75EB3286F37D44F76DE61D3551FDE5323354ECA4EEBEEBD  smoke.log
+37C18714844752427494C9193483817A2D2026D017786F89E1B14812B84892CC  compile_gate_notepad.log
+2A0818A71CDACFF583E57E711BC9C1425C06FBE834AB5DC2428724D2FBBBB0E2  compile_gate_msvcrt.log
+708A6D2CC48FD315CBFF21A14909CEA0882506426E3479D8E8D95ADED3F7EAC2  compile_gate_kernel32.log
+22E1C6F0663540FF7A2750FD177180450A111BB53048ECA7E430D25062E4958B  compile_gate_advapi32.log
 
-Release status
+Release artifacts
 
-Version bumped to 0.5.3.3 in pyproject.toml and src/binrestore/__init__.py;
-README.md and README.zh-CN.md updated to match the current x87 status and new
-files. This is a local release-prep commit only: no push, no tag, no GitHub
-release and no wheel/sdist artifacts have been created yet.
+- binrestore-0.5.3.3-py3-none-any.whl, 182767 bytes, SHA256
+  2BCE3E354A5D96EDEC340C9FAEF66B3D2031A4F312083D66C1D59BB4FAD4B95E;
+  installed into an isolated target directory, reports binrestore 0.5.3.3,
+  28 wheel files with no docs or verify scripts, METADATA Version 0.5.3.3, and
+  selftest 38 passed / 0 failed. Contains the sanitized data-anchor fix.
+- binrestore-0.5.3.3.tar.gz, 451691 bytes, SHA256
+  18BEF70F85D9E4B4D2E59C02C03AADB3501090DDD95AC5505BB5DB4446C0DAEF;
+  132 entries, includes the final source, docs and verify scripts, and the
+  sanitized data-anchor fix.
+
+Both artifacts were built from source commit f400fc5, the commit tagged
+v0.5.3.3. The release is published as a GitHub pre-release named
+binrestore 0.5.3.3 Pro Preview with these two assets. This artifact and
+verification addendum was appended afterward on main and does not change the
+tagged code; the sdist carries the earlier copy of this document.
 
 Known limits
 
