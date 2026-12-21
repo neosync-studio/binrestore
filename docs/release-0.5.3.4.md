@@ -102,8 +102,27 @@ cross-platform fixture portability.
 
 Release status
 
-Version bumped to 0.5.3.4 in pyproject.toml and src/binrestore/__init__.py;
+Version was bumped to 0.5.3.4 in pyproject.toml and src/binrestore/__init__.py;
 README status lines, CHANGELOG and exit-code documentation were updated.
+Source commit 2379949 is tagged v0.5.3.4.
+
+Release artifacts
+
+- binrestore-0.5.3.4-py3-none-any.whl, 201951 bytes, SHA256
+  EC9D9C000DF3ED60B5F65273AA7BE33B9D35C1F09020C4AFE5E621E05EE431C1;
+  installed into an isolated target directory, reports binrestore 0.5.3.4,
+  contains progress.py, METADATA Version 0.5.3.4, and selftest reports
+  38 passed / 0 failed.
+- binrestore-0.5.3.4.tar.gz, 492280 bytes, SHA256
+  DABA8FC1CED473C339478FB64BD2BCB144E73B016D6A135FB8A088AB5111D291;
+  140 entries, includes the final source, docs, verify scripts including
+  verify_progress_watchdog.py, and no out, dist, build or __pycache__ files.
+
+Both artifacts were built from source commit 2379949, the commit tagged
+v0.5.3.4. The release is published as a GitHub pre-release named binrestore
+0.5.3.4 Pro Preview with these two assets. This artifact and verification
+addendum was appended afterward on main and does not change the tagged code;
+the sdist carries the earlier copy of this document.
 
 Known limits
 
