@@ -43,7 +43,7 @@ def build() -> None:
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O0", "-shared", "-fwrapv", "-fno-sanitize=all",
+    cmd += ["-O0", "-fPIC", "-shared", "-fwrapv", "-fno-sanitize=all",
             "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
@@ -123,10 +123,14 @@ def main() -> int:
     checks.append(("const_chain needs no locals",
                    "uint32_t v1" not in text["const_chain"][1]))
     checks.append(("const_chain folds the literal",
-                   "5 + (uint64_t)(uint32_t)a1" in text["const_chain"][1]))
+                   "v2" not in text["const_chain"][1]
+                   and ("5 + (uint64_t)(uint32_t)a1" in text["const_chain"][1]
+                        or "(uint64_t)(uint32_t)a1 + 5" in text["const_chain"][1])))
     checks.append(("twice_use folds both uses",
-                   "7 * (uint64_t)(uint32_t)a1" in text["twice_use"][1]
-                   and "+ 7)" in text["twice_use"][1]))
+                   "v2" not in text["twice_use"][1]
+                   and ("7 * (uint64_t)(uint32_t)a1" in text["twice_use"][1]
+                        and "+ 7)" in text["twice_use"][1]
+                        or "* 7)" in text["twice_use"][1])))
 
     checks.append(("keep_branch identical",
                    text["keep_branch"][0] == text["keep_branch"][1]))

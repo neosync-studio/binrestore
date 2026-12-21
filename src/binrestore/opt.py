@@ -42,7 +42,7 @@ def _reads(e: Optional[object]) -> Set[str]:
     return keys
 
 
-def _escaped_keys(stmts: List[Stmt]) -> Set[str]:
+def _escaped_keys(stmts: List[Stmt], frame_mode: bool = False) -> Set[str]:
     """Locals whose address is taken anywhere in the function."""
     keys: Set[str] = set()
 
@@ -53,6 +53,8 @@ def _escaped_keys(stmts: List[Stmt]) -> Set[str]:
                 for inner in walk_expr(node.target):
                     if isinstance(inner, Var):
                         keys.add(inner.key)
+            elif frame_mode and isinstance(node, Var) and node.key.startswith("stk:"):
+                keys.add(node.key)
 
     def scan(body: List[Stmt]) -> None:
         """Walk statements for address-taking expressions."""
@@ -334,10 +336,10 @@ def fix_unsigned_guards(body: List[Stmt]) -> int:
     return changed
 
 
-def prune_dead_stores(body: List[Stmt]) -> int:
+def prune_dead_stores(body: List[Stmt], frame_mode: bool = False) -> int:
     """Drop assignments no later statement can observe; return how many went."""
     before = _count(body)
-    escaped = _escaped_keys(body)
+    escaped = _escaped_keys(body, frame_mode=frame_mode)
     if _goto_labels(body):
         body[:] = _prune_goto_list(body, _all_reads(body), escaped)
         return before - _count(body)

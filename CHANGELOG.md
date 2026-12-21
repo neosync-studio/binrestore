@@ -5,6 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3.4] - 2026-12-22
+
+Pro Preview release. Research code, not a stable product.
+
+### Added
+- `dec --stall-timeout SECONDS` (default 120, `0` disables) is an in-process
+  progress watchdog fed by discovery, lifting, structuring, naming and emit.
+  When no heartbeat arrives for the whole budget it prints
+  `[STALL] no progress for ... during <phase>; stopping immediately`, writes
+  optional JSON diagnostics via `--stall-report PATH`, and exits 124.
+  `scripts/verify_progress_watchdog.py` covers the direct API and a real CLI
+  stall with 19 checks.
+- `scripts/watchdog.py --stall-timeout SECONDS` stops immediately when the
+  child has produced no output for that long, without waiting for the next
+  `--interval` heartbeat. It prints `[WATCHDOG] stalled: ... stopping
+  immediately`, kills the process tree, writes `reason: stalled_no_output`
+  and `stopped: true` in the report, and exits 124. `scripts/verify_watchdog.py`
+  now has 26 checks covering this path.
+- New differential regressions: `scripts/verify_adv_regressions.py`,
+  `scripts/verify_div128.py`, `scripts/verify_loop_structuring.py`,
+  `scripts/verify_shift_widths.py` and
+  `scripts/verify_elf_edge_semantics.py` (five fixtures at `-O0`, `-O1` and
+  `-O2`). Existing verify fixtures gained Linux ELF-compatible exports,
+  compiler flags and assembly directives so the same scripts run on both
+  platforms.
+
+### Fixed
+- ELF PIC global load-modify-store now snapshots the pointer-base load before
+  the store instead of re-reading the updated slot; the `bump_g` fixture
+  returns 100 rather than 101 and `verify_globals_materialize.py` passes on
+  Linux.
+- 128-bit division helpers now forward all four argument registers to
+  `__udivti3` and return the combined RAX/RDX pair; `d_div128` no longer emits
+  `return __udivti3();` with missing arguments.
+- x87 `fld1`/`fldz` keep the floating-point conversion when simplifying a
+  constant `Cast`; the old fold emitted the integer bit pattern into the
+  long-double slot and made `x87_loop` return 0.
+- Call results are materialised when RAX is reused or not consumed
+  immediately, preventing duplicate `strlen` calls and late `memcmp` argument
+  evaluation at `-O2`.
+- Scalar XMM register copies preserve their 32/64-bit width, so float return
+  copies no longer widen to 128 bits and disappear.
+- Stack frame recovery fixes: `br_frame` no longer collides with a local array
+  name, `rsp_rel` carries across blocks for red-zone slots, and `rbp = rsp`
+  after `sub rsp,N` gets a frame large enough for the actual local layout.
+- Floating-point comparisons keep unordered/NaN semantics through
+  simplification and boolean negation.
+- Adversarial lifting and emitter fixes covered by the new regressions:
+  32-bit compare/setcc/cmov predicates ignore high argument bits; narrow
+  partial-register stores evaluate old expressions once; recursive snapshots
+  keep other registers' deferred values; indexed local arrays use a real
+  frame; extra callee-saved pushes shift stack argument offsets; loop
+  structuring, signed division and narrow shift widths keep their operand
+  widths.
+
+### Changed
+- `scripts/verify_differ_timeout.py` raises the tight worker budget from
+  0.2s to 0.5s so Python/compiler startup jitter on a busy host no longer
+  turns a legitimate skip into a one-sided timeout mismatch.
+
+### Verification
+- Linux x86-64 (Ubuntu, GCC 11.4.0, Python 3.12.11): all 49
+  `scripts/verify_*.py` scripts exited 0 and `selftest` reported 38 passed /
+  0 failed; `scripts/smoke.py` reported ALL OK (10/10). Logs are under
+  `out/verify/release_0.5.3.4/`.
+- Adversarial probe corpora: two sets of 23 fixtures each at `-O0`, `-O1` and
+  `-O2` (138 runs) all matched their original libraries.
+
 ## [0.5.3.3] - 2026-12-20
 
 Pro Preview release. Research code, not a stable product.

@@ -1,6 +1,6 @@
 # binrestore
 
-> 状态：专业预览版 v0.5.3.3（Pro Preview）。这是研究代码，不是成品。
+> 状态：专业预览版 v0.5.3.4（Pro Preview）。这是研究代码，不是成品。
 
 五条免责，按会坑到你的程度排序：
 
@@ -478,6 +478,19 @@ python scripts/watchdog.py --no-popup --report out/watch.json -- python -m binre
 Linux 有 `notify-send` 或 `zenity` 时用它们。`scripts/verify_watchdog.py` 覆盖持续有输出、
 完全静默、先输出后静默和提前退出四类子进程。
 
+`--stall-timeout 秒数` 增加独立于心跳间隔的立即静默停机：每秒轮询几十次，只要子进程
+连续这么久没有任何输出，就立刻打印 `[WATCHDOG] stalled: ... stopping immediately`，
+杀掉整棵进程树，在报告里写入
+`{"status": "timeout", "reason": "stalled_no_output", "stopped": true}`，并以 124 退出。
+它不会等到下一个 `--interval` 心跳点才检查。
+
+`dec` 自身还有进程内进度看门狗：`--stall-timeout 秒数`（默认 120，`0` 关闭）由函数发现、
+提升、结构化、命名和输出各阶段持续喂心跳；整段时间没有任何进展时，后台监控线程立即打印
+`[STALL] no progress for ... during <phase>; stopping immediately`，可用
+`--stall-report PATH` 写出诊断 JSON，并以 124 退出。即使程序卡死在没有任何 stdout 的阶段，
+也能立即停止并说明卡在哪里。`scripts/verify_progress_watchdog.py` 同时验证直接 API 和
+真实 CLI 卡死。
+
 ## 退出码
 
 `binrestore` 成功返回 `0`；运行失败返回 `1`（截断镜像未加 `--ignore-truncated`、
@@ -485,7 +498,8 @@ Linux 有 `notify-send` 或 `zenity` 时用它们。`scripts/verify_watchdog.py`
 `differ` 不一致）；用法、路径或格式错误返回 `2`（参数错误、不支持的格式、文件不存在、
 `--llm` 未授权或缺 key）；镜像头损坏或 `--llm` 增强失败返回 `3`；`--strict` 遇到
 未建模指令返回 `4`；`--strict-code-map` 有发现返回 `6`；Ctrl-C 返回 `130`。
-`differ` 在表格和 JSON 里给每个函数标 `ok` / `skip` / `timeout` / `error` / `crash`。
+`dec --stall-timeout` 检测到没有进展时返回 `124`；`differ` 在表格和 JSON 里给每个函数标
+`ok` / `skip` / `timeout` / `error` / `crash`。
 `scripts/watchdog.py` 正常时透传子进程退出码，整整一个间隔没有输出返回 `124`。
 
 完整表格（含 `differ` 状态和验证脚本约定）见
@@ -586,6 +600,7 @@ binrestore/
 │   ├── emit.py            冻结的 IR → C 打印器
 │   ├── lang.py            BaseEmitter + C / Rust / Python 适配器
 │   ├── pipeline.py        串联
+│   ├── progress.py        协作式进度看门狗与 [STALL] 停机报告
 │   ├── cli.py             命令行
 │   └── selftest.py        内置回归样本
 ├── docs/                  原理、退出码与参考文档（中英双语）
@@ -597,7 +612,8 @@ binrestore/
 ├── scripts/build_corpus.py 编译 scripts/diff_corpus.c 供 differ 用
 ├── scripts/compile_gate.py 全量反编译 + 编译，统计失败
 ├── scripts/watchdog.py    每隔一段时间检查长命令；静默即视为卡住
-├── scripts/verify_watchdog.py 测试心跳、卡死强杀和报告输出
+├── scripts/verify_watchdog.py 测试心跳、立即静默停机、强杀与报告输出
+├── scripts/verify_progress_watchdog.py 测试 dec --stall-timeout 与 [STALL] 报告
 ├── scripts/verify_recovery.py 编译 samples/verify，反编译并比对两侧
 ├── scripts/verify_abi.py 同一份探针编成 ELF 和 PE，核对两侧签名
 ├── scripts/verify_stack.py 核对 Win64/SysV 在 -O0/-O2 下的栈槽、宽度、

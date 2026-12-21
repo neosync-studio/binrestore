@@ -36,7 +36,7 @@ def build(source: Path, target: Path) -> None:
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O0", "-shared", "-o", str(target), str(source)]
+    cmd += ["-O0", "-fPIC", "-shared", "-o", str(target), str(source)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")
@@ -80,7 +80,8 @@ def main() -> int:
         ("single block offset", "switch (" in offset_single
          and "case 0x9:" in offset_single and offset_single.count("goto loc_") == 1),
         ("single block call", "switch (" in call_single
-         and "sub_" in call_single and call_single.count("goto loc_") == 1),
+         and ("sub_" in call_single or "switch_call_sink(" in call_single)
+         and call_single.count("goto loc_") == 1),
     ]
     failures = 0
     for label, ok in checks:

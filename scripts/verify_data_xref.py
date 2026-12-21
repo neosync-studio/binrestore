@@ -31,7 +31,7 @@ def build() -> None:
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O0", "-shared", "-o", str(TARGET), str(SOURCE)]
+    cmd += ["-O0", "-fPIC", "-shared", "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")

@@ -1,6 +1,12 @@
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
+
 int switch_sink;
 
-__declspec(dllexport) void single_block_pick(int x) {
+BR_EXPORT void single_block_pick(int x) {
     switch (x) {
     case 0: switch_sink = 11; break;
     case 1: switch_sink = 22; break;
@@ -18,7 +24,7 @@ __declspec(dllexport) void single_block_pick(int x) {
 
 int switch_offset_sink;
 
-__declspec(dllexport) void offset_single_block_pick(int x) {
+BR_EXPORT void offset_single_block_pick(int x) {
     switch (x) {
     case 5: switch_offset_sink = 11; break;
     case 6: switch_offset_sink = 22; break;
@@ -36,7 +42,7 @@ __declspec(dllexport) void offset_single_block_pick(int x) {
 
 static int switch_call_sink(int x) { return x + 1; }
 
-__declspec(dllexport) void call_single_block_pick(int x) {
+BR_EXPORT void call_single_block_pick(int x) {
     switch (x) {
     case 0: switch_call_sink(11); break;
     case 1: switch_call_sink(22); break;

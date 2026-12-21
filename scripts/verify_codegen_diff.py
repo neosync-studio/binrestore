@@ -174,12 +174,67 @@ double dfold(double a, double b) {
 uint64_t dtoi(double a) {
     return (uint64_t)((int64_t)a + (int64_t)(a * 2.0));
 }
+
+uint64_t signed_div_var(uint64_t a, uint64_t b) {
+    int64_t x = (int64_t)a, y = (int64_t)b;
+    if (y == 0) return (uint64_t)x;
+    if (x == (int64_t)0x8000000000000000ULL && y == -1) return (uint64_t)x;
+    int64_t q = x / y;
+    int64_t r = x % y;
+    return (uint64_t)((x ^ y) < 0 ? q - r : q + r);
+}
+
+uint64_t lea_first(uint64_t a, uint64_t b) {
+    uint64_t x = a * 5 + 3;
+    return x + b * 3 + (a << 2);
+}
+
+uint64_t nested_loop_masks(uint64_t a, uint64_t b) {
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < (a & 15); i++) {
+        if (i == 3) continue;
+        for (uint64_t j = 0; j < (b & 7); j++) {
+            if (j == 5) break;
+            total += i * j + 1;
+        }
+        if (total > 200) break;
+    }
+    return total;
+}
+
+uint64_t do_multi_exit(uint64_t a, uint64_t b) {
+    uint64_t x = a | 1, n = 0;
+    do {
+        if ((x & 3) == 1) x = (x >> 1) + 1;
+        else x = (x ^ b) >> 1;
+        n++;
+        if (x == 2 && n < 5) continue;
+        if (n > 20) break;
+        n += 1;
+    } while (x > 3 && x != 7);
+    return x + n * 3;
+}
+
+uint64_t multi_exit_loop(uint64_t a, uint64_t b) {
+    uint64_t x = a, n = 0;
+    while (n < 40) {
+        n++;
+        if (x < b) break;
+        if (x == (b ^ 5)) return x + n;
+        x = (x >> 1) ^ (b & 7);
+        if ((x & 1) && n > 5) continue;
+        x += 3;
+    }
+    return x ^ (n * 7);
+}
 """
 
 INT_FUNCS = ("mix_signed", "udiv_pow", "narrow8", "narrow16", "narrow32",
              "cmp_uns", "cmp_sgn", "add_ovf", "bits_scan", "bswap_rot",
              "cmov_chain", "loop32", "switch_dense", "bit_test", "mul_128",
-             "shift_var", "abs_signed", "widening", "ro64_load")
+             "shift_var", "abs_signed", "widening", "ro64_load",
+             "signed_div_var", "lea_first", "nested_loop_masks",
+             "do_multi_exit", "multi_exit_loop")
 
 DOUBLE_FUNCS = ("dfold", "dtoi")
 

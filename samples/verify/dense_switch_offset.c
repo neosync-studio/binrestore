@@ -1,4 +1,10 @@
-__declspec(dllexport) int offset_pick(int x) {
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
+
+BR_EXPORT int offset_pick(int x) {
     switch (x) {
     case 10: return 11 + x;
     case 11: return 22 * x;

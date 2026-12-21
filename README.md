@@ -1,6 +1,6 @@
 # binrestore
 
-> Status: Pro preview build v0.5.3.3. Research code, not a product.
+> Status: Pro preview build v0.5.3.4. Research code, not a product.
 
 Five disclaimers, ordered by how badly they can hurt you:
 
@@ -715,6 +715,23 @@ Windows the popup is a message box; Linux uses `notify-send` or `zenity` when
 installed. `scripts/verify_watchdog.py` covers chatty, silent,
 output-then-silent and early-exit children.
 
+`--stall-timeout SECONDS` adds an immediate silence limit independent of the
+heartbeat interval. The watchdog polls every few hundredths of a second and,
+as soon as the child has produced no output for that long, prints
+`[WATCHDOG] stalled: ... stopping immediately`, kills the process tree, writes
+`{"status": "timeout", "reason": "stalled_no_output", "stopped": true}` to the
+report, and exits 124. Unlike `--interval`, it does not wait for the next
+heartbeat tick.
+
+`dec` also has an in-process progress watchdog. `--stall-timeout SECONDS`
+(default 120, `0` disables) is fed by discovery, lifting, structuring, naming
+and emit; if none of those makes progress for the whole budget, a background
+monitor prints `[STALL] no progress for ... during <phase>; stopping
+immediately`, optionally writes diagnostics to `--stall-report PATH`, and
+exits 124. This catches a stage that spins without printing anything, even
+when stdout is silent. `scripts/verify_progress_watchdog.py` checks the direct
+API and a real CLI stall.
+
 ## Exit codes
 
 `binrestore` returns `0` on success, `1` when an operation fails (truncated image
@@ -723,7 +740,8 @@ timeout, `MemoryError`, `selftest` failure, `differ` mismatch), `2` for usage,
 path or format errors (bad arguments, unsupported format, missing file, `--llm`
 without permission or key), `3` for a damaged image header or a failed `--llm`
 pass, `4` when `--strict` meets an unmodeled instruction, `6` when
-`--strict-code-map` finds anything, and `130` on Ctrl-C. `differ` reports
+`--strict-code-map` finds anything, `124` when `dec --stall-timeout` detects a
+run with no progress, and `130` on Ctrl-C. `differ` reports
 per-function `ok` / `skip` / `timeout` / `error` / `crash` statuses in its table
 and JSON output. `scripts/watchdog.py` passes the child's exit code through and
 returns `124` when a whole interval produced no output.
@@ -849,6 +867,7 @@ binrestore/
 │   ├── emit.py            frozen IR -> C printer
 │   ├── lang.py            BaseEmitter + C / Rust / Python adapters
 │   ├── pipeline.py        wiring
+│   ├── progress.py        cooperative progress watchdog and [STALL] stop
 │   ├── cli.py             command line
 │   └── selftest.py        built-in regression samples
 ├── docs/                  architecture, exit codes and reference notes (EN + ZH)
@@ -860,7 +879,8 @@ binrestore/
 ├── scripts/build_corpus.py  compile scripts/diff_corpus.c for `differ`
 ├── scripts/compile_gate.py  decompile + compile every function, report failures
 ├── scripts/watchdog.py    check a long command every interval; quiet means stuck
-├── scripts/verify_watchdog.py  test heartbeat, stuck kill and report output
+├── scripts/verify_watchdog.py  test heartbeat, immediate stall kill and report
+├── scripts/verify_progress_watchdog.py  test dec --stall-timeout and [STALL] report
 ├── scripts/verify_recovery.py  compile samples/verify, decompile, compare both sides
 ├── scripts/verify_abi.py  build one probe as ELF and PE, check both signatures
 ├── scripts/verify_stack.py  check Win64/SysV stack slots at -O0 and -O2,

@@ -28,20 +28,25 @@ SOURCE = OUT / "emit_safety.c"
 
 SOURCE_TEXT = """#include <stdint.h>
 #include <immintrin.h>
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
 
-__declspec(dllexport) int bits_or(float a, float b)
+BR_EXPORT int bits_or(float a, float b)
 {
     __m128 x = _mm_set_ss(a);
     __m128 y = _mm_set_ss(b);
     return _mm_cvtsi128_si32(_mm_castps_si128(_mm_or_ps(x, y)));
 }
 
-__declspec(dllexport) int div_zero(int x)
+BR_EXPORT int div_zero(int x)
 {
     return x / 0;
 }
 
-__declspec(dllexport) uint64_t frame_addr(void)
+BR_EXPORT uint64_t frame_addr(void)
 {
     volatile int local = 0;
     return (uint64_t)(uintptr_t)&local;
@@ -62,7 +67,8 @@ def build() -> None:
     """Compile the sample DLL the cases are recovered from."""
     OUT.mkdir(parents=True, exist_ok=True)
     SOURCE.write_text(SOURCE_TEXT, encoding="utf-8")
-    cmd = cc_command() + ["-O0", "-shared", "-Wno-division-by-zero",
+    cmd = cc_command() + ["-O0", "-fPIC", "-shared",
+                          "-Wno-division-by-zero",
                           "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:

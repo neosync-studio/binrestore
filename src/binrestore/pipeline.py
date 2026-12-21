@@ -7,6 +7,11 @@ The public surface is simply "give me a function, return pseudo C".
 
 from __future__ import annotations
 
+import os
+from array import array
+from bisect import bisect_left
+from collections.abc import Mapping
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -27,8 +32,108 @@ from .opt import (
     annotate_undefined_reads, const_copy_prop, fix_unsigned_guards,
     prune_dead_stores, simplify_casts,
 )
+from .progress import heartbeat
 from .structurize import Structurer
 from .storage import materialized_bytes
+
+_ASCII_RUN_RE = re.compile(rb"(?<![\x20-\x7e])[\x20-\x7e]{4,}\x00")
+_WIDE_RUN_RE = re.compile(
+    rb"(?<![\x20-\x7e]\x00)(?:[\x20-\x7e]\x00){4,}\x00\x00")
+_WIDE32_RUN_RE = re.compile(
+    rb"(?<![\x20-\x7e]\x00\x00\x00)"
+    rb"(?:[\x20-\x7e]\x00\x00\x00){4,}\x00\x00\x00\x00")
+
+
+class _DisplayGlobals(Mapping):
+    """Lazy map from g_<hex> names to readable string labels.
+
+    Storing hundreds of thousands of key and label strings eagerly cost tens
+    of megabytes on symbol-heavy binaries. The label only depends on the
+    address and on which address first claimed its low 16 bits for that
+    prefix, so it is computed on lookup instead.
+    """
+
+    def __init__(self, image, first_low: Dict[int, int]):
+        self._image = image
+        self._strings = image.display_strings
+        self._first_low = first_low
+
+    def _label(self, addr: int) -> str:
+        sec = self._image.section_of(addr)
+        wide = False
+        if sec is not None:
+            off = addr - sec.va
+            wide = off + 1 < len(sec.data) and sec.data[off + 1] == 0
+        prefix = "wstr_" if wide else "str_"
+        low = addr & 0xffff
+        key = low | (0x10000 if wide else 0)
+        if self._first_low.get(key) == addr:
+            return f"{prefix}{low:04x}"
+        return f"{prefix}{addr:x}"
+
+    def __getitem__(self, key: str) -> str:
+        if not isinstance(key, str) or not key.startswith("g_"):
+            raise KeyError(key)
+        try:
+            addr = int(key[2:], 16)
+        except ValueError:
+            raise KeyError(key) from None
+        if addr not in self._strings:
+            raise KeyError(key)
+        return self._label(addr)
+
+    def __iter__(self):
+        for addr in self._strings:
+            yield f"g_{addr:x}"
+
+    def __len__(self) -> int:
+        return len(self._strings)
+
+
+class _DataAnchors:
+    """Compact range index: sorted starts, matching ends and object names."""
+
+    __slots__ = ("starts", "ends", "names")
+
+    def __init__(self):
+        self.starts = array("Q")
+        self.ends = array("Q")
+        self.names: List[str] = []
+
+    def append(self, start: int, end: int, name: str) -> None:
+        self.starts.append(start)
+        self.ends.append(end)
+        self.names.append(name)
+
+    def __len__(self) -> int:
+        return len(self.starts)
+
+    def __bool__(self) -> bool:
+        return bool(self.starts)
+
+    def _raw(self, pos: int) -> str:
+        return self.names[pos] or f"g_{self.starts[pos]:x}"
+
+    def __iter__(self):
+        for pos in range(len(self.starts)):
+            yield self.starts[pos], self.ends[pos], self._raw(pos)
+
+    def __getitem__(self, pos):
+        if isinstance(pos, slice):
+            return [self[i] for i in range(*pos.indices(len(self)))]
+        return self.starts[pos], self.ends[pos], self._raw(pos)
+
+    def find_containing(self, addr: int):
+        """Closest object starting below addr that contains it, if any."""
+        pos = bisect_left(self.starts, addr) - 1
+        while pos >= 0:
+            base = self.starts[pos]
+            if addr - base > 4096:
+                break
+            if base < addr < self.ends[pos]:
+                return base, self.ends[pos], self._raw(pos)
+            pos -= 1
+        return None
 
 
 @dataclass
@@ -77,11 +182,11 @@ class Decompiler:
         self.code_map: Dict[str, List] = {"overlapping_code": [], "data": [],
                                           "sharedtail": [], "anchor": []}
         self.branch_overlaps: List[Tuple[int, int]] = []
+        heartbeat("loaded", os.path.basename(path))
 
     def _build_display_globals(self) -> Dict[str, str]:
         """Map raw global names to read-only string labels for rendering."""
-        out: Dict[str, str] = {}
-        used: set = set()
+        first_low: Dict[int, int] = {}
         for sec in self.image.sections:
             if sec.executable or sec.writable or not sec.data:
                 continue
@@ -89,19 +194,18 @@ class Decompiler:
             if name not in (".rdata", ".rodata") and not name.startswith(
                     (".rdata$", ".rodata$")):
                 continue
-            for addr, _text, wide in self._string_runs(sec.va, sec.data):
-                prefix = "wstr_" if wide else "str_"
-                label = f"{prefix}{addr & 0xffff:04x}"
-                if label in used:
-                    label = f"{prefix}{addr:x}"
-                used.add(label)
-                out[f"g_{addr:x}"] = label
+            for addr, _text, wide in self._iter_string_runs(sec.va, sec.data):
+                low = addr & 0xffff
+                key = low | (0x10000 if wide else 0)
+                first_low.setdefault(key, addr)
                 self.image.display_strings[addr] = _text
-        return out
+        return _DisplayGlobals(self.image, first_low)
 
-    def _build_data_anchors(self) -> List[Tuple[int, int, str]]:
+    def _build_data_anchors(self) -> _DataAnchors:
         """Known data object ranges: data symbols and display strings."""
-        anchors: Dict[int, Tuple[int, str]] = {}
+        sym_starts = array("Q")
+        sym_ends = array("Q")
+        sym_names: List[str] = []
         for addr, name in sorted(self.image.symbols.items()):
             sec = self.image.section_of(addr)
             if sec is None or sec.executable:
@@ -109,15 +213,25 @@ class Decompiler:
             blob, _ = materialized_bytes(self.image, addr, name)
             if blob:
                 clean = c_ident(name, "", "g_") or f"g_{addr:x}"
-                anchors[addr] = (addr + len(blob), clean)
+                sym_starts.append(addr)
+                sym_ends.append(addr + len(blob))
+                sym_names.append(clean)
+        entries = _DataAnchors()
+        pos = 0
+        total = len(sym_starts)
         for addr in sorted(self.image.display_strings):
-            if addr in anchors:
+            while pos < total and sym_starts[pos] < addr:
+                entries.append(sym_starts[pos], sym_ends[pos], sym_names[pos])
+                pos += 1
+            if pos < total and sym_starts[pos] == addr:
                 continue
             blob, _ = materialized_bytes(self.image, addr, f"g_{addr:x}")
             if blob:
-                anchors[addr] = (addr + len(blob), f"g_{addr:x}")
-        return sorted((start, end, name)
-                      for start, (end, name) in anchors.items())
+                entries.append(addr, addr + len(blob), "")
+        while pos < total:
+            entries.append(sym_starts[pos], sym_ends[pos], sym_names[pos])
+            pos += 1
+        return entries
 
     def global_alias_map(self, names: Dict[int, str]) -> Dict[int, Tuple[str, int]]:
         """Map interior data addresses to their containing object plus offset.
@@ -136,23 +250,37 @@ class Decompiler:
                 candidates.append((addr, addr + len(blob), raw))
         kept: List[Tuple[int, int, str]] = []
         for base, end, raw in candidates:
-            if any(old_base < base < old_end
-                   for old_base, old_end, _ in kept):
+            if kept and base < kept[-1][1]:
                 continue
             kept.append((base, end, raw))
-        entries = list(self._data_anchors) + kept
-        entries.sort(key=lambda item: (item[0], -(item[1] - item[0])))
-        out: Dict[int, Tuple[str, int]] = {}
-        for addr in names:
-            best = None
-            for base, end, raw in reversed(entries):
-                if base >= addr:
-                    continue
+        kept_bases = [item[0] for item in kept]
+
+        def find_kept(addr: int):
+            pos = bisect_left(kept_bases, addr) - 1
+            while pos >= 0:
+                base, end, raw = kept[pos]
                 if addr - base > 4096:
                     break
-                if addr < end:
-                    best = (base, end, raw)
-                    break
+                if base < addr < end:
+                    return base, end, raw
+                pos -= 1
+            return None
+
+        out: Dict[int, Tuple[str, int]] = {}
+        for addr in names:
+            anchor = self._data_anchors.find_containing(addr)
+            lifted = find_kept(addr)
+            best = None
+            if anchor is not None and lifted is not None:
+                if (lifted[0], -(lifted[1] - lifted[0])) > (
+                        anchor[0], -(anchor[1] - anchor[0])):
+                    best = lifted
+                else:
+                    best = anchor
+            elif anchor is not None:
+                best = anchor
+            elif lifted is not None:
+                best = lifted
             if best is not None:
                 out[addr] = (best[2], addr - best[0])
         return out
@@ -198,39 +326,37 @@ class Decompiler:
         return changed
 
     @staticmethod
+    def _iter_string_runs(va: int, data: bytes, min_len: int = 4):
+        """Yield zero-terminated ASCII/UTF-16LE/UTF-32LE strings in order."""
+        if min_len < 1:
+            min_len = 1
+        ascii_re = _ASCII_RUN_RE
+        if min_len != 4:
+            ascii_re = re.compile(
+                rb"(?<![\x20-\x7e])[\x20-\x7e]{%d,}\x00" % min_len)
+        for m in ascii_re.finditer(data):
+            yield va + m.start(), m.group()[:-1].decode("ascii"), False
+        wide_re = _WIDE_RUN_RE
+        if min_len != 4:
+            wide_re = re.compile(
+                rb"(?<![\x20-\x7e]\x00)(?:[\x20-\x7e]\x00)"
+                rb"{%d,}\x00\x00" % min_len)
+        for m in wide_re.finditer(data):
+            yield va + m.start(), m.group()[:-2].decode("utf-16-le"), True
+        wide32_re = _WIDE32_RUN_RE
+        if min_len != 4:
+            wide32_re = re.compile(
+                rb"(?<![\x20-\x7e]\x00\x00\x00)"
+                rb"(?:[\x20-\x7e]\x00\x00\x00){%d,}\x00\x00\x00\x00"
+                % min_len)
+        for m in wide32_re.finditer(data):
+            yield va + m.start(), m.group()[:-4].decode("utf-32-le"), True
+
+    @staticmethod
     def _string_runs(va: int, data: bytes,
                      min_len: int = 4) -> List[Tuple[int, str, bool]]:
-        """Zero-terminated printable ASCII and UTF-16LE runs in read-only data."""
-        out: List[Tuple[int, str, bool]] = []
-        cur = bytearray()
-        start = 0
-        for i, byte in enumerate(data):
-            if 0x20 <= byte < 0x7F:
-                if not cur:
-                    start = i
-                cur.append(byte)
-            else:
-                if byte == 0 and len(cur) >= min_len:
-                    out.append((va + start, cur.decode("ascii", "replace"), False))
-                cur = bytearray()
-
-        chars: List[str] = []
-        start = 0
-        i = 0
-        n = len(data)
-        while i + 1 < n:
-            lo, hi = data[i], data[i + 1]
-            if 0x20 <= lo < 0x7F and hi == 0:
-                if not chars:
-                    start = i
-                chars.append(chr(lo))
-                i += 2
-                continue
-            if (len(chars) >= min_len and lo == 0 and hi == 0):
-                out.append((va + start, "".join(chars), True))
-            chars = []
-            i += 1
-        return out
+        """List form of _iter_string_runs for callers and tests."""
+        return list(Decompiler._iter_string_runs(va, data, min_len))
 
     def analyze(self, timeout: float | None = None,
                 prologue: bool = True) -> List[Function]:
@@ -247,6 +373,7 @@ class Decompiler:
         image and report a fraction of the functions.
         """
         t0 = time.time()
+        heartbeat("discover", "starting")
         self.finder.deadline = (t0 + timeout) if timeout else None
         try:
             self.functions = self.finder.discover(max_funcs=self.max_funcs,
@@ -273,6 +400,7 @@ class Decompiler:
                            for addr, owner, lo, hi in self.finder.sharedtail],
         }
         self.branch_overlaps = []
+        heartbeat("discover", "%d function(s)" % len(self.functions))
         return self.functions
 
     def find(self, query: str) -> List[Function]:
@@ -303,11 +431,13 @@ class Decompiler:
                 "without a terminator; the function is larger than the "
                 "discovery limit or the code does not end")
         t0 = time.time()
+        heartbeat("cfg", fn.name)
         deadline = (time.monotonic() + timeout) if timeout else None
         cfg = CFG(self.image, self.dis)
         cfg.build(fn)
         if cfg.overlapping:
             self.branch_overlaps.extend(cfg.overlapping)
+        heartbeat("lift", fn.name)
         try:
             lifted = Lifter(self.image, self.dis, self.image.bits,
                             strict=strict, abi=self.abi,
@@ -319,18 +449,22 @@ class Decompiler:
             return DecompiledFunction(
                 fn=fn, cfg=cfg, lifted=None, body=[Comment(text=str(exc))],
                 code=note, elapsed=time.time() - t0, timed_out=True)
+        heartbeat("structure", fn.name)
         structurer = Structurer(lifted, deadline=deadline)
         body = structurer.run()
+        heartbeat("structure", fn.name)
         if lifted.stack_note:
             body.insert(0, Comment(lifted.stack_note))
+        heartbeat("rename", fn.name)
         rename_locals(lifted, body)
-        prune_dead_stores(body)
+        prune_dead_stores(body, frame_mode=bool(lifted.frame_size))
         fix_unsigned_guards(body)
         if opt_copy_prop:
             const_copy_prop(body)
         simplify_casts(body)
         annotate_undefined_reads(body)
 
+        heartbeat("emit", fn.name)
         params = max(lifted.params_used) + 1 if lifted.params_used else 0
         code = render(lifted, body, params=params, annotate_asm=annotate_asm,
                       lang=self.lang, display_globals=self.image.display_globals,
@@ -340,6 +474,7 @@ class Decompiler:
                 code, self.image.display_globals, self.image.display_strings,
                 "#" if (self.lang or "c").lower() == "py" else "//")
         calls = sorted({c.target for c in self._calls(body) if c.target})
+        heartbeat("decompiled", fn.name)
         return DecompiledFunction(
             fn=fn, cfg=cfg, lifted=lifted, body=body, code=code,
             params=params, elapsed=time.time() - t0, abi=lifted.abi_name,
@@ -359,6 +494,7 @@ class Decompiler:
         for fn in self.functions:
             if fn.kind == "thunk" or fn.size < min_size:
                 continue
+            heartbeat("decompile", fn.name)
             try:
                 out.append(self.decompile(fn, annotate_asm=annotate_asm,
                                           timeout=timeout, strict=strict,
@@ -468,74 +604,97 @@ class Decompiler:
         section = self.image.section_of(addr)
         return bool(section and not section.executable) or addr in self.image.imports
 
-    @classmethod
-    def _scan_stmts(cls, stmts: List[Stmt], reads: set, writes: set) -> None:
+    def _got_load_target(self, expr) -> Optional[int]:
+        """Data address behind an ELF GOT pointer load, or None."""
+        adds = self.image.reloc_addends
+        if not adds or not isinstance(expr, Load):
+            return None
+        cell = expr.addr
+        if isinstance(cell, AddrOf) and isinstance(cell.target, Global):
+            cell = cell.target
+        if not isinstance(cell, Global) or cell.is_code:
+            return None
+        target = adds.get(cell.addr)
+        if target is None or not self._mapped_data(target):
+            return None
+        return target
+
+    def _scan_stmts(self, stmts: List[Stmt], reads: set, writes: set) -> None:
         """Collect direct global addresses from one statement tree."""
         for stmt in stmts:
             if isinstance(stmt, Assign):
                 dst = stmt.dst
                 if isinstance(dst, Global):
-                    cls._add_global(dst, writes)
+                    self._add_global(dst, writes)
                 elif isinstance(dst, Load) and isinstance(dst.addr, Global):
-                    cls._add_global(dst.addr, writes)
+                    self._add_global(dst.addr, writes)
+                elif isinstance(dst, Load):
+                    target = self._got_load_target(dst.addr)
+                    if target is not None:
+                        writes.add(target)
+                        self._scan_expr(dst.addr, reads, writes)
+                    else:
+                        self._scan_expr(dst, reads, writes)
                 else:
-                    cls._scan_expr(dst, reads, writes)
-                cls._scan_expr(stmt.src, reads, writes)
+                    self._scan_expr(dst, reads, writes)
+                self._scan_expr(stmt.src, reads, writes)
             elif isinstance(stmt, CallStmt):
-                cls._scan_expr(stmt.call, reads, writes)
+                self._scan_expr(stmt.call, reads, writes)
             elif isinstance(stmt, Return):
-                cls._scan_expr(stmt.value, reads, writes)
+                self._scan_expr(stmt.value, reads, writes)
             elif isinstance(stmt, If):
-                cls._scan_expr(stmt.cond, reads, writes)
-                cls._scan_stmts(stmt.then_body, reads, writes)
-                cls._scan_stmts(stmt.else_body, reads, writes)
+                self._scan_expr(stmt.cond, reads, writes)
+                self._scan_stmts(stmt.then_body, reads, writes)
+                self._scan_stmts(stmt.else_body, reads, writes)
             elif isinstance(stmt, While):
-                cls._scan_expr(stmt.cond, reads, writes)
-                cls._scan_stmts(stmt.body, reads, writes)
+                self._scan_expr(stmt.cond, reads, writes)
+                self._scan_stmts(stmt.body, reads, writes)
             elif isinstance(stmt, For):
                 if stmt.init is not None:
-                    cls._scan_stmts([stmt.init], reads, writes)
-                cls._scan_expr(stmt.cond, reads, writes)
+                    self._scan_stmts([stmt.init], reads, writes)
+                self._scan_expr(stmt.cond, reads, writes)
                 if stmt.step is not None:
-                    cls._scan_stmts([stmt.step], reads, writes)
-                cls._scan_stmts(stmt.body, reads, writes)
+                    self._scan_stmts([stmt.step], reads, writes)
+                self._scan_stmts(stmt.body, reads, writes)
             elif isinstance(stmt, Switch):
-                cls._scan_expr(stmt.value, reads, writes)
+                self._scan_expr(stmt.value, reads, writes)
                 for _values, body in stmt.cases:
-                    cls._scan_stmts(body, reads, writes)
-                cls._scan_stmts(stmt.default, reads, writes)
+                    self._scan_stmts(body, reads, writes)
+                self._scan_stmts(stmt.default, reads, writes)
 
-    @classmethod
-    def _scan_expr(cls, expr, reads: set, writes: set) -> None:
+    def _scan_expr(self, expr, reads: set, writes: set) -> None:
         """Collect direct globals from one expression."""
         if expr is None:
             return
         if isinstance(expr, Global):
-            cls._add_global(expr, reads)
+            self._add_global(expr, reads)
             return
         if isinstance(expr, Load):
             if isinstance(expr.addr, Global):
-                cls._add_global(expr.addr, reads)
+                self._add_global(expr.addr, reads)
             else:
-                cls._scan_expr(expr.addr, reads, writes)
+                target = self._got_load_target(expr.addr)
+                if target is not None:
+                    reads.add(target)
+                self._scan_expr(expr.addr, reads, writes)
             return
         if isinstance(expr, AddrOf):
-            cls._scan_expr(expr.target, reads, writes)
+            self._scan_expr(expr.target, reads, writes)
         elif isinstance(expr, Binary):
-            cls._scan_expr(expr.left, reads, writes)
-            cls._scan_expr(expr.right, reads, writes)
+            self._scan_expr(expr.left, reads, writes)
+            self._scan_expr(expr.right, reads, writes)
         elif isinstance(expr, Unary):
-            cls._scan_expr(expr.arg, reads, writes)
+            self._scan_expr(expr.arg, reads, writes)
         elif isinstance(expr, Cast):
-            cls._scan_expr(expr.arg, reads, writes)
+            self._scan_expr(expr.arg, reads, writes)
         elif isinstance(expr, Select):
-            cls._scan_expr(expr.cond, reads, writes)
-            cls._scan_expr(expr.a, reads, writes)
-            cls._scan_expr(expr.b, reads, writes)
+            self._scan_expr(expr.cond, reads, writes)
+            self._scan_expr(expr.a, reads, writes)
+            self._scan_expr(expr.b, reads, writes)
         elif isinstance(expr, Call):
             for arg in expr.args:
-                cls._scan_expr(arg, reads, writes)
-            cls._scan_expr(getattr(expr, "target_expr", None), reads, writes)
+                self._scan_expr(arg, reads, writes)
+            self._scan_expr(getattr(expr, "target_expr", None), reads, writes)
 
     @staticmethod
     def _add_global(node: Global, bucket: set) -> None:

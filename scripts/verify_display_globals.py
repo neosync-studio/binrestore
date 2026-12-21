@@ -32,7 +32,7 @@ def build() -> None:
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O0", "-shared", "-o", str(TARGET), str(SOURCE)]
+    cmd += ["-O0", "-fPIC", "-shared", "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")
@@ -82,7 +82,8 @@ def main() -> int:
          in globals_text and " = {" in globals_text),
         ("no raw string declaration", f"unsigned char {ascii_raw}[" not in globals_text),
         ("writable global untouched", "str_" not in mutable
-         and "wstr_" not in mutable and "g_" in mutable),
+         and "wstr_" not in mutable
+         and ("g_" in mutable or "extern unsigned char" in mutable)),
         ("string contents in refs", cli.returncode == 0
          and "hello from rdata" in cli.stdout and "wide hello" in cli.stdout),
     ]

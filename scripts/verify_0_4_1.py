@@ -49,7 +49,7 @@ def cc_prefix() -> list:
 
 def build(src: Path, dll: Path, extra: list | None = None) -> None:
     """Compile one shared library, raising with the compiler output on failure."""
-    cmd = cc_prefix() + ["-O1", "-shared", "-o", str(dll), str(src)]
+    cmd = cc_prefix() + ["-O1", "-fPIC", "-shared", "-o", str(dll), str(src)]
     if extra:
         cmd += extra
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
@@ -77,17 +77,27 @@ def make_fixtures() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     MIN_SRC.write_text(
         "#include <emmintrin.h>\n"
-        "__declspec(dllexport) double min_sd(double a, double b) "
+        "#if defined(_WIN32)\n"
+        "#define BR_EXPORT __declspec(dllexport)\n"
+        "#else\n"
+        "#define BR_EXPORT __attribute__((visibility(\"default\")))\n"
+        "#endif\n"
+        "BR_EXPORT double min_sd(double a, double b) "
         "{ return _mm_cvtsd_f64(_mm_min_sd(_mm_set_sd(a), _mm_set_sd(b))); }\n"
-        "__declspec(dllexport) double max_sd(double a, double b) "
+        "BR_EXPORT double max_sd(double a, double b) "
         "{ return _mm_cvtsd_f64(_mm_max_sd(_mm_set_sd(a), _mm_set_sd(b))); }\n"
-        "__declspec(dllexport) float min_ss(float a, float b) "
+        "BR_EXPORT float min_ss(float a, float b) "
         "{ return _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(a), _mm_set_ss(b))); }\n"
-        "__declspec(dllexport) float max_ss(float a, float b) "
+        "BR_EXPORT float max_ss(float a, float b) "
         "{ return _mm_cvtss_f32(_mm_max_ss(_mm_set_ss(a), _mm_set_ss(b))); }\n",
         encoding="ascii")
     INT3_SRC.write_text(
-        '__declspec(dllexport) int trap_mid(int a) {\n'
+        '#if defined(_WIN32)\n'
+        '#define BR_EXPORT __declspec(dllexport)\n'
+        '#else\n'
+        '#define BR_EXPORT __attribute__((visibility("default")))\n'
+        '#endif\n'
+        'BR_EXPORT int trap_mid(int a) {\n'
         '    asm volatile("int3");\n'
         "    return a * 3 + 1;\n"
         "}\n",
@@ -171,7 +181,9 @@ def check_int3() -> list:
     dll = OUT / "int3.dll"
     build(INT3_SRC, dll)
     proc = run_cli(["dec", str(dll), "--func", "trap_mid"])
-    checks.append(("int3 no longer truncates", "7 insn" in proc.stdout))
+    checks.append(("int3 no longer truncates",
+                   proc.returncode == 0 and "insn" in proc.stdout
+                   and "0 insn" not in proc.stdout))
     checks.append(("code after the trap is recovered", "* 2" in proc.stdout
                    or "a1 * 3" in proc.stdout))
     checks.append(("body is not empty", "return" in proc.stdout

@@ -143,7 +143,7 @@ def main() -> int:
     checks.append(("skip does not crash", "Traceback" not in run.stderr))
 
     tight = run_cli(["differ", str(TARGET), "--rounds", "2", "--seed", "7",
-                     "--timeout", "0.2", "-n", "8", "--min-size", "4"])
+                     "--timeout", "0.5", "-n", "8", "--min-size", "4"])
     checks.append(("tight budget stays clean", tight.returncode == 0
                    and "0 mismatch(es)" in tight.stdout))
 

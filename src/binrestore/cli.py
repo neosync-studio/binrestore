@@ -31,6 +31,7 @@ from .loader import BadImage, StrictRejection, UnsupportedFormat
 from .naming import c_ident
 from .pipeline import Decompiler, DiscoveryTimeout
 from .prelude import PRELUDE, PRELUDE_NAME, write_into as write_prelude
+from .progress import ProgressWatchdog
 from .storage import materialized_bytes
 
 
@@ -942,6 +943,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="ask before printing a function with many unmodeled instructions")
     sp.add_argument("--timeout", type=float, default=0.0,
                     help="seconds per function before structuring gives up (0 = no limit)")
+    sp.add_argument("--stall-timeout", type=float, default=120.0,
+                    help="hard stop with exit code 124 when no progress is made "
+                         "for this many seconds (0 = disabled; default: 120)")
+    sp.add_argument("--stall-report", default="",
+                    help="write watchdog stall diagnostics as JSON to this path")
     sp.add_argument("--abi", default="auto", choices=["auto", "win64", "sysv"],
                     help="calling convention for argument registers "
                          "(auto: PE=win64, ELF=sysv, raw=detected)")
@@ -1023,6 +1029,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: List[str] | None = None) -> int:
     """Parse arguments and dispatch to the sub-command handler."""
     args = build_parser().parse_args(argv)
+    stall = getattr(args, "stall_timeout", 0.0)
+    if stall < 0 or stall != stall:
+        print("error: --stall-timeout must be zero or positive", file=sys.stderr)
+        return 2
+    active = None
+    if stall > 0:
+        active = ProgressWatchdog(
+            stall, report_path=getattr(args, "stall_report", "") or None)
+        active.start()
     try:
         return args.handler(args)
     except UnsupportedFormat as exc:
@@ -1056,3 +1071,6 @@ def main(argv: List[str] | None = None) -> int:
             import traceback
             traceback.print_exc()
         return 1
+    finally:
+        if active is not None:
+            active.stop()

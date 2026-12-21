@@ -1,7 +1,13 @@
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
+
 #include <emmintrin.h>
 #include <xmmintrin.h>
 
-__declspec(dllexport) int scope_shadow_1(int x) {
+BR_EXPORT int scope_shadow_1(int x) {
     int out = 0;
     switch (x) {
     case 0: { int v = x + 3; v ^= 0x55; out = v; break; }
@@ -15,7 +21,7 @@ __declspec(dllexport) int scope_shadow_1(int x) {
     return out;
 }
 
-__declspec(dllexport) int scope_shadow_2(int x) {
+BR_EXPORT int scope_shadow_2(int x) {
     int v = x + 1;
     int out = 0;
     switch (x) {
@@ -30,7 +36,7 @@ __declspec(dllexport) int scope_shadow_2(int x) {
     return out;
 }
 
-__declspec(dllexport) int scope_shadow_3(int x) {
+BR_EXPORT int scope_shadow_3(int x) {
     int out = 0;
     switch (x) {
     case 0: { int t = x + 1; int v = t * 3; out = v ^ t; break; }
@@ -44,7 +50,7 @@ __declspec(dllexport) int scope_shadow_3(int x) {
     return out;
 }
 
-__declspec(dllexport) int scope_shadow_4(int x) {
+BR_EXPORT int scope_shadow_4(int x) {
     int out = 0;
     switch (x) {
     case 0: { int v = 1; { int v = 2; { int v = x + 3; out = v * 5; } } break; }
@@ -58,7 +64,7 @@ __declspec(dllexport) int scope_shadow_4(int x) {
     return out;
 }
 
-__declspec(dllexport) int fallthrough_chain_1(int x) {
+BR_EXPORT int fallthrough_chain_1(int x) {
     int out = 0;
     switch (x) {
     case 0: out = x + 10;
@@ -72,7 +78,7 @@ __declspec(dllexport) int fallthrough_chain_1(int x) {
     return out;
 }
 
-__declspec(dllexport) int fallthrough_chain_2(int x) {
+BR_EXPORT int fallthrough_chain_2(int x) {
     int out = 1;
     switch (x) {
     case 0: out += x;
@@ -86,7 +92,7 @@ __declspec(dllexport) int fallthrough_chain_2(int x) {
     return out;
 }
 
-__declspec(dllexport) int fallthrough_default_1(int x) {
+BR_EXPORT int fallthrough_default_1(int x) {
     int out = 0;
     switch (x) {
     case 0: out = x + 1;
@@ -99,7 +105,7 @@ __declspec(dllexport) int fallthrough_default_1(int x) {
     return out;
 }
 
-__declspec(dllexport) int fallthrough_nested_1(int x) {
+BR_EXPORT int fallthrough_nested_1(int x) {
     int out = 0;
     switch (x) {
     case 0: { int t = x + 1; out = t; }
@@ -113,7 +119,7 @@ __declspec(dllexport) int fallthrough_nested_1(int x) {
     return out;
 }
 
-__declspec(dllexport) int fallthrough_chain_3(int x) {
+BR_EXPORT int fallthrough_chain_3(int x) {
     int out = 3;
     switch (x) {
     case 0: out += x * 2;
@@ -127,7 +133,7 @@ __declspec(dllexport) int fallthrough_chain_3(int x) {
     return out;
 }
 
-__declspec(dllexport) int mixed_return_1(int x) {
+BR_EXPORT int mixed_return_1(int x) {
     int out = 0;
     switch (x) {
     case 0: return x + 11;
@@ -141,7 +147,7 @@ __declspec(dllexport) int mixed_return_1(int x) {
     return out + 100;
 }
 
-__declspec(dllexport) int mixed_return_2(int x) {
+BR_EXPORT int mixed_return_2(int x) {
     int out = 1;
     switch (x) {
     case 0: out = x + 2;
@@ -155,7 +161,7 @@ __declspec(dllexport) int mixed_return_2(int x) {
     return out;
 }
 
-__declspec(dllexport) int mixed_return_3(int x) {
+BR_EXPORT int mixed_return_3(int x) {
     switch (x) {
     case 0: return 60;
     case 1: return 61;
@@ -167,7 +173,7 @@ __declspec(dllexport) int mixed_return_3(int x) {
     }
 }
 
-__declspec(dllexport) int mixed_return_4(int x) {
+BR_EXPORT int mixed_return_4(int x) {
     int out = 0;
     switch (x) {
     case 0: goto done;
@@ -182,7 +188,7 @@ done:
     return out + 200;
 }
 
-__declspec(dllexport) int mixed_return_5(int x, int y) {
+BR_EXPORT int mixed_return_5(int x, int y) {
     int out = 0;
     switch (x) {
     case 0: switch (y) {
@@ -204,7 +210,7 @@ __declspec(dllexport) int mixed_return_5(int x, int y) {
     return out;
 }
 
-__declspec(dllexport) int mixed_return_6(int x) {
+BR_EXPORT int mixed_return_6(int x) {
     int out = 0;
     switch (x) {
     case 0: out = 1; goto done;
@@ -220,7 +226,7 @@ done:
     return out + 300;
 }
 
-__declspec(dllexport) float float_case_1(int x, float y) {
+BR_EXPORT float float_case_1(int x, float y) {
     switch (x) {
     case 0: return y + 1.25f;
     case 1: return y * 2.5f;
@@ -232,7 +238,7 @@ __declspec(dllexport) float float_case_1(int x, float y) {
     }
 }
 
-__declspec(dllexport) double double_case_1(int x, double y) {
+BR_EXPORT double double_case_1(int x, double y) {
     switch (x) {
     case 0: return y + 1.5;
     case 1: return y * 2.25;
@@ -244,7 +250,7 @@ __declspec(dllexport) double double_case_1(int x, double y) {
     }
 }
 
-__declspec(dllexport) int sse_case_1(int x, int y) {
+BR_EXPORT int sse_case_1(int x, int y) {
     switch (x) {
     case 0: return _mm_cvtsi128_si32(_mm_add_epi32(_mm_set1_epi32(y), _mm_set1_epi32(1)));
     case 1: return _mm_cvtsi128_si32(_mm_sub_epi32(_mm_set1_epi32(y), _mm_set1_epi32(2)));
@@ -256,7 +262,7 @@ __declspec(dllexport) int sse_case_1(int x, int y) {
     }
 }
 
-__declspec(dllexport) float float_case_2(int x, float y) {
+BR_EXPORT float float_case_2(int x, float y) {
     float out = 0.0f;
     switch (x) {
     case 0: { float t = y + 1.0f; out = t * 2.0f; break; }
@@ -270,7 +276,7 @@ __declspec(dllexport) float float_case_2(int x, float y) {
     return out;
 }
 
-__declspec(dllexport) float sse_case_2(int x, float y) {
+BR_EXPORT float sse_case_2(int x, float y) {
     switch (x) {
     case 0: return _mm_cvtss_f32(_mm_add_ps(_mm_set1_ps(y), _mm_set1_ps(1.5f)));
     case 1: return _mm_cvtss_f32(_mm_sub_ps(_mm_set1_ps(y), _mm_set1_ps(2.5f)));

@@ -33,6 +33,7 @@ FIXTURE = """/* built by scripts/verify_elf_global_pointers.py */
 #include <stdint.h>
 
 const char *msgs[3] = {"alpha", "beta", "gamma"};
+int g_state = 5;
 int add2(int x) { return x + 2; }
 int mul3(int x) { return x * 3; }
 int (*ops[2])(int) = {add2, mul3};
@@ -40,6 +41,7 @@ int (*ops[2])(int) = {add2, mul3};
 int first_char(int i) { return (unsigned char)msgs[i][0]; }
 const char *get_msg(int i) { return msgs[i]; }
 int is_add2(int i) { return ops[i] == add2; }
+int bump_g(int d) { g_state += d; return g_state; }
 """
 
 CHECKS = []
@@ -93,6 +95,17 @@ def main() -> int:
     check("function table uses symbolic pointers",
           "uint64_t ops[" in text
           and "&add2" in text and "&mul3" in text)
+    bump = ""
+    for src in sorted(REC_DIR.glob("*.c")):
+        body = src.read_text(encoding="utf-8")
+        if "bump_g(" in body and "return" in body:
+            bump = body
+            break
+    return_line = next((line for line in bump.splitlines()
+                        if line.strip().startswith("return")), "")
+    check("ELF PIC GOT load-modify-store snapshots return",
+          bool(return_line) and "*(uint32_t*)" not in return_line
+          and "+" not in return_line, return_line)
 
     bad = 0
     sources = sorted(REC_DIR.glob("*.c"))

@@ -10,6 +10,7 @@ to pass silently, which is exactly why they are pinned here.
 from __future__ import annotations
 
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -30,7 +31,13 @@ def build() -> None:
     """Compile a DLL with one wide switch and one trivial export."""
     OUT.mkdir(parents=True, exist_ok=True)
     body = ["#include <stdint.h>", "",
-            "__declspec(dllexport) int many_cases(int v) {",
+            "#if defined(_WIN32)",
+            "#define BR_EXPORT __declspec(dllexport)",
+            "#else",
+            "#define BR_EXPORT __attribute__((visibility(\"default\")))",
+            "#endif",
+            "",
+            "BR_EXPORT int many_cases(int v) {",
             "    switch (v) {"]
     for i in range(CASES):
         body.append(f"    case {i}: return {i * 7 + 1};")
@@ -38,17 +45,56 @@ def build() -> None:
     body.append("    }")
     body.append("}")
     body.append("")
-    body.append("__declspec(dllexport) int simple_add(int a, int b) { return a + b; }")
+    body.append("BR_EXPORT int simple_add(int a, int b) { return a + b; }")
     SOURCE.write_text("\n".join(body) + "\n", encoding="utf-8")
     cc = find_cc("")
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O0", "-shared", "-o", str(TARGET), str(SOURCE)]
+    cmd += ["-O0", "-fPIC", "-shared", "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")
-    TRUNC.write_bytes(TARGET.read_bytes()[:1024])
+    TRUNC.write_bytes(make_truncated(TARGET.read_bytes()))
+
+
+def make_truncated(raw: bytes) -> bytes:
+    """Cut a PE's section data, or overrun one ELF data section past EOF."""
+    if raw[:4] != b"\x7fELF" or len(raw) < 64:
+        return raw[:1024]
+    data = bytearray(raw)
+    bits64 = raw[4] == 2
+    endian = "<" if raw[5] == 1 else ">"
+    if bits64:
+        shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
+        shentsize = struct.unpack_from(endian + "H", data, 0x3A)[0] or 64
+        shnum = struct.unpack_from(endian + "H", data, 0x3C)[0]
+    else:
+        shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
+        shentsize = struct.unpack_from(endian + "H", data, 0x2E)[0] or 40
+        shnum = struct.unpack_from(endian + "H", data, 0x30)[0]
+    for i in range(min(shnum, 4096)):
+        off = shoff + i * shentsize
+        if off + shentsize > len(data):
+            break
+        if bits64:
+            shtype, sflags = struct.unpack_from(endian + "IQ", data, off + 4)
+            soff, ssize = struct.unpack_from(endian + "QQ", data, off + 24)
+            size_at = off + 32
+        else:
+            shtype, sflags = struct.unpack_from(endian + "II", data, off + 4)
+            soff, ssize = struct.unpack_from(endian + "II", data, off + 16)
+            size_at = off + 20
+        if (shtype != 1 or (sflags & 0x4) or not (sflags & 0x2)
+                or not soff or not ssize):
+            continue
+        new_size = max(ssize, len(raw) - soff + 64)
+        if bits64:
+            struct.pack_into(endian + "Q", data, size_at, new_size)
+        else:
+            struct.pack_into(endian + "I", data, size_at, new_size)
+        return bytes(data)
+    return raw[:-1]
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:

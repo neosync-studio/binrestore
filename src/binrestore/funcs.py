@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from .disasm import JCC_MNEMS, Disassembler, Insn, PADDING
 from .loader import Image
 from .naming import c_ident
+from .progress import heartbeat
 from .switches import resolve
 
 MAX_INSNS = 500000
@@ -92,6 +93,7 @@ class FunctionFinder:
         self.prologue_rejected = 0
         self.anchors: List[int] = []
         self.anchor_stops = 0
+        self._stage_name = "scan"
 
     def _span_covering(self, addr: int) -> Optional[int]:
         """Start of the function whose byte range contains addr, if any.
@@ -203,13 +205,12 @@ class FunctionFinder:
         return True
 
     def _tick(self) -> None:
-        """Count one step and stop the scan once the budget is gone."""
-        if self.deadline is None:
-            return
+        """Count one step, feed the progress watchdog, enforce the budget."""
         self._steps += 1
         if self._steps % DEADLINE_STRIDE:
             return
-        if time.time() > self.deadline:
+        heartbeat("discover", self._stage_name)
+        if self.deadline is not None and time.time() > self.deadline:
             self._steps = 0
             raise DiscoveryTimeout("timeout exceeded during function discovery")
 
@@ -328,6 +329,7 @@ class FunctionFinder:
         fn = Function(start=start, name=c_ident(name or "", f"sub_{start:x}"),
                       display_name=self.image.display_name_at(start) or name or f"sub_{start:x}",
                       kind=kind, guess=guess, source=source)
+        self._stage_name = fn.name
         worklist: List[int] = [start]
 
         while worklist:

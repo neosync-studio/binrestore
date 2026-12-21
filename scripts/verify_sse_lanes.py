@@ -48,7 +48,7 @@ def cc_prefix() -> list:
 
 def build(src: Path, dll: Path, optimize: str = "-O1") -> None:
     """Compile one shared library, raising with the compiler output on failure."""
-    cmd = cc_prefix() + [optimize, "-shared", "-o", str(dll), str(src),
+    cmd = cc_prefix() + [optimize, "-fPIC", "-shared", "-o", str(dll), str(src),
                          "-I", str(OUT)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
@@ -327,13 +327,31 @@ def decompiled_source(d: Decompiler, results: list) -> str:
         if raw:
             seen.add(addr)
             defs.append(f"{ctype} g_{addr} = 0x{int.from_bytes(raw, 'little'):x};")
+    for addr in re.findall(r"extern unsigned char g_([0-9a-f]+)\[\];", body):
+        if addr in seen:
+            continue
+        raw = d.image.read(int(addr, 16), 16) or b"\0" * 16
+        seen.add(addr)
+        values = ", ".join(f"0x{b:02x}" for b in raw[:16])
+        defs.append(f"unsigned char g_{addr}[16] = {{{values}}};")
     return '#include "binrestore_prelude.h"\n' + "\n".join(defs) + "\n" + body
+
+
+def build_fixture_asm() -> str:
+    """Return lane fixture assembly adapted to the active calling convention."""
+    if os.name == "nt" or "windows" in " ".join(cc_prefix()):
+        return FIXTURE_ASM
+    asm = FIXTURE_ASM.replace("%ecx", "%edi").replace("%edx", "%esi")
+    return re.sub(r"^[ \t]*\.globl[ \t]+(\w+)[ \t]*$",
+                  r"    .globl \1\n    .type \1, @function",
+                  asm, flags=re.M)
 
 
 def run_fixture() -> tuple:
     """Decompile an assembly fixture that forces each new instruction."""
     checks = []
-    FIXTURE_SRC.write_text(FIXTURE_ASM, encoding="ascii")
+    FIXTURE_SRC.write_text(
+        build_fixture_asm(), encoding="ascii")
     original = OUT / "lane_fixture.dll"
     build(FIXTURE_SRC, original)
     d = Decompiler(str(original))
@@ -379,6 +397,8 @@ def run_fixture() -> tuple:
 
 def run_stress() -> tuple:
     """Compare the five switch stress functions with the original DLL."""
+    if not STRESS_DLL.exists():
+        build(ROOT / "samples" / "stress" / "switch_stress.c", STRESS_DLL, "-O0")
     d = Decompiler(str(STRESS_DLL))
     d.analyze()
     names = ["sse_case_1", "sse_case_2", "float_case_1", "float_case_2",

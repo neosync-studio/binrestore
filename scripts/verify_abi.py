@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -52,10 +53,18 @@ EXPECT = {
 }
 
 
+def zig_prefix() -> list:
+    """Command prefix for zig cc, preferring a system zig executable."""
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "cc"]
+    return [sys.executable, "-m", "ziglang", "cc"]
+
+
 def build(triple: str, dest: Path) -> None:
     """Compile the probe with zig cc; sanitizers off keeps the code readable."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-m", "ziglang", "cc", "-target", triple,
+    cmd = zig_prefix() + ["-target", triple,
            "-O0", "-shared", "-fPIC", "-fno-sanitize=all",
            "-o", str(dest), str(SRC)]
     proc = subprocess.run(cmd, capture_output=True, text=True)

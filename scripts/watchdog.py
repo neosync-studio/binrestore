@@ -104,6 +104,7 @@ def _pump(pipe, dest, counter: dict, lock: threading.Lock) -> None:
                 break
             with lock:
                 counter["bytes"] += len(chunk)
+                counter["last"] = time.monotonic()
             _write_stream(dest, chunk)
     except (OSError, ValueError):
         pass
@@ -170,6 +171,10 @@ def _parse(argv: list) -> argparse.Namespace:
                     help="seconds between checks (default: 600)")
     ap.add_argument("--no-popup", action="store_true",
                     help="print the heartbeat without opening a desktop popup")
+    ap.add_argument("--stall-timeout", type=float, default=0.0,
+                    help="seconds of complete output silence before the process "
+                         "tree is killed immediately (0 = only check at each "
+                         "--interval; default: 0)")
     ap.add_argument("--report", help="write a JSON result to this path")
     ap.add_argument("cmd", nargs=argparse.REMAINDER,
                     help="command to run, normally after --")
@@ -178,6 +183,8 @@ def _parse(argv: list) -> argparse.Namespace:
         ns.cmd = ns.cmd[1:]
     if ns.interval <= 0 or ns.interval != ns.interval:
         ap.error("--interval must be a positive number")
+    if ns.stall_timeout < 0 or ns.stall_timeout != ns.stall_timeout:
+        ap.error("--stall-timeout must be zero or positive")
     if not ns.cmd:
         ap.error("missing command after --")
     return ns
@@ -198,7 +205,8 @@ def main(argv: list | None = None) -> int:
         env=_child_env(),
         **kwargs,
     )
-    counter = {"bytes": 0}
+    start = time.monotonic()
+    counter = {"bytes": 0, "last": start}
     lock = threading.Lock()
     threads = [
         threading.Thread(target=_pump, args=(proc.stdout, sys.stdout, counter, lock),
@@ -208,7 +216,6 @@ def main(argv: list | None = None) -> int:
     ]
     for thread in threads:
         thread.start()
-    start = time.monotonic()
     next_check = start + ns.interval
     last_bytes = 0
     try:
@@ -217,8 +224,37 @@ def main(argv: list | None = None) -> int:
             if rc is not None:
                 break
             now = time.monotonic()
+            if ns.stall_timeout > 0:
+                with lock:
+                    last_output = counter["last"]
+                if now - last_output >= ns.stall_timeout:
+                    _kill_tree(proc)
+                    _close_popup()
+                    elapsed = time.monotonic() - start
+                    idle = now - last_output
+                    sys.stderr.write(
+                        "[WATCHDOG] stalled: no output for %.1fs (limit %.1fs, "
+                        "pid %d, elapsed %.1fs); stopping immediately; "
+                        "process tree killed\n"
+                        % (idle, ns.stall_timeout, proc.pid, elapsed))
+                    sys.stderr.flush()
+                    _write_report(ns.report, {
+                        "status": "timeout",
+                        "reason": "stalled_no_output",
+                        "phase": "watch",
+                        "interval": ns.interval,
+                        "stall_timeout": ns.stall_timeout,
+                        "elapsed": round(elapsed, 3),
+                        "idle": round(idle, 3),
+                        "pid": proc.pid,
+                        "stopped": True,
+                    })
+                    for thread in threads:
+                        thread.join(timeout=2)
+                    return EXIT_TIMEOUT
             if now < next_check:
-                time.sleep(min(next_check - now, 0.1))
+                time.sleep(min(next_check - now,
+                               0.05 if ns.stall_timeout > 0 else 0.1))
                 continue
             with lock:
                 total = counter["bytes"]

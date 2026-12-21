@@ -26,6 +26,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from .ir import (AsmHint, Binary, Break, Comment, Const, Continue, Expr, For, Goto, If,
                  Label, Return, Switch, Stmt, Unary, While)
 from .lift import LiftedBlock, LiftedFunction
+from .progress import heartbeat
 
 
 def negate(e: Optional[Expr]) -> Expr:
@@ -110,6 +111,7 @@ class Structurer:
     def run(self) -> List[Stmt]:
         """Two passes: decide the labels any goto needs, then emit with them in place."""
         entry = self.cfg.entry_block
+        heartbeat("structure", self.lf.fn.name)
         if entry is None:
             return []
 
@@ -284,11 +286,13 @@ class Structurer:
             if guard > 4000 or depth > 60:
                 out.append(Comment(text="structure too deep, remainder omitted"))
                 return out, "dead"
-            if self.deadline is not None and (guard & 0x7) == 0 \
-                    and time.monotonic() > self.deadline:
-                out.append(Comment(text="time budget exhausted, remainder omitted"))
-                self.truncated = True
-                return out, "dead"
+            if (guard & 0x7) == 0:
+                heartbeat("structure", self.lf.fn.name)
+                if self.deadline is not None \
+                        and time.monotonic() > self.deadline:
+                    out.append(Comment(text="time budget exhausted, remainder omitted"))
+                    self.truncated = True
+                    return out, "dead"
 
             if cur in stops:
                 self.last_stop = cur
@@ -363,19 +367,28 @@ class Structurer:
                     cur = nxt
                     continue
 
-                if T in stops or F in stops:
+                if T in stops or F in stops or T == latch or F == latch:
+                    handled = False
                     if T == latch:
                         out.append(If(cond=cond, then_body=[Continue()]))
+                        handled = True
                     elif T in stops:
                         self.labels_used.add(T)
                         out.append(If(cond=cond, then_body=[Goto(label=self._label(T))]))
+                        handled = True
                     if F in stops:
+                        if not handled:
+                            self.labels_used.add(T)
+                            out.append(If(cond=cond, then_body=[Goto(label=self._label(T))]))
                         self.last_stop = F
                         return out, "stop"
                     if F == latch:
                         if T != latch:
                             out.append(If(cond=negate(cond), then_body=[Continue()]))
-                        return out, "latch"
+                        if handled:
+                            return out, "latch"
+                        cur = T
+                        continue
                     cur = F
                     continue
 
@@ -491,12 +504,21 @@ class Structurer:
         if raw.term == "jcc" and T is not None and T != head and T in loop \
                 and F is not None and F not in loop and blk.cond is not None:
             self.visited.add(head)
-            body, _ = self._chain(T, {head, F}, head, depth + 1)
+            body, reason = self._chain(T, {head, F}, head, depth + 1)
+            if reason == "stop" and self.last_stop == F:
+                body.append(Break())
+            if blk.stmts:
+                inner: List[Stmt] = list(blk.stmts)
+                inner.append(If(cond=negate(blk.cond), then_body=[Break()]))
+                inner.extend(body)
+                return [While(cond=Const(1), body=inner, do_while=False)], F
             return [While(cond=blk.cond, body=body, do_while=False)], F
 
         if raw.term == "jcc" and T is not None and T not in loop and blk.cond is not None:
             self.visited.add(head)
-            body, _ = self._chain(self._bid(raw.fall_va), {head, T}, head, depth + 1)
+            body, reason = self._chain(self._bid(raw.fall_va), {head, T}, head, depth + 1)
+            if reason == "stop" and self.last_stop == T:
+                body.append(Break())
             if blk.stmts:
                 inner: List[Stmt] = list(blk.stmts)
                 inner.append(If(cond=blk.cond, then_body=[Break()]))
@@ -574,8 +596,7 @@ class Structurer:
                 cur = nxt
                 continue
             if raw.term == "jcc":
-                cur = self._bid(raw.fall_va)
-                continue
+                break
             if raw.term == "fall":
                 cur = self._bid(raw.fall_va)
                 continue

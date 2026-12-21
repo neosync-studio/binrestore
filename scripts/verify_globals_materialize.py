@@ -146,7 +146,10 @@ def main() -> int:
     globals_text = GLOBALS.read_text(encoding="utf-8") if GLOBALS.exists() else ""
     check("table materialized", "unsigned char table[16]" in globals_text
           and "0x0b, 0x00, 0x00, 0x00" in globals_text)
-    check("message exact size", "unsigned char message[9]" in globals_text)
+    message_decl = re.search(r"unsigned char (?:message|str_[0-9a-f]+)\[9\]",
+                             globals_text)
+    message_bytes = "0x68, 0x69, 0x20, 0x74, 0x68, 0x65, 0x72, 0x65, 0x00,"
+    check("message exact size", bool(message_decl) and message_bytes in globals_text)
     g_state = re.search(r"unsigned char g_state\[(\d+)\]", globals_text)
     check("writable global materialized", bool(g_state) and int(g_state.group(1)) >= 4
           and "0x05, 0x00, 0x00, 0x00" in globals_text)

@@ -12,6 +12,7 @@
 | 2 | 用法、路径或格式错误 | argparse 参数解析错误；`--limit`、`--timeout`、`--max-len` 为负；`--llm` 未设 `BINRESTORE_ALLOW_REMOTE=1` 或缺少 API key；不支持的格式或非 x86-64 目标（`UnsupportedFormat`）；输入文件不存在（`FileNotFoundError`）。 |
 | 3 | 镜像损坏或 LLM 失败 | 无法抢救的镜像头损坏（`BadImage`，典型是损坏的 ELF；PE 头不可用时默认会带警告平铺成单块 blob，加 `--strict-pe` 才变成退出码 1）；反编译后的 `--llm` 增强调用失败（`LLM enhancement failed`）。 |
 | 4 | 严格模式遇到未建模指令 | `dec --strict` 遇到提升器未建模的指令，输出 `Error: Strict mode enabled... Aborting.` 并中止。 |
+| 124 | 进度看门狗停机 | `dec --stall-timeout` 在限定时间内没有收到函数发现、提升、结构化或输出阶段的任何心跳；打印 `[STALL] ... stopping immediately`，可选写出 `--stall-report`，然后退出。 |
 | 6 | 严格 code-map 失败 | 设置了 `--strict-code-map`，且函数发现报告仍包含至少一条 `data`、`overlapping_code`、`sharedtail` 或 `anchor`。不加该开关时同样内容只是警告，退出码仍为 0。 |
 | 130 | 被中断 | 运行中按下 Ctrl-C（`KeyboardInterrupt`）。 |
 
@@ -43,12 +44,13 @@ JSON 表格中的 `result.status` 不是进程退出码，取值如下：
 | 退出码 | 含义 | 触发原因 |
 |---|---|---|
 | 子进程 rc | 被包装命令结束 | 原样透传子进程自己的退出码（0、1、2、124 等都保持子进程的含义）。 |
-| 124 | 无输出超时 | 整整一个 `--interval` 内子进程 stdout/stderr 没有增长；整棵进程树被杀，报告写入 `"status": "timeout"`、`"reason": "no_output"`。 |
+| 124 | 无输出超时或静默停机 | 整整一个 `--interval` 内子进程 stdout/stderr 没有增长（`"reason": "no_output"`），或 `--stall-timeout` 到期时子进程没有任何输出（`"reason": "stalled_no_output"`、`"stopped": true`）；两种情况都会杀掉整棵进程树。 |
 | 130 | 被中断 | 监视期间按下 Ctrl-C。 |
-| 2 | 用法错误 | 选项错误、`--interval` 不是正数，或 `--` 后面没有命令（argparse）。 |
+| 2 | 用法错误 | 选项错误、`--interval` 不是正数、`--stall-timeout` 为负，或 `--` 后面没有命令（argparse）。 |
 
-`--report PATH` 在正常退出时写入 `{"status": "ok", "returncode": ...}`，超时时
-写入 `{"status": "timeout", "reason": "no_output", "phase": "watch", ...}`。
+`--report PATH` 在正常退出时写入 `{"status": "ok", "returncode": ...}`，间隔超时时
+写入 `{"status": "timeout", "reason": "no_output", "phase": "watch", ...}`；立即静默停机
+写入 `{"status": "timeout", "reason": "stalled_no_output", "stopped": true, ...}`。
 
 ## 验证与编译门脚本
 

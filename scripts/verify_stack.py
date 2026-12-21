@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -94,10 +95,22 @@ EXPECT = {
 }
 
 
+def zig_prefix() -> list:
+    """Command prefix for zig cc, preferring a system zig executable."""
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "cc"]
+    return [sys.executable, "-m", "ziglang", "cc"]
+
+
 def build(triple: str, dest: Path, flags: list[str]) -> None:
     """Compile the probe with zig cc and the requested optimisation flags."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [sys.executable, "-m", "ziglang", "cc", "-target", triple,
+    if "windows" in triple:
+        # Windows x64 omits frame pointers at -O2 by default; passing the
+        # flag explicitly makes some zig cc versions loop in the optimizer.
+        flags = [f for f in flags if f != "-fomit-frame-pointer"]
+    cmd = zig_prefix() + ["-target", triple,
            *flags, "-shared", "-fPIC", "-fno-sanitize=all",
            "-o", str(dest), str(SRC)]
     proc = subprocess.run(cmd, capture_output=True, text=True)

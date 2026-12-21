@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from binrestore.diffexec import find_cc
+from binrestore.loader import load
 
 OUT = ROOT / "out" / "verify" / "cli_edges"
 TARGET = OUT / "edges.dll"
@@ -33,16 +34,21 @@ def build() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     SOURCE.write_text(
         "#include <stdint.h>\n"
+        "#if defined(_WIN32)\n"
+        "#define BR_EXPORT __declspec(dllexport)\n"
+        "#else\n"
+        "#define BR_EXPORT __attribute__((visibility(\"default\")))\n"
+        "#endif\n"
         f'static const char long_text[] = "{LONG}";\n'
         f'static const char short_text[] = "{SHORT}";\n'
-        "__declspec(dllexport) int read_long(unsigned a) { return (int)long_text[a & 1]; }\n"
-        "__declspec(dllexport) int read_short(unsigned a) { return (int)short_text[a & 1]; }\n",
+        "BR_EXPORT int read_long(unsigned a) { return (int)long_text[a & 1]; }\n"
+        "BR_EXPORT int read_short(unsigned a) { return (int)short_text[a & 1]; }\n",
         encoding="utf-8")
     cc = find_cc("")
     cmd = cc.split()
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O1", "-shared", "-o", str(TARGET), str(SOURCE)]
+    cmd += ["-O1", "-fPIC", "-shared", "-o", str(TARGET), str(SOURCE)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")
@@ -63,18 +69,25 @@ def main() -> int:
     checks = []
     build()
     dll = str(TARGET)
+    img = load(dll)
+    code_sec = next(s for s in img.sections if s.executable and s.raw_size)
+    data_sec = next(s for s in img.sections
+                    if not s.executable and s.raw_size and s.name in (".rdata", ".rodata"))
+    code_va = code_sec.va
+    data_va = data_sec.va + 8
 
-    good = run_cli(["dis", dll, "--addr", "0x180001000", "-c", "3"])
+    good = run_cli(["dis", dll, "--addr", hex(code_va), "-c", "3"])
     empty = run_cli(["dis", dll, "--addr", "0xffffffffffffffff", "-c", "3"])
-    data = run_cli(["dis", dll, "--addr", "0x180029088", "-c", "3"])
+    data = run_cli(["dis", dll, "--addr", hex(data_va), "-c", "3"])
 
-    checks.append(("dis works", good.returncode == 0 and "0x180001000:" in good.stdout))
+    checks.append(("dis works",
+                   good.returncode == 0 and f"{code_va:#x}:" in good.stdout))
     checks.append(("dis empty fails", empty.returncode == 1 and not empty.stdout))
     checks.append(("dis empty explains",
                    "no instructions" in empty.stderr
                    and "not mapped" in empty.stderr))
     checks.append(("dis decodes data bytes",
-                   data.returncode == 0 and "0x180029" in data.stdout))
+                   data.returncode == 0 and f"{data_va:#x}:" in data.stdout))
 
     default = run_cli(["strings", dll])
     capped = run_cli(["strings", dll, "--max-len", "40"])

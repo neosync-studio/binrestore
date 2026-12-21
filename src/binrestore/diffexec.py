@@ -58,7 +58,9 @@ from .loader import Image
 from .pipeline import Decompiler
 from .prelude import PRELUDE, PRELUDE_NAME
 
-PURE_CALLS = ("__v_", "__mulhi_", "br_cpuid")
+PURE_CALLS = ("__v_", "__mulhi_", "__sar", "__bsr", "__ctz",
+              "__builtin_bswap", "br_f32_bits", "br_f64_bits", "br_f80_bits",
+              "br_rnd_", "br_trunc_", "br_cpuid")
 
 EDGE_VALUES = [
     0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 4095,
@@ -234,6 +236,9 @@ def screen(body: Sequence[Stmt], image: Image, fn=None) -> dict:
                 if isinstance(inner, Global):
                     allow_global(inner)
                     continue
+                if any(isinstance(x, Var) and x.key == "frame:base"
+                       for x in walk_expr(inner)):
+                    continue
                 reasons.add("memory")
             elif isinstance(node, Call):
                 if not getattr(node, "indirect", "") and node.target.startswith(PURE_CALLS):
@@ -361,7 +366,7 @@ def harness_source(items: Sequence[dict]) -> str:
         value = defined[name]
         raw = ", ".join("0x%02x" % ((value >> (8 * i)) & 0xff)
                         for i in range(8))
-        out.append("_Alignas(16) unsigned char %s[8] = { %s };" % (name, raw))
+        out.append("_Alignas(16) unsigned char %s[32] = { %s };" % (name, raw))
     if defined:
         out.append("")
     for it in items:

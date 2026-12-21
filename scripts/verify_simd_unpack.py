@@ -29,20 +29,25 @@ CASES = 200
 HELPER_SOURCE = """#include <stdint.h>
 #include <immintrin.h>
 #include "binrestore_prelude.h"
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
 
 #define MAKE128(lo, hi) ((br_u128)(lo) | ((br_u128)(hi) << 64))
 #define STORE(out, r) do { (out)[0] = (uint64_t)(r); \\
                            (out)[1] = (uint64_t)((r) >> 64); } while (0)
 
 #define WRAP(name, intr)                                                      \\
-    __declspec(dllexport) void t_##name(uint64_t alo, uint64_t ahi,           \\
+    BR_EXPORT void t_##name(uint64_t alo, uint64_t ahi,           \\
                                         uint64_t blo, uint64_t bhi,           \\
                                         uint64_t *out)                        \\
     {                                                                         \\
         br_u128 r = __v_##name(MAKE128(alo, ahi), MAKE128(blo, bhi));         \\
         STORE(out, r);                                                        \\
     }                                                                         \\
-    __declspec(dllexport) void n_##name(uint64_t alo, uint64_t ahi,           \\
+    BR_EXPORT void n_##name(uint64_t alo, uint64_t ahi,           \\
                                         uint64_t blo, uint64_t bhi,           \\
                                         uint64_t *out)                        \\
     {                                                                         \\
@@ -64,8 +69,13 @@ WRAP(punpckhqdq, _mm_unpackhi_epi64)
 
 FIXTURE_SOURCE = """#include <stdint.h>
 #include <immintrin.h>
+#if defined(_WIN32)
+#define BR_EXPORT __declspec(dllexport)
+#else
+#define BR_EXPORT __attribute__((visibility("default")))
+#endif
 
-__declspec(dllexport) uint64_t spread(uint64_t a, uint64_t b, int which)
+BR_EXPORT uint64_t spread(uint64_t a, uint64_t b, int which)
 {
     __m128i x = _mm_set_epi64x((long long)(a * 3 + 1), (long long)a);
     __m128i y = _mm_set_epi64x((long long)(b * 5 + 2), (long long)b);
@@ -113,7 +123,8 @@ def build() -> None:
     proc = run_cli(["prelude", "--out", str(OUT)])
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or "prelude failed")
-    base = cc_command() + ["-std=gnu11", "-O1", "-shared", "-I", str(OUT)]
+    base = cc_command() + ["-std=gnu11", "-O1", "-fPIC", "-msse4.1", "-shared",
+                            "-I", str(OUT)]
     for text, name, target in ((HELPER_SOURCE, "helper.c", HELPER_DLL),
                                (FIXTURE_SOURCE, "fixture.c", FIXTURE_DLL)):
         src = OUT / name

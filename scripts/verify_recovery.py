@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -29,13 +30,14 @@ from binrestore.pipeline import Decompiler
 
 KEYWORDS = {
     "if", "for", "while", "switch", "return", "sizeof", "do", "else",
-    "__declspec", "defined",
+    "__declspec", "defined", "BR_EXPORT",
 }
 CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 FUNC_RE = re.compile(
     r"^\s*(?:static\s+|inline\s+)*[\w\*]+\s+(\w+)\s*\([^;]*\)\s*\{", re.M)
 LOOP_RE = re.compile(r"\b(for|while)\s*\(")
-EXPORT_RE = re.compile(r"__declspec\s*\(\s*dllexport\s*\)")
+EXPORT_RE = re.compile(
+    r"^\s*(?:BR_EXPORT\b|__declspec\s*\(\s*dllexport\s*\))", re.M)
 
 
 def source_facts(path: Path) -> dict:
@@ -63,14 +65,17 @@ def source_facts(path: Path) -> dict:
 
 
 def zig_prefix() -> list[str]:
-    """Command prefix that runs the bundled zig compiler."""
-    return [sys.executable, "-m", "ziglang"]
+    """Command prefix that runs zig cc."""
+    zig = shutil.which("zig")
+    if zig:
+        return [zig, "cc"]
+    return [sys.executable, "-m", "ziglang", "cc"]
 
 
 def build_dll(src: Path, out: Path) -> None:
     """Compile one C file into a 64-bit PE DLL, unoptimised so loops survive."""
     cmd = zig_prefix() + [
-        "cc", "-target", "x86_64-windows-gnu", "-O0", "-shared", "-fPIC",
+        "-target", "x86_64-windows-gnu", "-O0", "-shared", "-fPIC",
         "-o", str(out), str(src),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True)

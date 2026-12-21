@@ -112,6 +112,47 @@ def main() -> int:
                    silent_data.get("elapsed", 0) >= 0.3
                    and isinstance(silent_data.get("pid"), int)))
 
+    fast_report = OUT / "fast_stall.json"
+    fast_start = time.monotonic()
+    fast = run_watch(10.0, SILENT, fast_report,
+                     extra=["--no-popup", "--stall-timeout", "0.3"])
+    fast_elapsed = time.monotonic() - fast_start
+    fast_data = read_report(fast_report)
+    checks.append(("stall timeout stops long before the heartbeat interval",
+                   fast.returncode == 124 and fast_elapsed < 3.0))
+    checks.append(("immediate stall message names both limits",
+                   "[WATCHDOG] stalled" in fast.stderr
+                   and "stopping immediately" in fast.stderr
+                   and "limit 0.3s" in fast.stderr))
+    checks.append(("stall report has its own reason and stopped flag",
+                   fast_data.get("status") == "timeout"
+                   and fast_data.get("reason") == "stalled_no_output"
+                   and fast_data.get("stopped") is True
+                   and fast_data.get("stall_timeout") == 0.3))
+
+    quiet_after_stall = run_watch(
+        10.0, QUIET_AFTER_ONE, OUT / "quiet_stall.json",
+        extra=["--no-popup", "--stall-timeout", "0.3"])
+    checks.append(("stall countdown starts after last output",
+                   quiet_after_stall.returncode == 124
+                   and "[WATCHDOG] stalled" in quiet_after_stall.stderr))
+
+    reset_report = OUT / "reset.json"
+    reset = run_watch(10.0, CHATTY, reset_report,
+                      extra=["--no-popup", "--stall-timeout", "0.5"])
+    reset_data = read_report(reset_report)
+    checks.append(("new output keeps resetting the stall countdown",
+                   reset.returncode == 0 and "tick 7" in reset.stdout
+                   and reset_data.get("status") == "ok"))
+
+    bad_stall = subprocess.run(
+        [sys.executable, str(WATCHDOG), "--stall-timeout", "-1", "--no-popup",
+         "--", sys.executable, "-c", "pass"],
+        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=30)
+    checks.append(("negative stall timeout is rejected", bad_stall.returncode == 2
+                   and "zero or positive" in bad_stall.stderr))
+
     pidfile = OUT / "grandchild.pid"
     if pidfile.exists():
         pidfile.unlink()

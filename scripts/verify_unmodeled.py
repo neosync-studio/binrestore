@@ -34,73 +34,6 @@ CASES = 400
 FUNCS = ("mul32_ovf", "mul64_ovf", "mul1_ovf", "imul3_ovf", "imul2_mov_ovf",
          "has_hlt")
 
-ASM_SOURCE = """.text
-
-    .globl mul32_ovf
-mul32_ovf:
-    movl %ecx, %eax
-    imull %edx, %eax
-    jo 1f
-    ret
-1:
-    movl $0xdeadbeef, %eax
-    ret
-
-    .globl mul64_ovf
-mul64_ovf:
-    movq %rcx, %rax
-    imulq %rdx, %rax
-    jo 1f
-    ret
-1:
-    movq $-1, %rax
-    ret
-
-    .globl mul1_ovf
-mul1_ovf:
-    movq %rcx, %rax
-    imulq %rdx
-    jno 1f
-    movq $-1, %rax
-1:
-    ret
-
-    .globl imul3_ovf
-imul3_ovf:
-    shrq $1, %rcx
-    imulq $8, %rcx, %rax
-    jo 1f
-    ret
-1:
-    movq $-1, %rax
-    ret
-
-    .globl imul2_mov_ovf
-imul2_mov_ovf:
-    movq %rcx, %rax
-    imulq %rdx, %rax
-    movq %rax, %rcx
-    jno 1f
-    movq $-2, %rax
-1:
-    ret
-
-    .globl has_hlt
-has_hlt:
-    xorl %eax, %eax
-    hlt
-    ret
-
-    .section .drectve,"yn"
-    .ascii " -export:mul32_ovf"
-    .ascii " -export:mul64_ovf"
-    .ascii " -export:mul1_ovf"
-    .ascii " -export:imul3_ovf"
-    .ascii " -export:imul2_mov_ovf"
-    .ascii " -export:has_hlt"
-"""
-
-
 def cc_command() -> list:
     """Compiler command line with the Windows target when zig is used."""
     cc = find_cc("")
@@ -108,6 +41,84 @@ def cc_command() -> list:
     if "ziglang" in cc:
         cmd += ["-target", "x86_64-windows-gnu"]
     return cmd
+
+
+def asm_source() -> str:
+    """Assembly fixture using the argument registers of the active ABI."""
+    win = os.name == "nt" or "windows" in " ".join(cc_command())
+    a32, b32 = ("%ecx", "%edx") if win else ("%edi", "%esi")
+    a64, b64 = ("%rcx", "%rdx") if win else ("%rdi", "%rsi")
+
+    def sym(name: str) -> str:
+        typ = "" if win else f"    .type {name}, @function\n"
+        return f"    .globl {name}\n{typ}{name}:\n"
+
+    lines = [
+        ".text",
+        "",
+        sym("mul32_ovf"),
+        f"    movl {a32}, %eax",
+        f"    imull {b32}, %eax",
+        "    jo 1f",
+        "    ret",
+        "1:",
+        "    movl $0xdeadbeef, %eax",
+        "    ret",
+        "",
+        sym("mul64_ovf"),
+        f"    movq {a64}, %rax",
+        f"    imulq {b64}, %rax",
+        "    jo 1f",
+        "    ret",
+        "1:",
+        "    movq $-1, %rax",
+        "    ret",
+        "",
+        sym("mul1_ovf"),
+        f"    movq {a64}, %rax",
+        f"    imulq {b64}",
+        "    jno 1f",
+        "    movq $-1, %rax",
+        "1:",
+        "    ret",
+        "",
+        sym("imul3_ovf"),
+        f"    shrq $1, {a64}",
+        f"    imulq $8, {a64}, %rax",
+        "    jo 1f",
+        "    ret",
+        "1:",
+        "    movq $-1, %rax",
+        "    ret",
+        "",
+        sym("imul2_mov_ovf"),
+        f"    movq {a64}, %rax",
+        f"    imulq {b64}, %rax",
+        "    movq %rax, %rcx",
+        "    jno 1f",
+        "    movq $-2, %rax",
+        "1:",
+        "    ret",
+        "",
+        sym("has_hlt"),
+        "    xorl %eax, %eax",
+        "    hlt",
+        "    ret",
+        "",
+    ]
+    if win:
+        lines += [
+            '    .section .drectve,"yn"',
+            '    .ascii " -export:mul32_ovf"',
+            '    .ascii " -export:mul64_ovf"',
+            '    .ascii " -export:mul1_ovf"',
+            '    .ascii " -export:imul3_ovf"',
+            '    .ascii " -export:imul2_mov_ovf"',
+            '    .ascii " -export:has_hlt"',
+        ]
+    else:
+        lines += ['    .section .note.GNU-stack,"",@progbits']
+    return "\n".join(lines) + "\n"
 
 
 def run_cli(args: list) -> subprocess.CompletedProcess:
@@ -123,8 +134,8 @@ def run_cli(args: list) -> subprocess.CompletedProcess:
 def build_fixture() -> None:
     """Assemble the DLL that carries the four reference functions."""
     OUT.mkdir(parents=True, exist_ok=True)
-    ASM.write_text(ASM_SOURCE, encoding="utf-8")
-    cmd = cc_command() + ["-shared", "-o", str(FIXTURE), str(ASM)]
+    ASM.write_text(asm_source(), encoding="utf-8")
+    cmd = cc_command() + ["-fPIC", "-shared", "-o", str(FIXTURE), str(ASM)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or "fixture build failed")
@@ -156,9 +167,10 @@ def compiles(path: Path) -> tuple:
 def build_recovered(path: Path, name: str) -> Path:
     """Link one generated file into a DLL so its behaviour can be observed."""
     dll = OUT / (name + "_rec.dll")
-    cmd = cc_command() + ["-std=gnu11", "-O1", "-shared",
-                          "-Wl,--export-all-symbols", "-I", str(REC),
-                          "-o", str(dll), str(path)]
+    cmd = cc_command() + ["-std=gnu11", "-O1", "-fPIC", "-shared"]
+    if os.name == "nt":
+        cmd += ["-Wl,--export-all-symbols"]
+    cmd += ["-I", str(REC), "-o", str(dll), str(path)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or "recovered build failed")

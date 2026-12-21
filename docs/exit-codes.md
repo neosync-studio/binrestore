@@ -12,6 +12,7 @@ scripts. This page lists every code the tools return and what causes it.
 | 2 | usage, path or format error | Argument parsing errors from argparse; negative `--limit`, `--timeout` or `--max-len`; `--llm` without `BINRESTORE_ALLOW_REMOTE=1` or without an API key; an unsupported file format or a non-x86-64 target (`UnsupportedFormat`); an input file that does not exist (`FileNotFoundError`). |
 | 3 | damaged image or failed LLM pass | A damaged image header that cannot be salvaged (`BadImage`, typically a broken ELF; a PE with unusable headers is mapped as a flat image with a warning by default, and `--strict-pe` turns that into exit 1); an error inside `--llm` enhancement after the code was lifted (`LLM enhancement failed`). |
 | 4 | strict unmodeled instruction | `dec --strict` met an instruction the lifter does not model and aborted with `Error: Strict mode enabled... Aborting.` |
+| 124 | progress watchdog stop | `dec --stall-timeout` saw no heartbeat from discovery, lifting, structuring or emission for the whole budget; it printed a `[STALL] ... stopping immediately` line, optionally wrote `--stall-report`, and exited. |
 | 6 | strict code-map failure | `--strict-code-map` was set and the discovery report still contains at least one `data`, `overlapping_code`, `sharedtail` or `anchor` finding. Without that flag the same findings are warnings and the exit code stays 0. |
 | 130 | interrupted | Ctrl-C (`KeyboardInterrupt`) during the run. |
 
@@ -49,13 +50,14 @@ one of:
 | code | meaning | causes |
 |---|---|---|
 | child rc | wrapped command finished | The child's own exit code is passed through unchanged (so 0, 1, 2, 124, ... mean whatever the child means). |
-| 124 | no-output timeout | One full `--interval` passed with no growth on the child's stdout/stderr; the whole process tree was killed and the report has `"status": "timeout"`, `"reason": "no_output"`. |
+| 124 | no-output timeout or stall | One full `--interval` passed with no growth on the child's stdout/stderr (`"reason": "no_output"`), or `--stall-timeout` expired while the child produced no output (`"reason": "stalled_no_output"`, `"stopped": true`). In both cases the whole process tree was killed. |
 | 130 | interrupted | Ctrl-C while watching. |
-| 2 | usage error | Bad options, `--interval` not a positive number, or no command after `--` (argparse). |
+| 2 | usage error | Bad options, `--interval` not a positive number, negative `--stall-timeout`, or no command after `--` (argparse). |
 
 `--report PATH` writes `{"status": "ok", "returncode": ...}` on a normal exit
-and `{"status": "timeout", "reason": "no_output", "phase": "watch", ...}` on a
-timeout.
+and `{"status": "timeout", "reason": "no_output", "phase": "watch", ...}` on an
+interval timeout. An immediate `--stall-timeout` stop writes
+`{"status": "timeout", "reason": "stalled_no_output", "stopped": true, ...}`.
 
 ## Verification and gate scripts
 

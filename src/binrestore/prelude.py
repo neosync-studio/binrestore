@@ -111,6 +111,54 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 
 typedef unsigned __int128 br_u128;
 
+/* 128-bit division without relying on the compiler runtime helpers
+ * (__udivti3/__umodti3).  Emitted code can define those very helpers, and a
+ * C-level u128 / u64 would lower back into a call to itself. */
+static inline br_u128 br_udiv128(br_u128 n, br_u128 d)
+{
+    if (d == 0) return 0;
+    br_u128 q = 0, r = 0;
+    for (int i = 127; i >= 0; --i) {
+        int carry = (int)(r >> 127);
+        r = (r << 1) | ((n >> i) & 1);
+        if (carry || r >= d) {
+            r -= d;
+            q |= (br_u128)1 << i;
+        }
+    }
+    return q;
+}
+
+static inline br_u128 br_urem128(br_u128 n, br_u128 d)
+{
+    if (d == 0) return 0;
+    br_u128 r = 0;
+    for (int i = 127; i >= 0; --i) {
+        int carry = (int)(r >> 127);
+        r = (r << 1) | ((n >> i) & 1);
+        if (carry || r >= d) r -= d;
+    }
+    return r;
+}
+
+static inline br_u128 br_sdiv128(br_u128 a, br_u128 b)
+{
+    int an = (int)(a >> 127), bn = (int)(b >> 127);
+    br_u128 ua = an ? (br_u128)(0 - a) : a;
+    br_u128 ub = bn ? (br_u128)(0 - b) : b;
+    br_u128 q = br_udiv128(ua, ub);
+    return (an ^ bn) ? (br_u128)(0 - q) : q;
+}
+
+static inline br_u128 br_srem128(br_u128 a, br_u128 b)
+{
+    int an = (int)(a >> 127), bn = (int)(b >> 127);
+    br_u128 ua = an ? (br_u128)(0 - a) : a;
+    br_u128 ub = bn ? (br_u128)(0 - b) : b;
+    br_u128 r = br_urem128(ua, ub);
+    return an ? (br_u128)(0 - r) : r;
+}
+
 /* An indirect call is printed as ((br_fn)(uintptr_t)rax)(a1, a2): the target
  * is an address the decompiler could only describe, never a typed pointer.
  * () leaves the parameter list unspecified, so any argument count compiles. */
@@ -123,6 +171,28 @@ typedef uint64_t (*br_fn)();
 static __inline uintptr_t br_addr(const void *p)
 {
     return (uintptr_t)p;
+}
+
+/* Byte-wise frame access. The synthetic br_frame array is a uint64_t slot
+ * store, while recovered code reads and writes 1..16 bytes at arbitrary
+ * offsets. Reinterpreting that array through pointer casts of other types is
+ * a strict-aliasing and alignment violation; compilers at -O1 can drop or
+ * reorder the stores. Copying through unsigned char keeps every access
+ * defined and lets the compiler fold the fixed-width loops. */
+static inline br_u128 br_frame_load(const void *p, unsigned n)
+{
+    const unsigned char *s = (const unsigned char *)p;
+    br_u128 v = 0;
+    for (unsigned i = 0; i < n && i < 16; ++i)
+        v |= (br_u128)s[i] << (8 * i);
+    return v;
+}
+
+static inline void br_frame_store(void *p, br_u128 v, unsigned n)
+{
+    unsigned char *d = (unsigned char *)p;
+    for (unsigned i = 0; i < n && i < 16; ++i)
+        d[i] = (unsigned char)(v >> (8 * i));
 }
 
 /* The original code divides by a constant zero (it traps at run time). A
@@ -210,6 +280,24 @@ static inline float br_f32_bits(uint32_t bits)
     return v.f[0];
 }
 
+static inline uint32_t br_f32_to_bits(float v)
+{
+    br_vec x;
+    x.qw[0] = 0;
+    x.qw[1] = 0;
+    x.f[0] = v;
+    return x.d[0];
+}
+
+static inline uint64_t br_f64_to_bits(double v)
+{
+    br_vec x;
+    x.qw[0] = 0;
+    x.qw[1] = 0;
+    x.df[0] = v;
+    return x.qw[0];
+}
+
 static inline long double br_f80_bits(uint64_t lo, uint16_t hi)
 {
     union {
@@ -222,6 +310,19 @@ static inline long double br_f80_bits(uint64_t lo, uint16_t hi)
     v.b[9] = (uint8_t)(hi >> 8);
     for (i = 10; i < 16; ++i) v.b[i] = 0;
     return v.ld;
+}
+
+static inline br_u128 br_f80_to_bits(long double v)
+{
+    union {
+        long double ld;
+        uint8_t b[16];
+    } x;
+    br_u128 r = 0;
+    int i;
+    x.ld = v;
+    for (i = 0; i < 10; ++i) r |= (br_u128)x.b[i] << (i * 8);
+    return r;
 }
 
 /* ------------------------------------------------------------------ *
@@ -326,49 +427,49 @@ static inline br_u128 __v_cvtqq2ps(br_u128 a)          /* 2 x int64 -> 2 x float
 /* ------------------------------------------------------------------ *
  * 2.5  shifts, per lane
  * ------------------------------------------------------------------ */
-static inline br_u128 __v_psrlq(br_u128 a, int n)
+static inline br_u128 __v_psrlq(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 2; ++i) x.qw[i] = (n >= 64) ? 0 : (x.qw[i] >> n);
     return x.q;
 }
 
-static inline br_u128 __v_psllq(br_u128 a, int n)
+static inline br_u128 __v_psllq(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 2; ++i) x.qw[i] = (n >= 64) ? 0 : (x.qw[i] << n);
     return x.q;
 }
 
-static inline br_u128 __v_psrld(br_u128 a, int n)
+static inline br_u128 __v_psrld(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 4; ++i) x.d[i] = (n >= 32) ? 0 : (x.d[i] >> n);
     return x.q;
 }
 
-static inline br_u128 __v_pslld(br_u128 a, int n)
+static inline br_u128 __v_pslld(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 4; ++i) x.d[i] = (n >= 32) ? 0 : (x.d[i] << n);
     return x.q;
 }
 
-static inline br_u128 __v_psrlw(br_u128 a, int n)
+static inline br_u128 __v_psrlw(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 8; ++i) x.w[i] = (n >= 16) ? 0 : (x.w[i] >> n);
     return x.q;
 }
 
-static inline br_u128 __v_psllw(br_u128 a, int n)
+static inline br_u128 __v_psllw(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 8; ++i) x.w[i] = (n >= 16) ? 0 : (x.w[i] << n);
     return x.q;
 }
 
-static inline br_u128 __v_psraw(br_u128 a, int n)      /* arithmetic: keeps the sign */
+static inline br_u128 __v_psraw(br_u128 a, uint64_t n)      /* arithmetic: keeps the sign */
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 8; ++i) {
@@ -378,7 +479,7 @@ static inline br_u128 __v_psraw(br_u128 a, int n)      /* arithmetic: keeps the 
     return x.q;
 }
 
-static inline br_u128 __v_psrad(br_u128 a, int n)
+static inline br_u128 __v_psrad(br_u128 a, uint64_t n)
 {
     br_vec x = {.q = a};
     for (int i = 0; i < 4; ++i) {
@@ -627,6 +728,13 @@ static inline br_u128 __v_pcmpeqw(br_u128 a, br_u128 b)
     return x.q;
 }
 
+static inline br_u128 __v_pcmpgtw(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    for (int i = 0; i < 8; ++i) x.w[i] = (x.sw[i] > y.sw[i]) ? 0xFFFFu : 0u;
+    return x.q;
+}
+
 static inline br_u128 __v_andnps(br_u128 a, br_u128 b) /* dst = ~dst & src */
 {
     br_vec x = {.q = a}, y = {.q = b};
@@ -674,6 +782,18 @@ static inline br_u128 __v_packuswb(br_u128 a, br_u128 b)
         r.b[i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
         v = y.sw[i];
         r.b[8 + i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+    return r.q;
+}
+
+static inline br_u128 __v_packsswb(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b}, r;
+    for (int i = 0; i < 8; ++i) {
+        int v = x.sw[i];
+        r.sb[i] = (int8_t)(v < -128 ? -128 : (v > 127 ? 127 : v));
+        v = y.sw[i];
+        r.sb[8 + i] = (int8_t)(v < -128 ? -128 : (v > 127 ? 127 : v));
     }
     return r.q;
 }
