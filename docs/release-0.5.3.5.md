@@ -63,6 +63,31 @@ Final-tree log files (size in bytes, SHA256):
 1154  ED506AEB2EFC51D87EEFABC15A8EC9E4D7AD830362DDF295063AAF4CF30463D2  verify_watchdog.log
 51    98CBC5BBD5B41C2880DA720F2D17C4813F4CD79529CB0F3E9177DC3F06B574B2  verify_elf_long_double_indirect.log
 
+Release status
+
+Version bumped to 0.5.3.5 in pyproject.toml and src/binrestore/__init__.py;
+README status lines and CHANGELOG were updated. Source commit 5510371 is
+tagged v0.5.3.5.
+
+Release artifacts
+
+- binrestore-0.5.3.5-py3-none-any.whl, 228194 bytes, SHA256
+  1E659A3360E798F3FE4761DF4B9F610B5F611D2F3B3A0A80C0581577231C3C11;
+  installed into an isolated target directory, reports binrestore 0.5.3.5,
+  contains progress.py, METADATA Version 0.5.3.5, and selftest reports
+  38 passed / 0 failed.
+- binrestore-0.5.3.5.tar.gz, 520884 bytes, SHA256
+  F87C4032F6A832D92E3EE16DE2C46C955452AF9DA75C3867EB9A654A1A096915;
+  144 entries, includes the final source, docs and verify scripts including
+  the new long double regressions, with no out, dist, build, __pycache__ or
+  egg-info entries.
+
+Both artifacts were built from source commit 5510371, the commit tagged
+v0.5.3.5. The release is published as a GitHub pre-release named binrestore
+0.5.3.5 Pro Preview with these two assets. This artifact and verification
+addendum was appended afterward on main and does not change the tagged code;
+the sdist carries the earlier copy of this document.
+
 Known limits
 
 - Runtime verification was Linux ELF with GCC; Windows PE runtime verification
@@ -74,10 +99,5 @@ Known limits
 - AVX/MMX, SEH/C++ EH and TLS are not modeled; there is no struct, array or
   pointer type recovery; unmodeled instructions still require --strict or
   manual review.
-
-Release status
-
-Version bumped to 0.5.3.5 in pyproject.toml and src/binrestore/__init__.py;
-README status lines and CHANGELOG were updated.
 
 [End of file.]
