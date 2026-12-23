@@ -5,8 +5,10 @@ Cooperative progress watchdog for long-running commands.
 
 Long jobs call heartbeat() whenever a meaningful unit of work completes:
 one instruction batch, one basic block, one discovered function, one
-decompilation phase. A background thread watches the last heartbeat and,
-when no beat has arrived for the configured timeout, prints a clear
+decompilation phase. On POSIX main threads a SIGALRM interval timer watches
+the last heartbeat without creating a background thread or a second malloc
+arena, so tight memory limits are not consumed by the watchdog itself.
+When no beat has arrived for the configured timeout, it prints a clear
 diagnostic naming the phase and terminates the process with exit code 124.
 This turns a silent hang into an immediate, attributable stop instead of
 leaving the caller waiting forever.
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -43,10 +46,11 @@ def _write_report(path: Optional[str], data: dict) -> None:
 class ProgressWatchdog:
     """Stop the process when no heartbeat arrives for timeout seconds.
 
-    beat only updates in-memory state; the monitor thread samples it at
-    a short interval. On stall the message is written to stderr before the
-    report file and before the process exits, so both a terminal user and a
-    CI artifact can see exactly where execution stopped.
+    beat only updates in-memory state; a POSIX interval signal samples it
+    on the main thread, with a background-thread fallback on other platforms.
+    On stall the message is written to stderr before the report file and
+    before the process exits, so both a terminal user and a CI artifact can
+    see exactly where execution stopped.
     """
 
     def __init__(self, timeout: float, *, report_path: Optional[str] = None,
@@ -63,9 +67,11 @@ class ProgressWatchdog:
         if poll is None:
             poll = max(0.0005, min(0.05, self.timeout / 4.0))
         self.poll = float(poll)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._signal_mode = False
+        self._old_alarm = None
         self._started = 0.0
         self._last = 0.0
         self._stage = "startup"
@@ -73,6 +79,12 @@ class ProgressWatchdog:
         self._beats = 0
         self._fired = False
         self._exited = False
+
+    @staticmethod
+    def _can_use_signal() -> bool:
+        """True on POSIX main threads, where SIGALRM avoids a second arena."""
+        return (hasattr(signal, "setitimer") and hasattr(signal, "SIGALRM")
+                and threading.current_thread() is threading.main_thread())
 
     def start(self) -> "ProgressWatchdog":
         """Arm the monitor and make heartbeat() report to this instance."""
@@ -84,10 +96,29 @@ class ProgressWatchdog:
             self._beats = 0
             self._fired = False
         _ACTIVE = self
-        self._thread = threading.Thread(target=self._monitor, name="br-stall-watch",
-                                        daemon=True)
-        self._thread.start()
+        if self._can_use_signal():
+            self._signal_mode = True
+            self._old_alarm = signal.getsignal(signal.SIGALRM)
+            signal.signal(signal.SIGALRM, self._on_alarm)
+            signal.setitimer(signal.ITIMER_REAL, self.poll, self.poll)
+        else:
+            self._signal_mode = False
+            self._thread = threading.Thread(
+                target=self._monitor, name="br-stall-watch", daemon=True)
+            self._thread.start()
         return self
+
+    def _on_alarm(self, _signum, _frame) -> None:
+        """SIGALRM handler: check silence without allocating a thread."""
+        if self._fired:
+            return
+        now = time.monotonic()
+        last = self._last
+        if now - last < self.timeout:
+            return
+        self._fired = True
+        self._fire(self._stage, self._detail, self._beats,
+                   now - last, now - self._started, now)
 
     def beat(self, stage: Optional[str] = None,
              detail: Optional[str] = None) -> None:
@@ -112,10 +143,18 @@ class ProgressWatchdog:
             }
 
     def stop(self) -> None:
-        """Disarm the monitor and join its thread."""
+        """Disarm the monitor and restore the signal or join its thread."""
         global _ACTIVE
         if _ACTIVE is self:
             _ACTIVE = None
+        if self._signal_mode:
+            signal.setitimer(signal.ITIMER_REAL, 0, 0)
+            old = self._old_alarm
+            if old is not None:
+                signal.signal(signal.SIGALRM, old)
+            self._old_alarm = None
+            self._signal_mode = False
+            return
         self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():

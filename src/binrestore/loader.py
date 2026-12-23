@@ -81,6 +81,9 @@ class Image:
     subsystem: str = ""
     relocs: Dict[int, int] = field(default_factory=dict)
     reloc_addends: Dict[int, int] = field(default_factory=dict)
+    plt_targets: Dict[int, int] = field(default_factory=dict)
+    plt_names: Dict[int, str] = field(default_factory=dict)
+    plt_imports: Dict[int, int] = field(default_factory=dict)
     init_array: List[int] = field(default_factory=list)
     symbol_sizes: Dict[int, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
@@ -110,10 +113,19 @@ class Image:
         s = self.section_of(va)
         return bool(s and s.executable)
 
+    def is_plt(self, va: int) -> bool:
+        """True when the VA belongs to a PLT stub section."""
+        if va in self.plt_targets or va in self.plt_names:
+            return True
+        s = self.section_of(va)
+        return bool(s and s.name.startswith(".plt"))
+
     def name_at(self, va: int) -> Optional[str]:
         """Best known name for a VA: symbol, export or import."""
         if va in self.symbols:
             return self.symbols[va]
+        if va in self.plt_names:
+            return self.plt_names[va]
         if va in self.exports:
             return self.exports[va]
         if va in self.imports:
@@ -766,8 +778,19 @@ def _elf_plt(image: Image) -> None:
             disp = struct.unpack_from("<i", data, start + 2)[0]
             target = sec.va + start + 6 + disp
             imp = image.imports.get(target)
-            if imp:
-                image.symbols.setdefault(sec.va + base, imp.name)
+            name = imp.name if imp else None
+            if name is None and image.relocs.get(target) in (6, 7):
+                addend = image.reloc_addends.get(target)
+                if addend:
+                    name = image.symbols.get(addend)
+            if name:
+                addend = image.reloc_addends.get(target)
+                if addend:
+                    image.plt_targets.setdefault(sec.va + base, addend)
+                    image.plt_names.setdefault(sec.va + base, name)
+                elif imp:
+                    image.symbols.setdefault(sec.va + base, name)
+                    image.plt_imports.setdefault(sec.va + base, target)
 
 
 def _load_elf(path: str) -> Image:

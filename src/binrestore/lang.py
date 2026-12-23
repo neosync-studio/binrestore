@@ -771,6 +771,8 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
                 has_ret = True
     ret_width = lf.ret_expr.width if lf.ret_expr is not None else 32
     ret_fp = bool(lf.ret_fp)
+    if lf.ret_fp:
+        ret_width = lf.ret_fp
     if lf.ret_expr is not None and isinstance(lf.ret_expr, Load) and lf.ret_expr.fp:
         ret_fp = True
         ret_width = lf.ret_expr.width

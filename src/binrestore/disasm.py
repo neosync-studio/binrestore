@@ -298,6 +298,8 @@ class Disassembler:
             try:
                 for g in cs_insn.groups:
                     groups.append(cs_insn.group_name(g))
+            except MemoryError:
+                raise
             except Exception:
                 pass
             return Insn(
@@ -310,6 +312,8 @@ class Disassembler:
                 groups=groups,
                 is_data=(cs_insn.id == 0),
             )
+        except MemoryError:
+            raise
         except Exception:
             return Insn(
                 addr=cs_insn.address,

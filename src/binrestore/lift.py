@@ -67,12 +67,19 @@ MAX_STACK_PARAM_SLOTS = 32
 
 HELPER_ARGC = {
     "__divti3": 4, "__udivti3": 4, "__modti3": 4, "__umodti3": 4,
+    "__divmodti4": 5, "__udivmodti4": 5,
     "__multi3": 4, "__ashlti3": 3, "__ashrti3": 3, "__lshrti3": 3,
     "__divdi3": 2, "__udivdi3": 2, "__moddi3": 2, "__umoddi3": 2,
+    "__popcountdi2": 1, "__popcountsi2": 1, "__popcountti2": 2,
+    "__clzdi2": 1, "__clzsi2": 1, "__clzti2": 2,
+    "__ctzdi2": 1, "__ctzsi2": 1, "__ctzti2": 2,
+    "__ffsdi2": 1, "__ffssi2": 1, "__paritydi2": 1,
+    "__paritysi2": 1, "__parityti2": 2,
 }
 
 HELPER_RET128 = frozenset({
-    "__divti3", "__udivti3", "__modti3", "__umodti3", "__multi3",
+    "__divti3", "__udivti3", "__modti3", "__umodti3",
+    "__divmodti4", "__udivmodti4", "__multi3",
     "__ashlti3", "__ashrti3", "__lshrti3",
 })
 
@@ -165,6 +172,14 @@ class UnmodeledInstruction(Exception):
         super().__init__(f"Unmodeled instruction '{mnem}' encountered at 0x{addr:x}")
 
 
+class UnsupportedStack(Exception):
+    """Raised when a function changes RSP by a dynamic amount."""
+
+    def __init__(self, addr: int):
+        self.addr = addr
+        super().__init__(f"dynamic stack allocation at 0x{addr:x} is not supported")
+
+
 @dataclass
 class LiftedBlock:
     block: Block
@@ -237,12 +252,17 @@ class Lifter:
         self._frame_array_origin = 0
         self._frame_array_size = 0
         self._frame_base_obj: Optional[Var] = None
+        self._dynamic_stack: Optional[int] = None
+        self._rbp_frame = self._has_rbp_frame(cfg)
         indexed, forigin, fsize = self._scan_frame_layout(cfg)
+        if self._dynamic_stack is not None:
+            raise UnsupportedStack(self._dynamic_stack)
         if indexed:
             self._frame_array_origin = forigin
             self._frame_array_size = fsize
             self._frame_base_obj = Var(key="frame:base", name="br_frame", width=64)
         self._arg_regs = list(self.abi.int_args)
+        self._incoming_cache = None
         self._arg_slot = self._assign_arg_slots()
         self._last_arith = None
         self.stackvars: Dict[str, Var] = {}
@@ -252,11 +272,18 @@ class Lifter:
         self._fp_known: Dict[str, int] = {}
         self._stack_access: Dict[int, bool] = {}
         self._stack_arg_offsets: Set[int] = set()
+        self._stack_arg_rel: Dict[int, int] = {}
+        self._ld_stack_starts: Set[int] = set()
+        self._stack_alias_inits: List[Stmt] = []
+        self._push_src: Dict[int, Optional[str]] = {}
+        self._ret_ld_cache: Dict[int, bool] = {}
+        self._ret_ld_active: Set[int] = set()
         self._stack_param_widths: Dict[int, int] = {}
         self._stack_param_fp: Dict[int, int] = {}
         self._stack_fp: Dict[int, int] = {}
         self._fp_slot_keys: set = set()
         self._stack_note = ""
+        self._win_stack_vals: Dict[str, Expr] = {}
         self._rsp_valid = True
         self._insn_pos = 0
         self._canary_addrs = set()
@@ -281,6 +308,12 @@ class Lifter:
             lifted = self._lift_passes(cfg)
 
         self._fix_float_returns(lifted)
+        if self.fp_ret_width in (32, 64):
+            for lb in lifted.values():
+                for s in lb.stmts:
+                    if (isinstance(s, Return) and isinstance(s.value, Call)
+                            and getattr(s.value, "fp_width", 0) == 0):
+                        s.value.fp_width = self.fp_ret_width
         self._prune_dead_temps(lifted)
         if self.fp_ret_width is None and self._x87_return:
             self.fp_ret_width = X87_WIDTH
@@ -288,6 +321,11 @@ class Lifter:
         self._dedup_calls(lifted)
         self._promote_cross_block_calls(lifted)
         self._finalize_stack_args()
+        if self._stack_alias_inits and lifted:
+            first_block = cfg.blocks[cfg.order[0]]
+            first_lifted = lifted.get(first_block.id)
+            if first_lifted is not None:
+                first_lifted.stmts[:0] = list(self._stack_alias_inits)
         return LiftedFunction(
             fn=fn, cfg=cfg, blocks=lifted, stackvars=self.stackvars,
             globals=self.globals, ret_expr=ret_expr,
@@ -359,6 +397,28 @@ class Lifter:
                         oblk.stmts[j] = Assign(dst=var, src=t.call)
                         break
 
+    @staticmethod
+    def _has_rbp_frame(cfg: CFG) -> bool:
+        """True when rbp is used as a frame pointer, not a saved register."""
+        for blk in cfg.blocks.values():
+            for insn in blk.insns:
+                m = (insn.mnem or "").lower()
+                ops = insn.ops
+                if m in ("enter", "leave"):
+                    return True
+                if m not in ("mov", "lea") or len(ops) < 2:
+                    continue
+                a, b = ops
+                if a.kind != "reg" or canon_reg(a.reg) not in ("RBP", "EBP"):
+                    continue
+                if m == "mov" and b.kind == "reg" \
+                        and canon_reg(b.reg) in ("RSP", "ESP"):
+                    return True
+                if m == "lea" and b.kind == "mem" and b.mem is not None \
+                        and b.mem.base in ("RSP", "ESP") and not b.mem.index:
+                    return True
+        return False
+
     def _scan_frame_layout(self, cfg: CFG) -> Tuple[bool, int, int]:
         """Find indexed stack accesses and size a byte-accurate local frame."""
         rsp_rel: Optional[int] = 0
@@ -370,6 +430,7 @@ class Lifter:
         frame_alloc = 0
         fp_pos_alloc = 0
         stack_regs: set = set()
+        rsp_alias_regs: set = set()
         stack_reg_offs: Dict[str, int] = {}
         stack_slots: set = set()
         direct_ranges: List[Tuple[int, int]] = []
@@ -401,7 +462,8 @@ class Lifter:
                 if m in ("push", "pop"):
                     op = ops[0] if ops else None
                     reg = (op.reg or "").upper() if op is not None and op.kind == "reg" else ""
-                    if reg not in ("RBP", "EBP") and rsp_rel is not None:
+                    frame_save = reg in ("RBP", "EBP") and self._rbp_frame
+                    if not frame_save and rsp_rel is not None:
                         if m == "push":
                             rsp_rel -= self.bits // 8
                         else:
@@ -413,6 +475,15 @@ class Lifter:
                         and not ops[1].mem.index:
                     fp_off = (rsp_rel or 0) + ops[1].mem.disp
                     uses_fp = True
+                    stack_regs.discard(canon_reg(ops[0].reg))
+                    continue
+                if m == "lea" and len(ops) >= 2 and ops[0].kind == "reg" \
+                        and ops[0].reg in ("RSP", "ESP") and ops[1].kind == "mem" \
+                        and ops[1].mem and ops[1].mem.base in ("RSP", "ESP") \
+                        and not ops[1].mem.index and rsp_rel is not None:
+                    rsp_rel += ops[1].mem.disp
+                    frame_alloc = max(frame_alloc, -rsp_rel)
+                    min_off = min(min_off, rsp_rel)
                     stack_regs.discard(canon_reg(ops[0].reg))
                     continue
                 if m == "mov" and len(ops) == 2 and ops[0].kind == "reg" \
@@ -429,8 +500,10 @@ class Lifter:
                     rsp_rel = 0
                     continue
                 if m in ("sub", "add") and len(ops) == 2 and ops[0].kind == "reg" \
-                        and ops[0].reg == "RSP" and ops[1].kind == "imm" \
-                        and rsp_rel is not None:
+                        and ops[0].reg == "RSP" and rsp_rel is not None:
+                    if ops[1].kind != "imm":
+                        self._dynamic_stack = insn.addr
+                        continue
                     if m == "sub":
                         rsp_rel -= ops[1].imm
                         frame_alloc = max(frame_alloc, -rsp_rel)
@@ -453,6 +526,16 @@ class Lifter:
                             direct_ranges.append((off, max(width, 1)))
                         min_off = min(min_off, off)
                         max_off = max(max_off, off + width)
+                        continue
+                    alias_base = canon_reg(mem.base) if mem.base else ""
+                    if not mem.index and alias_base in rsp_alias_regs \
+                            and alias_base in stack_reg_offs:
+                        aoff = stack_reg_offs[alias_base] + mem.disp
+                        awidth = max((op.width or 64) // 8, 1)
+                        if m != "lea":
+                            direct_ranges.append((aoff, awidth))
+                        min_off = min(min_off, aoff)
+                        max_off = max(max_off, aoff + awidth)
                         continue
                     base_ptr = reg_is_stack(mem.base)
                     index_ptr = reg_is_stack(mem.index)
@@ -482,10 +565,36 @@ class Lifter:
                                 continue
                             bases = (canon_reg(op.mem.base) if op.mem.base else "",
                                      canon_reg(op.mem.index) if op.mem.index else "")
+                            if (bases[0] in rsp_alias_regs
+                                    and not op.mem.index):
+                                continue
                             if bases[0] in stack_regs or bases[1] in stack_regs:
                                 if op.mem.index or op.mem.disp != 0 or op.mem.scale != 1:
                                     indexed = True
                                     break
+
+                # A stack address handed to a call or returned is an escape:
+                # it has to live in the synthetic frame array, not a scalar.
+                if m == "call":
+                    call_args = {"RDI", "RSI", "RDX", "RCX", "R8", "R9"}
+                    if (stack_regs & call_args) or any(
+                            op.kind == "reg" and op.reg
+                            and canon_reg(op.reg) in stack_regs
+                            for op in ops):
+                        indexed = True
+                    for r in ("RAX", "RCX", "RDX", "RSI", "RDI",
+                              "R8", "R9", "R10", "R11"):
+                        stack_regs.discard(r)
+                        rsp_alias_regs.discard(r)
+                        stack_reg_offs.pop(r, None)
+                if m.startswith("ret"):
+                    if "RAX" in stack_regs:
+                        indexed = True
+                if m in ("cmp", "test"):
+                    for op in ops:
+                        if op.kind == "reg" and op.reg and canon_reg(op.reg) in stack_regs:
+                            indexed = True
+                            break
 
                 # Advance stack-pointer provenance for data movement.
                 if m == "lea" and len(ops) >= 2 and ops[0].kind == "reg" \
@@ -511,8 +620,7 @@ class Lifter:
                             max_off = max(max_off, aoff + 8)
                         else:
                             stack_reg_offs.pop(dst_reg, None)
-                        if mem.index or mem.disp != 0:
-                            indexed = True
+                        indexed = True
                     else:
                         stack_regs.discard(dst_reg)
                         stack_reg_offs.pop(dst_reg, None)
@@ -520,9 +628,21 @@ class Lifter:
                     dst, src = ops[0], ops[1]
                     if dst.kind == "reg":
                         dst_reg = canon_reg(dst.reg)
+                        if src.kind == "reg" and canon_reg(src.reg) in (
+                                "RSP", "ESP"):
+                            if dst_reg not in ("RSP", "ESP", "RBP", "EBP"):
+                                rsp_alias_regs.add(dst_reg)
+                        elif src.kind == "reg" and canon_reg(src.reg) in rsp_alias_regs:
+                            if dst_reg not in ("RSP", "ESP", "RBP", "EBP"):
+                                rsp_alias_regs.add(dst_reg)
+                        else:
+                            rsp_alias_regs.discard(dst_reg)
                         if src.kind == "reg" and reg_is_stack(src.reg):
                             stack_regs.add(dst_reg)
                             src_off = stack_reg_offs.get(canon_reg(src.reg))
+                            if src_off is None and canon_reg(src.reg) in ("RSP", "ESP") \
+                                    and rsp_rel is not None:
+                                src_off = rsp_rel
                             if src_off is None and uses_fp \
                                     and canon_reg(src.reg) in ("RBP", "EBP"):
                                 src_off = fp_off
@@ -571,6 +691,8 @@ class Lifter:
                     if b_off >= a_off + a_w:
                         break
                     if b_off != a_off:
+                        if a_w == X87_WIDTH // 8 and b_off == a_off + 8:
+                            continue
                         indexed = True
                         break
                 if indexed:
@@ -589,7 +711,8 @@ class Lifter:
             return False
         for n in walk_expr(e):
             if isinstance(n, Var) and (n.key == "frame:base"
-                                      or n.key.startswith("stk:")):
+                                      or (n.key.startswith("stk:")
+                                          and not n.is_param)):
                 return True
         return False
 
@@ -619,6 +742,95 @@ class Lifter:
             offset = self._simplify(Binary("-", offset, Const(-rel, 64), 64))
         return self._simplify(Binary("+", self._frame_base_obj, offset, 64))
 
+    def _rsp_block_states(self, cfg: CFG) -> Dict[int, Tuple[Optional[int], bool]]:
+        """Abstract stack-pointer offset and validity at each block entry."""
+        entry_ids = set(b.id for b in cfg.blocks.values() if not b.pred)
+        root = getattr(cfg, "entry_block", None)
+        if root is not None:
+            entry_ids.add(root if isinstance(root, int) else root.id)
+        in_states: Dict[int, Tuple[Optional[int], bool]] = {}
+        out_states: Dict[int, Tuple[Optional[int], bool]] = {}
+        changed = True
+        rounds = 0
+        while changed and rounds < max(4, len(cfg.blocks) * 4):
+            changed = False
+            rounds += 1
+            for va in cfg.order:
+                blk = cfg.blocks[va]
+                if blk.id in entry_ids:
+                    cur_val, cur_ok = 0, True
+                else:
+                    known = [out_states[p] for p in blk.pred
+                             if p in out_states]
+                    if not known:
+                        continue
+                    vals = [st[0] for st in known]
+                    val = vals[0] if all(v == vals[0] for v in vals) else None
+                    valid = (all(st[1] for st in known)
+                             and all(v == vals[0] for v in vals)
+                             and vals[0] is not None)
+                    cur_val, cur_ok = val, valid
+                in_states[blk.id] = (cur_val, cur_ok and cur_val is not None)
+                for insn in blk.insns:
+                    m = insn.mnem
+                    ops = insn.ops
+                    if m in ("push", "pop"):
+                        op = ops[0] if ops else None
+                        reg = (op.reg or "").upper() if (
+                            op is not None and op.kind == "reg") else ""
+                        frame_save = reg in ("RBP", "EBP") and self._rbp_frame
+                        if reg in ("RSP", "ESP"):
+                            cur_val, cur_ok = None, False
+                        elif m == "push" and not frame_save:
+                            if cur_val is not None:
+                                cur_val -= self.bits // 8
+                        elif m == "pop" and not frame_save:
+                            if cur_val is not None:
+                                cur_val += self.bits // 8
+                        continue
+                    if m == "leave":
+                        cur_val = 0
+                        continue
+                    if m == "lea" and len(ops) == 2:
+                        a, b = ops
+                        if (a.kind == "reg" and a.reg in ("RSP", "ESP")):
+                            if (b.kind == "mem" and b.mem
+                                    and b.mem.base in ("RSP", "ESP")
+                                    and not b.mem.index
+                                    and cur_val is not None):
+                                cur_val += b.mem.disp
+                            else:
+                                cur_val, cur_ok = None, False
+                            continue
+                    if m == "mov" and len(ops) == 2:
+                        a, b = ops
+                        if (a.kind == "reg" and a.reg in ("RSP", "ESP")
+                                and not (b.kind == "reg"
+                                         and b.reg in ("RSP", "ESP"))):
+                            cur_val, cur_ok = None, False
+                            continue
+                    if m in ("sub", "add") and len(ops) == 2:
+                        a, b = ops
+                        if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                            if b.kind == "imm" and cur_val is not None:
+                                cur_val += -b.imm if m == "sub" else b.imm
+                            elif b.kind == "reg":
+                                cur_val, cur_ok = None, False
+                            continue
+                    if m in ("and", "or", "xor") and len(ops) == 2:
+                        a = ops[0]
+                        if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                            cur_val, cur_ok = None, False
+                state = (cur_val, cur_ok and cur_val is not None)
+                old = out_states.get(blk.id)
+                if old != state:
+                    out_states[blk.id] = state
+                    changed = True
+        for va in cfg.order:
+            bid = cfg.blocks[va].id
+            in_states.setdefault(bid, (None, False))
+        return in_states
+
     def _pass(self, cfg: CFG) -> Dict[int, LiftedBlock]:
         """One pass over the blocks in address order, carrying flags and registers."""
         self.regs = {}
@@ -627,6 +839,7 @@ class Lifter:
         self.cmp_width = None
         self.carry = None
         self.overflow = None
+        self._cmp_kind: Optional[str] = None
         self.mul_flags = False
         self.nxt_cc = ""
         self.x87: List[Optional[Expr]] = []
@@ -643,17 +856,35 @@ class Lifter:
         self.frame_size = 0
         self.fp_off = 0
         self._rbp_mutated = False
+        rsp_in = self._rsp_block_states(cfg)
         self.params_used = set()
         self.float_params: Dict[int, int] = {}
         self._stack_access = {}
         self._stack_arg_offsets = set()
+        self._stack_arg_slots: Dict[int, int] = {}
+        self._stack_arg_rel: Dict[int, int] = {}
+        self._ld_stack_starts: Set[int] = set()
+        self._stack_alias_inits = []
         self._stack_param_widths = {}
         self._stack_param_fp = {}
         self._stack_fp = {}
         self._fp_slot_keys = set()
         self._stack_note = ""
+        self._stack_alias: Dict[str, int] = {}
         self._rsp_valid = True
         self._insn_pos = 0
+        self._push_slots: Dict[int, Expr] = {}
+        self._push_src: Dict[int, Optional[str]] = {}
+        self._win_stack_vals = {}
+        self._pair_exprs: Dict[int, Tuple[Var, Var]] = {}
+        self._pair_var_src: Dict[str, Tuple[Var, Var]] = {}
+        self._xmm_arg_active: Set[str] = set()
+        self._call_ret_kind: Dict[int, Tuple[str, int]] = {}
+        self._target_sig_cache: Dict[int, Optional[List[Tuple[str, int]]]] = {}
+        self._sysv_sig_cache: Dict[int, Optional[Tuple[int, List[int], List[Tuple[str, int]]]]] = {}
+        self._target_stack_cache: Dict[int, Dict[int, Tuple[str, int]]] = {}
+        self._ret_ld_cache: Dict[int, bool] = {}
+        self._ret_ld_active: Set[int] = set()
         self._skip: Set[int] = set()
         self.x87_sw: Optional[Expr] = None
         self.stackvars = {}
@@ -667,12 +898,15 @@ class Lifter:
         self._xmm_reg_widths: Dict[str, int] = {}
         self._cur_addr = 0
         self._arg_written = set()
+        self._in_prologue = True
         self._last_write: Dict[str, int] = self._scan_first_writes(cfg)
         self._seed_assigns: List[Stmt] = []
+        self._xmm_seeded: Set[str] = set()
+        incoming = self._incoming_arg_info()
         for reg in self.abi.float_args:
             if reg in self._fp_known:
                 continue
-            if self._first_xmm_read_pos(reg) is None:
+            if reg not in incoming and self._first_xmm_read_pos(reg) is None:
                 continue
             w = self._xmm_scalar_width(reg)
             if w in (32, 64):
@@ -691,16 +925,14 @@ class Lifter:
                 self.xmm_params[reg] = param
                 self.regs[reg] = param
                 if reg in self.materialize:
-                    bucket = self._xmm_var(reg)
-                    self._seed_assigns.append(Assign(
-                        dst=Load(addr=AddrOf(target=bucket), width=width, fp=True),
-                        src=param))
+                    self._xmm_var(reg)
                 continue
             if reg not in self.materialize:
                 continue
             var = self._reg_var(reg)
             self.regs[reg] = var
-            if reg in self._arg_regs and reg != "RAX" and self._reads_before_write(reg):
+            if reg in self._arg_regs and reg != "RAX" \
+                    and (reg in incoming or self._reads_before_write(reg)):
                 idx = self._arg_slot.get(reg)
                 if idx is None or idx >= self.abi.capacity:
                     continue
@@ -708,22 +940,46 @@ class Lifter:
                 self._seed_assigns.append(Assign(
                     dst=var, src=Var(key=f"arg:{idx}", name=f"a{idx + 1}",
                                      width=64, is_param=True)))
+        if self.abi.name == "sysv":
+            for reg, slot in self._arg_slot.items():
+                if reg.startswith("XMM"):
+                    width = self._fp_known.get(reg, 64)
+                    self.float_params.setdefault(
+                        slot, width if width in (32, 64) else 64)
+        self._xmm_arg_active = set(self.xmm_params)
 
         lifted: Dict[int, LiftedBlock] = {}
         flags_out: Dict[int, Tuple] = {}
         out_state: Dict[int, Dict[str, Expr]] = {}
         x87_out: Dict[int, List[Optional[Expr]]] = {}
+        write_out: Dict[int, Dict[str, int]] = {}
+        x87_write_out: Dict[int, int] = {}
         rsp_out: Dict[int, Optional[int]] = {}
+        rsp_valid_out: Dict[int, bool] = {}
+        push_out: Dict[int, Dict[int, Expr]] = {}
+        win_out: Dict[int, Dict[str, Expr]] = {}
         self._block_by_id = cfg.id_map
         prev = None
         for va in cfg.order:
             blk = cfg.blocks[va]
+            if len(blk.pred) == 1 and blk.pred[0] in push_out:
+                self._push_slots = dict(push_out[blk.pred[0]])
+            else:
+                self._push_slots = {}
+            if len(blk.pred) == 1 and blk.pred[0] in win_out:
+                self._win_stack_vals = dict(win_out[blk.pred[0]])
+            elif blk.pred:
+                self._win_stack_vals = self._merge_win_stack_vals(blk, win_out)
+            else:
+                self._win_stack_vals = {}
+            rsp_state = rsp_in.get(blk.id, (None, False))
+            self.rsp_rel = rsp_state[0]
+            self._rsp_valid = bool(rsp_state[1])
             if prev is not None:
                 single = (blk.pred == [prev.id])
                 fallthrough = (prev.end == blk.start
                                and prev.term in FALLTHROUGH_TERMS)
                 if not single or not fallthrough:
-                    self._rsp_valid = False
                     self.x87_sw = None
                 if not single:
                     keep = set(self._arg_regs) | set(self.materialize)
@@ -734,19 +990,29 @@ class Lifter:
                                            Cast, Select, AddrOf))
                         and not isinstance(v, Call)
                     }
-                    if not self._frame_array_size:
-                        seen = {rsp_out[p] for p in blk.pred
-                                if p in rsp_out and rsp_out[p] is not None}
-                        if len(seen) == 1:
-                            self.rsp_rel = next(iter(seen))
                     if not fallthrough:
                         agreed = self._flags_agreed(blk, flags_out)
                         self.cmp, self.carry, self.overflow, \
                             self.cmp_width, self.cmp_fp = agreed
                 self._carry_state(blk, out_state, fallthrough)
-                if single and blk.pred and blk.pred[0] in rsp_out:
-                    self.rsp_rel = rsp_out[blk.pred[0]]
                 self._x87_carry(blk, x87_out, single)
+            if not blk.pred:
+                self._write_at = {}
+                self._x87_write_at = -1
+            elif len(blk.pred) == 1:
+                pred = blk.pred[0]
+                self._write_at = dict(write_out.get(pred, {}))
+                self._x87_write_at = x87_write_out.get(pred, -1)
+            else:
+                merged: Dict[str, int] = {}
+                for pred in blk.pred:
+                    for reg, addr in write_out.get(pred, {}).items():
+                        if addr > merged.get(reg, -1):
+                            merged[reg] = addr
+                self._write_at = merged
+                self._x87_write_at = max(
+                    (x87_write_out.get(pred, -1) for pred in blk.pred),
+                    default=-1)
             if self.cmp is None and len(blk.pred) == 1:
                 self._borrow_pred_flags(blk)
             lifted[blk.id] = self._lift_block(blk)
@@ -755,7 +1021,12 @@ class Lifter:
                                  self.cmp_width, self.cmp_fp)
             out_state[blk.id] = dict(self.regs)
             x87_out[blk.id] = list(self.x87)
+            write_out[blk.id] = dict(self._write_at)
+            x87_write_out[blk.id] = self._x87_write_at
             rsp_out[blk.id] = self.rsp_rel
+            rsp_valid_out[blk.id] = self._rsp_valid
+            push_out[blk.id] = dict(self._push_slots)
+            win_out[blk.id] = dict(self._win_stack_vals)
             prev = blk
         if self._seed_assigns and lifted:
             first = lifted[cfg.blocks[cfg.order[0]].id]
@@ -800,14 +1071,34 @@ class Lifter:
         thrown away with it, so the target read a fresh uninitialised register --
         a * b + 100 came out as rax + 100.
         """
-        if len(blk.pred) != 1:
+        if not blk.pred:
             return
-        state = out_state.get(blk.pred[0])
-        if state is None:
+        known = [out_state[p] for p in blk.pred if p in out_state]
+        if not known:
             return
-        keep = set(self._arg_regs) | set(self.materialize)
-        base = {r: v for r, v in self.regs.items() if r in keep}
-        base.update(state)
+        if len(known) == 1:
+            base: Dict[str, Expr] = dict(known[0])
+            for r in self.materialize:
+                if r not in base:
+                    old = self.regs.get(r)
+                    if old is not None:
+                        base[r] = old
+        else:
+            base = {}
+            keys = {r for st in known for r in st}
+            for r in keys:
+                vals = [st.get(r) for st in known]
+                if all(v is not None for v in vals) and all(v == vals[0] for v in vals[1:]):
+                    base[r] = vals[0]
+            for r in self.materialize:
+                if r not in base:
+                    base[r] = self._reg_var(r)
+        for r in self._arg_regs:
+            if r in base or r == "RAX":
+                continue
+            idx = self._arg_slot.get(r)
+            if idx is not None and idx < self.abi.capacity:
+                base[r] = self._param(idx)
         self.regs = base
 
     WRITES_FIRST = frozenset({
@@ -823,7 +1114,8 @@ class Lifter:
     READ_MODIFY = frozenset({
         "add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr", "sar",
         "sal", "rol", "ror", "rcl", "rcr", "inc", "dec", "neg", "not", "imul",
-        "xchg", "xadd", "bts", "btr", "btc", "bswap",
+        "xchg", "xadd", "bts", "btr", "btc", "bswap", "shld", "shrd",
+        "cmpxchg",
     })
 
     @staticmethod
@@ -845,6 +1137,147 @@ class Lifter:
                     if part and canon_reg(part) == reg:
                         return True
         return False
+
+    @staticmethod
+    def _op_writes_dest(m: str, ops) -> bool:
+        """True when operand zero is a destination that is overwritten."""
+        if not ops or ops[0].kind != "reg":
+            return False
+        if m in CMP_MNEMS or m in JCC_MNEMS:
+            return False
+        if m in ("test", "push", "call", "jmp", "ljmp", "ret", "retf", "iret",
+                 "iretq", "nop", "endbr64", "endbr32", "ucomisd", "comisd",
+                 "ucomiss", "comiss", "bt", "cmp", "leave", "hlt", "ud2",
+                 "int3", "syscall"):
+            return False
+        return True
+
+    def _insn_reads_writes(self, insn: Insn) -> Tuple[Set[str], Set[str]]:
+        """Canonical registers read and written by one instruction."""
+        m = (insn.mnem or "").lower()
+        ops = insn.ops
+        reads: Set[str] = set()
+        writes: Set[str] = set()
+        if self._is_xmm_self_move(insn):
+            return reads, writes
+        for op in ops:
+            if op.kind == "mem" and op.mem is not None:
+                for part in (op.mem.base, op.mem.index):
+                    if part:
+                        reads.add(canon_reg(part))
+        single = m in ("mul", "imul", "div", "idiv") and len(ops) == 1
+        if single and m in ("mul", "imul"):
+            reads.add("RAX")
+            writes.update(("RAX", "RDX"))
+        elif single and m in ("div", "idiv"):
+            reads.update(("RAX", "RDX"))
+            writes.update(("RAX", "RDX"))
+        elif m in ("cdq", "cqo"):
+            reads.add("RAX")
+            writes.add("RDX")
+        elif m in ("cdqe", "cwde"):
+            reads.add("RAX")
+            writes.add("RAX")
+        zero_same = {
+            "xor", "sub", "pxor", "xorps", "xorpd", "pandn",
+            "psubb", "psubw", "psubd", "psubq", "psubss", "psubsd",
+            "psubps", "psubpd",
+        }
+        has_dest = self._op_writes_dest(m, ops) and not single
+        cleared_reg: Optional[str] = None
+        for i, op in enumerate(ops):
+            if op.kind != "reg":
+                continue
+            r = canon_reg(op.reg)
+            if i == 0 and has_dest:
+                same = self._reads_same_reg(ops, r)
+                cleared = m in zero_same and same
+                fp_rmw = m in self.FP_ARITH or m in self.FP_MINMAX
+                if not cleared and (m in self.READ_MODIFY or fp_rmw or same
+                                    or m.startswith("cmov")
+                                    or m in ("xchg", "xadd", "cmpxchg")):
+                    reads.add(r)
+                writes.add(r)
+                if cleared:
+                    cleared_reg = r
+            else:
+                if cleared_reg is None or r != cleared_reg:
+                    reads.add(r)
+        if m == "call":
+            for r in list(self.abi.int_args) + list(self.abi.float_args):
+                writes.add(canon_reg(r))
+        return reads, writes
+
+    def _incoming_arg_info(self) -> Dict[str, int]:
+        """Argument registers read on a path before being definitely written.
+
+        The value is the earliest ordered instruction index of such a read.
+        This is a must-defined forward data flow over basic blocks, so a write
+        on one branch does not hide an incoming argument read at the join.
+        """
+        cache = getattr(self, "_incoming_cache", None)
+        if cache is not None:
+            return cache
+        cfg = getattr(self, "_cfg", None)
+        if cfg is None or cfg.entry_block is None or not cfg.id_map:
+            self._incoming_cache = {}
+            return {}
+        ordered = self._ordered_insns()
+        pos_of_addr = {ins.addr: n for n, ins in enumerate(ordered)}
+        first_reads: Dict[int, Set[str]] = {}
+        first_pos: Dict[int, Dict[str, int]] = {}
+        block_defs: Dict[int, Set[str]] = {}
+        for bid, blk in cfg.id_map.items():
+            local_def: Set[str] = set()
+            fr: Set[str] = set()
+            fp: Dict[str, int] = {}
+            wdefs: Set[str] = set()
+            for ins in blk.insns:
+                rds, wrs = self._insn_reads_writes(ins)
+                p = pos_of_addr.get(ins.addr, ins.addr)
+                for r in rds:
+                    if r not in local_def:
+                        fr.add(r)
+                        if r not in fp:
+                            fp[r] = p
+                local_def |= wrs
+                wdefs |= wrs
+            first_reads[bid] = fr
+            first_pos[bid] = fp
+            block_defs[bid] = wdefs
+        in_def: Dict[int, Set[str]] = {cfg.entry_block: set()}
+        queue = [cfg.entry_block]
+        queued = {cfg.entry_block}
+        steps = 0
+        while queue and steps < 512:
+            bid = queue.pop(0)
+            queued.discard(bid)
+            steps += 1
+            blk = cfg.id_map.get(bid)
+            if blk is None:
+                continue
+            out = set(in_def[bid]) | block_defs.get(bid, set())
+            for succ in blk.succ:
+                if succ == cfg.entry_block:
+                    continue
+                old = in_def.get(succ)
+                newd = set(out) if old is None else (old & out)
+                if old is None or newd != old:
+                    in_def[succ] = newd
+                    if succ not in queued:
+                        queue.append(succ)
+                        queued.add(succ)
+        out_info: Dict[str, int] = {}
+        for bid, fr in first_reads.items():
+            defined = in_def.get(bid, set())
+            for r in fr:
+                if r in defined:
+                    continue
+                p = first_pos[bid].get(r, 0)
+                if r not in out_info or p < out_info[r]:
+                    out_info[r] = p
+        self._incoming_cache = out_info
+        return out_info
 
     def _reads_first(self, blk: Block) -> Set[str]:
         """Registers the block reads before writing them."""
@@ -984,6 +1417,8 @@ class Lifter:
 
     def _reads_before_write(self, reg: str) -> bool:
         """Does the function read reg before any instruction writes it?"""
+        if reg in self._incoming_arg_info():
+            return True
         return self._first_read_pos(reg) is not None
 
     def _abi_evidence(self) -> Dict[str, int]:
@@ -1074,7 +1509,7 @@ class Lifter:
             "xorp", "xorps", "xorpd", "add", "sub", "mul", "min", "max",
         )
         zero_same = {
-            "pxor", "xorps", "xorpd", "pand", "pandn", "por",
+            "pxor", "xorps", "xorpd", "pandn",
             "psubb", "psubw", "psubd", "psubq", "psubss", "psubsd",
             "psubps", "psubpd",
         }
@@ -1082,6 +1517,8 @@ class Lifter:
             if self._is_xmm_self_move(insn):
                 continue
             m = (insn.mnem or "").lower()
+            if m == "call" or m in ("ret", "retf", "iret", "iretq"):
+                return None
             for i, op in enumerate(insn.ops):
                 if op.kind != "reg" or canon_reg(op.reg) != reg:
                     continue
@@ -1098,16 +1535,24 @@ class Lifter:
                 return n
         return None
 
-    def _xmm_scalar_width(self, reg: str) -> int:
+    def _xmm_scalar_width(self, reg: str, seen: Optional[Set[str]] = None) -> int:
         """Infer the scalar lane width (32/64) of an incoming XMM argument."""
+        if seen is None:
+            seen = set()
+        if reg in seen:
+            return 0
+        seen.add(reg)
         for insn in self.fn.insns:
             m = (insn.mnem or "").lower()
             ops = insn.ops
             if m in ("cvtsd2ss", "cvtss2sd"):
-                if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) == reg:
-                    return 32 if m == "cvtsd2ss" else 64
+                src_w = 64 if m == "cvtsd2ss" else 32
                 if len(ops) > 1 and ops[1].kind == "reg" and canon_reg(ops[1].reg) == reg:
-                    return 64 if m == "cvtsd2ss" else 32
+                    return src_w
+                if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) == reg:
+                    if len(ops) > 1 and ops[1].kind == "reg" \
+                            and canon_reg(ops[1].reg) == reg:
+                        return src_w
                 continue
             if m in ("cvtsd2si", "cvttsd2si", "cvtss2si", "cvttss2si"):
                 for op in ops:
@@ -1118,43 +1563,63 @@ class Lifter:
                 if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) == reg:
                     return 64 if m == "cvtsi2sd" else 32
                 continue
-            if m.endswith("sd") or m.endswith("ss"):
-                w = 64 if m.endswith("sd") else 32
+            if m.endswith("sd") or m.endswith("ss") or m in ("movq", "movd"):
+                w = 32 if m.endswith("ss") or m == "movd" else 64
                 for op in ops:
                     if op.kind == "reg" and canon_reg(op.reg) == reg:
                         return w
+        for insn in self.fn.insns:
+            m = (insn.mnem or "").lower()
+            ops = insn.ops
+            if m not in ("movapd", "movaps", "movupd", "movups", "movdqa",
+                         "movdqu"):
+                continue
+            if len(ops) != 2 or ops[0].kind != "reg" or ops[1].kind != "reg":
+                continue
+            dst, src = canon_reg(ops[0].reg), canon_reg(ops[1].reg)
+            if src == reg and dst.startswith("XMM") and dst != reg:
+                w = self._xmm_scalar_width(dst, seen)
+                if w in (32, 64):
+                    return w
+            if dst == reg and src.startswith("XMM") and src != reg:
+                w = self._xmm_scalar_width(src, seen)
+                if w in (32, 64):
+                    return w
         return 0
 
     def _assign_arg_slots(self) -> Dict[str, int]:
         """Map argument registers to parameter slots.
 
         Win64 numbers both register files by position, so the register's index
-        is the slot. SysV keeps two independent sequences, which means a
-        signature like f(int a, double x) has to decide whether xmm0 is
-        a1 or a2; the order in which the callee first reads the incoming
-        registers is the only evidence a stripped function offers, and at -O0
-        it follows source order. When only one register class is read, the
-        register index is kept, since there is no interleaving to resolve.
+        is the slot. SysV keeps two independent sequences; emitted C parameter
+        order only has to preserve register order inside each class. Grouping
+        integer slots before SSE slots makes that order explicit and avoids
+        rotating registers when optimized code skips an earlier argument.
         """
-        ints = [(self._first_read_pos(r), r) for r in self.abi.int_args]
-        floats = [(self._first_xmm_read_pos(r), r) for r in self.abi.float_args]
+        incoming = self._incoming_arg_info()
+        ints = [(incoming.get(r, self._first_read_pos(r)), r)
+                for r in self.abi.int_args]
+        floats = [(incoming.get(r, self._first_xmm_read_pos(r)), r)
+                  for r in self.abi.float_args]
         ints = [(pos, reg) for pos, reg in ints if pos is not None]
         floats = [(pos, reg) for pos, reg in floats if pos is not None]
         slots: Dict[str, int] = {}
-        if self.abi.name == "win64" or not ints or not floats:
+        if self.abi.name == "win64":
             for _, reg in ints:
                 slots[reg] = self.abi.int_args.index(reg)
             for _, reg in floats:
                 slots[reg] = self.abi.float_args.index(reg)
             return slots
-        for idx, (_, reg) in enumerate(sorted(ints + floats, key=lambda pr: (pr[0], pr[1]))):
-            slots[reg] = idx
-        int_order = [reg for _, reg in ints]
-        float_order = [reg for _, reg in floats]
-        for order in (int_order, float_order):
-            occ = sorted(slots[r] for r in order)
-            for reg, slot in zip(order, occ):
-                slots[reg] = slot
+        if not ints and not floats:
+            return slots
+        n_int = max((self.abi.int_args.index(reg) for _, reg in ints),
+                    default=-1) + 1
+        n_fp = max((self.abi.float_args.index(reg) for _, reg in floats),
+                   default=-1) + 1
+        for i in range(n_int):
+            slots[self.abi.int_args[i]] = i
+        for i in range(n_fp):
+            slots[self.abi.float_args[i]] = n_int + i
         return slots
 
     def _merge_regs(self, cfg: CFG, lifted: Dict[int, LiftedBlock]) -> Set[str]:
@@ -1288,12 +1753,26 @@ class Lifter:
         if var is None:
             var = Var(key=key, name=reg.lower(), width=128)
             self.regvars[key] = var
+            param = self.xmm_params.get(reg)
+            if param is not None and reg not in self._xmm_seeded:
+                width = self._fp_known.get(reg, 64)
+                if width not in (32, 64):
+                    width = 64
+                self._xmm_seeded.add(reg)
+                self._seed_assigns.append(Assign(
+                    dst=Load(addr=AddrOf(target=var), width=width, fp=True),
+                    src=param))
         self.regs[reg] = var
         return var
 
     def _xmm_write(self, dst: Var, reg: str, value: Expr) -> List[Stmt]:
         """Overwrite an XMM bucket after freezing anyone still reading it."""
-        pre = self._snapshot_dependents(dst, canon_reg(reg))
+        canon = canon_reg(reg)
+        self._pair_var_src.pop(dst.key, None)
+        if (canon in self.abi.float_args
+                and self._xmm_reg_widths.get(canon) in (32, 64)):
+            self._xmm_arg_active.add(canon)
+        pre = self._snapshot_dependents(dst, canon)
         return pre + [Assign(dst=dst, src=self._simplify(value))]
 
     def _sys_reg(self, key: str, name: str, width: int = 32) -> Var:
@@ -1326,6 +1805,8 @@ class Lifter:
         if r == "XMM0":
             if m in ("ucomisd", "ucomiss", "comisd", "comiss"):
                 return None
+            if m in Lifter.FP_BITWISE:
+                return None
             if m.endswith("sd"):
                 return ("F", 64)
             if m.endswith("ss"):
@@ -1357,6 +1838,12 @@ class Lifter:
         for bid, lb in lifted.items():
             kind = None
             for insn in lb.block.insns:
+                if insn.addr in self._canary_addrs:
+                    continue
+                if (insn.mnem or "").lower() == "call" \
+                        and insn.addr in self._call_ret_kind:
+                    kind = self._call_ret_kind[insn.addr]
+                    continue
                 wk = self._ret_write_kind(insn)
                 if wk is not None:
                     kind = wk
@@ -1396,10 +1883,12 @@ class Lifter:
             width = st[1]
             target = self._xmm_var("XMM0")
             for i, s in enumerate(lb.stmts):
-                if isinstance(s, Return) and (s.value is None or self._is_rax_value(s.value)):
+                if not isinstance(s, Return):
+                    continue
+                if not (isinstance(s.value, Load) and s.value.fp):
                     lb.stmts[i] = Return(Load(addr=AddrOf(target=target),
                                               width=width, fp=True))
-                    rewrote_width = width
+                rewrote_width = width
         if rewrote_width is not None:
             self.fp_ret_width = rewrote_width
 
@@ -1420,9 +1909,72 @@ class Lifter:
                     return s.value
         return None
 
+    def _update_stack_alias(self, insn: Insn) -> None:
+        """Track register copies of RSP/RBP with a constant offset.
+
+        GCC at -O0 often copies RSP into a scratch register and writes
+        outgoing stack arguments through it as [reg+0x20]/[reg+0x28].  Keeping
+        the offset lets the lifter lower those accesses to ordinary stack
+        slots instead of treating the whole frame as an escaped array.
+        """
+        if self._frame_array_size:
+            return
+        m = (insn.mnem or "").lower()
+        ops = insn.ops
+        if m == "call":
+            self._stack_alias.clear()
+            return
+        if m in ("jmp", "ret", "retf", "iret", "iretq") or m.startswith("j"):
+            return
+        if m == "mov" and len(ops) == 2 and ops[0].kind == "reg" \
+                and ops[1].kind == "reg":
+            dst = canon_reg(ops[0].reg)
+            src = canon_reg(ops[1].reg)
+            if dst not in ("RSP", "ESP", "RBP", "EBP"):
+                if src in ("RSP", "ESP") and self.rsp_rel is not None:
+                    self._stack_alias[dst] = self.rsp_rel
+                elif src in ("RBP", "EBP") and self.uses_fp:
+                    self._stack_alias[dst] = self.fp_off
+                else:
+                    self._stack_alias.pop(dst, None)
+            return
+        if m == "lea" and len(ops) == 2 and ops[0].kind == "reg" \
+                and ops[1].kind == "mem" and ops[1].mem is not None \
+                and not ops[1].mem.index:
+            mem = ops[1].mem
+            dst = canon_reg(ops[0].reg)
+            off = None
+            if mem.base in ("RSP", "ESP") and self.rsp_rel is not None:
+                off = self.rsp_rel + mem.disp
+            elif mem.base in ("RBP", "EBP") and self.uses_fp:
+                off = self.fp_off + mem.disp
+            if off is not None and dst not in ("RSP", "ESP", "RBP", "EBP"):
+                self._stack_alias[dst] = off
+            else:
+                self._stack_alias.pop(dst, None)
+            return
+        if m in ("add", "sub") and len(ops) == 2 and ops[0].kind == "reg" \
+                and ops[1].kind == "imm":
+            dst = canon_reg(ops[0].reg)
+            if dst in self._stack_alias:
+                self._stack_alias[dst] += (ops[1].imm if m == "add"
+                                           else -ops[1].imm)
+            return
+        if m in ("mul", "imul", "div", "idiv"):
+            self._stack_alias.pop("RAX", None)
+            self._stack_alias.pop("RDX", None)
+            if len(ops) == 1:
+                return
+        if ops and ops[0].kind == "reg" and m not in self.NON_WRITE_FIRST:
+            dst = canon_reg(ops[0].reg)
+            if dst not in ("RSP", "ESP", "RBP", "EBP"):
+                self._stack_alias.pop(dst, None)
+
     def _lift_block(self, blk: Block) -> LiftedBlock:
         """Turn one basic block into lifted statements plus its terminator."""
         lb = LiftedBlock(block=blk)
+        self._stack_alias = {}
+        prev_insn: Optional[Insn] = None
         last_idx = len(blk.insns) - 1
         table = blk.jump_table
         subject: Optional[Expr] = None
@@ -1436,6 +1988,9 @@ class Lifter:
         self._cur_idx = -1
         for idx, insn in enumerate(blk.insns):
             self._cur_idx = idx
+            if prev_insn is not None:
+                self._update_stack_alias(prev_insn)
+            prev_insn = insn
             if insn.addr in self._skip:
                 continue
             if (idx & 0x3F) == 0:
@@ -1450,6 +2005,9 @@ class Lifter:
             self._pending = []
             self._record_regs(insn, lb)
             m = self._mnem(insn)
+            if self._in_prologue and m not in (
+                    "endbr64", "endbr32", "nop", "push"):
+                self._in_prologue = False
             self._unsigned_cmp = None
             self._last_arith = None
             self.mul_flags = False
@@ -1485,6 +2043,9 @@ class Lifter:
             self.nxt_cc = self._forward_cc(blk, idx)
 
             if self._handle_frame(insn):
+                if self._pending:
+                    lb.stmts.extend(self._pending)
+                    self._pending = []
                 continue
 
             if m == "std":
@@ -1554,6 +2115,30 @@ class Lifter:
             if m.startswith("j"):
                 continue
 
+            multi_sbb = None
+            multi_pre: List[Stmt] = []
+            if (m == "sbb" and len(insn.ops) >= 2
+                    and self._cmp_kind == "cmp" and self.cmp is not None
+                    and self.cmp_width == 64 and not self.cmp_fp
+                    and insn.ops[0].width == 64 and insn.ops[1].width == 64):
+                low_a, low_b = self.cmp
+                high_a = self._read_operand(insn.ops[0], insn)
+                high_b = self._read_operand(insn.ops[1], insn)
+                if low_a is not None and low_b is not None \
+                        and high_a is not None and high_b is not None:
+                    def pin_sbb(e: Expr) -> Expr:
+                        if isinstance(e, Const) or (isinstance(e, Var)
+                                and (e.key.startswith("t:") or e.key.startswith("arg:"))):
+                            return e
+                        tmp = self._new_temp_var(getattr(e, "width", 0) or 64)
+                        multi_pre.append(Assign(dst=tmp, src=self._simplify(e)))
+                        return tmp
+                    high_p = pin_sbb(high_a)
+                    low_p = pin_sbb(low_a)
+                    high_q = pin_sbb(high_b)
+                    low_q = pin_sbb(low_b)
+                    multi_sbb = (self._concat128(high_p, low_p),
+                                 self._concat128(high_q, low_q))
             before = {r: id(v) for r, v in self.regs.items()}
             if (m == "sub" and len(insn.ops) >= 2
                     and (nxt_cc[1:] if nxt_cc.startswith("j") else nxt_cc)
@@ -1563,6 +2148,8 @@ class Lifter:
                     self._read_operand(insn.ops[1], insn),
                 )
             out = self._handle_compute(insn)
+            if multi_pre:
+                out = multi_pre + out
             if self._pending:
                 out = self._pending + out
                 self._pending = []
@@ -1570,7 +2157,14 @@ class Lifter:
             out.extend(self._spill_registers(changed, []))
 
             if m in FLAG_WRITE_MNEMS:
-                if m in ("imul", "mul") and self.mul_flags:
+                if m == "sbb" and multi_sbb is not None:
+                    a128, b128 = multi_sbb
+                    self.cmp = (a128, b128)
+                    self.cmp_width = 128
+                    self.cmp_fp = False
+                    self.carry = self._simplify(Binary("<", a128, b128, 128))
+                    self.overflow = None
+                elif m in ("imul", "mul") and self.mul_flags:
                     self.cmp = None
                 elif m in ZF_MNEMS and insn.ops and insn.ops[0].kind == "reg":
                     dst = insn.ops[0]
@@ -1587,6 +2181,7 @@ class Lifter:
                         dst_expr = self._read_operand(insn.ops[0], insn)
                         if isinstance(dst_expr, (Load, Var, Global)):
                             self.cmp = (dst_expr, Const(0, dst_expr.width or 64))
+                self._cmp_kind = None
 
             if self._pending:
                 out.extend(self._pending)
@@ -1662,17 +2257,61 @@ class Lifter:
         if m in ("push", "pop"):
             op = insn.ops[0] if insn.ops else None
             reg = (op.reg or "").upper() if op is not None and op.kind == "reg" else ""
-            if reg not in ("RBP", "EBP") and self.rsp_rel is not None:
-                if m == "push":
-                    self.rsp_rel -= self.bits // 8
+            frame_save = (reg in ("RBP", "EBP") and self._rbp_frame
+                          and not self._rbp_mutated)
+            if m == "push" and reg in ("RSP", "ESP"):
+                self.rsp_rel = None
+                self._rsp_valid = False
+                self._push_slots.clear()
+                return True
+            if m == "pop" and reg in ("RSP", "ESP"):
+                self.rsp_rel = None
+                self._rsp_valid = False
+                self._push_slots.clear()
+                return True
+            if m == "push" and not frame_save and self.rsp_rel is not None:
+                saved = (self._in_prologue and reg in (
+                    "RBX", "RBP", "R12", "R13", "R14", "R15"))
+                value = (None if saved else
+                         self._read_operand(op, insn) if op is not None else None)
+                src_key: Optional[str] = None
+                if (op is not None and op.kind == "mem" and op.mem is not None
+                        and op.mem.width == 64
+                        and isinstance(value, Var)
+                        and value.key.startswith("stk:")):
+                    src_key = value.key
+                    value = Load(addr=AddrOf(target=value), width=64, fp=False)
+                self.rsp_rel -= self.bits // 8
+                if value is not None:
+                    tmp = self._new_temp_var(64)
+                    self._pending.append(
+                        Assign(dst=tmp, src=self._simplify(value)))
+                    self._push_slots[self.rsp_rel] = tmp
+                    self._push_src[self.rsp_rel] = src_key
                 else:
-                    self.rsp_rel += self.bits // 8
+                    self._push_src.pop(self.rsp_rel, None)
+            elif m == "pop" and not frame_save and self.rsp_rel is not None:
+                self.rsp_rel += self.bits // 8
+                self._push_slots.clear()
+            elif m == "pop" and frame_save:
+                self.uses_fp = False
             return True
         if m == "leave":
             self.rsp_rel = 0
+            self._push_slots.clear()
             return True
         if m == "lea" and len(insn.ops) == 2:
             a, b = insn.ops
+            if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                if (b.kind == "mem" and b.mem
+                        and b.mem.base in ("RSP", "ESP")
+                        and not b.mem.index and self.rsp_rel is not None):
+                    self.rsp_rel += b.mem.disp
+                else:
+                    self.rsp_rel = None
+                    self._rsp_valid = False
+                    self._push_slots.clear()
+                return True
             if a.kind == "reg" and a.reg in ("RBP", "EBP") and b.kind == "mem":
                 mem = b.mem
                 if mem and mem.base in ("RSP", "ESP") and not mem.index:
@@ -1682,9 +2321,16 @@ class Lifter:
             return False
         if m == "mov" and len(insn.ops) == 2:
             a, b = insn.ops
+            if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                if not (b.kind == "reg" and b.reg in ("RSP", "ESP")):
+                    self.rsp_rel = None
+                    self._rsp_valid = False
+                    self._push_slots.clear()
+                    return True
+        if m == "mov" and len(insn.ops) == 2:
+            a, b = insn.ops
             if a.kind == "reg" and b.kind == "reg" and a.reg == "RBP" and b.reg == "RSP":
-                self.rsp_rel = 0
-                self.fp_off = 0
+                self.fp_off = self.rsp_rel or 0
                 self.uses_fp = True
                 return True
             if a.kind == "reg" and b.kind == "mem":
@@ -1699,18 +2345,33 @@ class Lifter:
         if m == "sub" and len(insn.ops) == 2:
             a, b = insn.ops
             if a.kind == "reg" and a.reg == "RSP" and b.kind == "imm":
-                self.rsp_rel -= b.imm
-                self.frame_size = max(self.frame_size, -self.rsp_rel)
+                if self.rsp_rel is not None:
+                    self.rsp_rel -= b.imm
+                    self.frame_size = max(self.frame_size, -self.rsp_rel)
+                return True
+            if a.kind == "reg" and a.reg == "RSP" and b.kind == "reg":
+                self.rsp_rel = None
+                self._rsp_valid = False
+                self._push_slots.clear()
                 return True
         if m == "add" and len(insn.ops) == 2:
             a, b = insn.ops
             if a.kind == "reg" and a.reg == "RSP" and b.kind == "imm":
-                self.rsp_rel += b.imm
+                if self.rsp_rel is not None:
+                    self.rsp_rel += b.imm
+                self._push_slots.clear()
                 return True
-        if m == "sub" and len(insn.ops) == 2:
-            a, b = insn.ops
             if a.kind == "reg" and a.reg == "RSP" and b.kind == "reg":
                 self.rsp_rel = None
+                self._rsp_valid = False
+                self._push_slots.clear()
+                return True
+        if m in ("and", "or", "xor") and len(insn.ops) == 2:
+            a = insn.ops[0]
+            if a.kind == "reg" and a.reg == "RSP":
+                self.rsp_rel = None
+                self._rsp_valid = False
+                self._push_slots.clear()
                 return True
         return False
 
@@ -1720,6 +2381,18 @@ class Lifter:
         cmp ignores the upper half of the register, so a1 >= a2 on the
         64-bit parameters is wrong whenever the high bits differ.
         """
+        if w > 64:
+            if isinstance(e, Const):
+                mask = (1 << w) - 1
+                v = e.value & mask
+                if signed and v >> (w - 1):
+                    v -= 1 << w
+                return Const(v, w)
+            if isinstance(e, Cast) and e.width == w and bool(e.signed) == bool(signed):
+                return e
+            if not signed and getattr(e, "width", None) == w:
+                return e
+            return Cast(arg=e, width=w, signed=signed)
         if w >= 64 or w <= 0:
             if not signed:
                 return e
@@ -1749,6 +2422,12 @@ class Lifter:
         if (getattr(e, "width", None) or 0) == w:
             return e
         return Cast(arg=e, width=w, signed=signed)
+
+    def _concat128(self, hi: Expr, lo: Expr) -> Expr:
+        """Combine two 64-bit halves into an unsigned 128-bit value."""
+        high = Cast(arg=self._simplify(hi), width=128, signed=False)
+        low = Cast(arg=self._simplify(lo), width=128, signed=False)
+        return Binary("|", Binary("<<", high, Const(64, 128), 128), low, 128)
 
     def _cc_condition(self, cc: str) -> Optional[Expr]:
         """Condition for setcc/cmov, given the condition-code suffix ("ne", "b")."""
@@ -1891,6 +2570,7 @@ class Lifter:
         if len(insn.ops) < 2:
             return
         self.cmp_fp = False
+        self._cmp_kind = "cmp" if insn.mnem == "cmp" else "other"
         if insn.mnem in ("ucomiss", "ucomisd", "comiss", "comisd"):
             w = 32 if insn.mnem.endswith("ss") else 64
             a = self._fp_operand(insn.ops[0], insn, w)
@@ -2071,6 +2751,1269 @@ class Lifter:
                 return False
         return any(self._rax_reg(op) for op in ops)
 
+    def _xmm_arg_value(self, reg: str) -> Optional[Expr]:
+        if reg not in self._xmm_arg_active:
+            return None
+        cur = self.regs.get(reg)
+        if isinstance(cur, Var) and cur.is_param and cur.key.startswith("argf:"):
+            return cur
+        bucket = self._xmm_var(reg)
+        width = self._xmm_reg_widths.get(reg)
+        if width not in (32, 64):
+            width = self._fp_known.get(reg, 64)
+        if width not in (32, 64):
+            return None
+        return Load(addr=AddrOf(target=bucket), width=width, fp=True)
+
+    @staticmethod
+    def _operand_read_regs(ops) -> List[str]:
+        out: List[str] = []
+        for op in ops:
+            if op.kind == "reg":
+                out.append(canon_reg(op.reg))
+            elif op.kind == "mem" and op.mem is not None:
+                if op.mem.base:
+                    out.append(canon_reg(op.mem.base))
+                if op.mem.index:
+                    out.append(canon_reg(op.mem.index))
+        return out
+
+    @staticmethod
+    def _xmm_read_width(m: str, ops, reg: str) -> int:
+        if m in ("cvtsd2ss", "cvtss2sd"):
+            src_w = 64 if m == "cvtsd2ss" else 32
+            dst_w = 32 if m == "cvtsd2ss" else 64
+            if len(ops) > 1 and ops[1].kind == "reg" and canon_reg(ops[1].reg) == reg:
+                return src_w
+            if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) == reg:
+                return dst_w
+            return dst_w
+        if m in ("cvtsd2si", "cvttsd2si"):
+            return 64
+        if m in ("cvtss2si", "cvttss2si"):
+            return 32
+        if m.endswith("ss") or m in ("movss",):
+            return 32
+        if m.endswith("sd") or m in ("movsd",):
+            return 64
+        return 0
+
+    def _xmm_load_used_as_bits(self, start: int, reg: str) -> bool:
+        """True when a scalar XMM load feeds integer-bit unpacking magic.
+
+        Compilers convert u64 values to double by loading the raw stack bits
+        with movsd, interleaving them with a 2^52/2^51 magic constant via
+        unpcklps, then subtracting. Such a stack slot is an integer argument,
+        not a double argument.
+        """
+        reg = canon_reg(reg)
+        bit_ops = {
+            "unpcklps", "unpckhps", "unpcklpd", "unpckhpd",
+            "punpcklbw", "punpcklwd", "punpckldq", "punpcklqdq",
+            "punpckhbw", "punpckhwd", "punpckhdq", "punpckhqdq",
+            "subpd", "subps", "addpd", "addps", "mulpd", "mulps",
+            "divpd", "divps", "pand", "por", "pxor", "paddb", "paddw",
+            "paddd", "paddq", "psubb", "psubw", "psubd", "psubq",
+            "shufps", "shufpd", "pshufd", "pshuflw", "pshufhw",
+            "movd", "movq",
+        }
+        va = start
+        steps = 0
+        seen: Set[int] = set()
+        while va is not None and steps < 24 and va not in seen:
+            seen.add(va)
+            steps += 1
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                return False
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            touched = any(op.kind == "reg" and canon_reg(op.reg) == reg
+                          for op in ops)
+            if touched:
+                if m in ("movq", "movd", "movsd", "movss", "movapd",
+                         "movaps", "movups", "movupd", "movdqa", "movdqu"):
+                    if ops and ops[0].kind == "reg" \
+                            and canon_reg(ops[0].reg) == reg:
+                        return False
+                    return m in bit_ops
+                if m in bit_ops:
+                    if m in ("unpcklps", "unpckhps", "unpcklpd", "unpckhpd") \
+                            and len(ops) >= 2 and ops[0].kind == "reg" \
+                            and ops[1].kind == "reg" \
+                            and canon_reg(ops[0].reg) == canon_reg(ops[1].reg):
+                        return False
+                    return True
+                return False
+            if m in ("ret", "retf", "iret", "iretq", "jmp") or m.startswith("j"):
+                return False
+            va = ins.end
+        return False
+
+    def _probe_target_arg_sig(self, addr: Optional[int]) -> Optional[List[Tuple[str, int]]]:
+        """Infer up to four register arguments from a target function.
+
+        Uses must-defined dataflow so one branch writing a register cannot
+        hide another branch reading the incoming argument value.
+        """
+        if addr is None:
+            return None
+        if addr in self._target_sig_cache:
+            return self._target_sig_cache[addr]
+        ints = list(self.abi.int_args[:4])
+        floats = list(self.abi.float_args[:4])
+        pos_of: Dict[str, Tuple[str, int]] = {}
+        for i, r in enumerate(ints):
+            pos_of[r] = ("I", i)
+        for i, r in enumerate(floats):
+            pos_of[r] = ("F", i)
+        all_args = frozenset(pos_of)
+        sig: List[Optional[str]] = [None] * 4
+        sigw: List[int] = [0] * 4
+        no_dest = {"cmp", "test", "push", "call", "jmp", "nop", "ret", "retf",
+                   "iret", "iretq", "ucomisd", "comisd", "ucomiss", "comiss"}
+        rmw = {"add", "sub", "addsd", "subsd", "mulsd", "divsd",
+               "addss", "subss", "mulss", "divss", "and", "or",
+               "xor", "shl", "shr", "sar", "inc", "dec", "neg", "not"}
+        in_def: Dict[int, frozenset] = {addr: frozenset()}
+        queue: List[int] = [addr]
+        queued = {addr}
+        ok = False
+        steps = 0
+        while queue and steps < 2048:
+            va = queue.pop(0)
+            queued.discard(va)
+            steps += 1
+            defined = in_def.get(va)
+            if defined is None:
+                continue
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                continue
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            reads: List[str] = []
+            if ops and ops[0].kind == "reg":
+                if m in no_dest or m.startswith("j"):
+                    reads.extend(self._operand_read_regs(ops))
+                else:
+                    if m in rmw:
+                        reads.append(canon_reg(ops[0].reg))
+                    reads.extend(self._operand_read_regs(ops[1:]))
+            else:
+                reads.extend(self._operand_read_regs(ops))
+            for r in reads:
+                if r in defined or r not in pos_of:
+                    continue
+                cat, idx = pos_of[r]
+                w = self._xmm_read_width(m, ops, r) if cat == "F" else 0
+                if sig[idx] is None:
+                    sig[idx] = cat
+                    if cat == "F":
+                        sigw[idx] = w
+                elif sig[idx] != cat:
+                    self._target_sig_cache[addr] = None
+                    return None
+                elif cat == "F" and sigw[idx] == 0 and w:
+                    sigw[idx] = w
+            if m in ("ret", "retf", "iret", "iretq"):
+                ok = True
+                out_def = defined
+                succ: List[int] = []
+            else:
+                out_def = defined
+                if m == "call":
+                    out_def = all_args
+                elif ops and ops[0].kind == "reg" and not m.startswith("j") \
+                        and m not in no_dest:
+                    out_def = defined | {canon_reg(ops[0].reg)}
+                if m == "jmp":
+                    if ops and ops[0].kind == "imm":
+                        tgt = ops[0].imm
+                        ptgt = self.image.plt_targets.get(tgt, tgt)
+                        if ptgt in self.image.imports \
+                                or ptgt in self.image.plt_imports:
+                            opaque = True
+                            succ = []
+                        else:
+                            succ = [ptgt]
+                    else:
+                        succ = []
+                elif m.startswith("j"):
+                    if ops and ops[0].kind == "imm":
+                        succ = [ops[0].imm, ins.end]
+                    else:
+                        succ = [ins.end]
+                else:
+                    succ = [ins.end]
+            for sv in succ:
+                if sv == addr:
+                    continue
+                old = in_def.get(sv)
+                newd = out_def if old is None else (old & out_def)
+                if old is None or newd != old:
+                    in_def[sv] = newd
+                    if sv not in queued:
+                        queue.append(sv)
+                        queued.add(sv)
+        if not ok:
+            self._target_sig_cache[addr] = None
+            return None
+        out: List[Tuple[str, int]] = []
+        for i, c in enumerate(sig):
+            if c == "F":
+                out.append(("F", sigw[i] or 64))
+            elif c == "I":
+                out.append(("I", 0))
+            else:
+                out.append(("?", 0))
+        self._target_sig_cache[addr] = out
+        return out
+
+    def _reg_mentioned_before(self, reg: str, insn: Insn) -> bool:
+        for ins in self.fn.insns:
+            if ins.addr >= insn.addr:
+                break
+            for op in ins.ops:
+                if op.kind == "reg" and canon_reg(op.reg) == reg:
+                    return True
+                if op.kind == "mem" and op.mem is not None:
+                    if op.mem.base and canon_reg(op.mem.base) == reg:
+                        return True
+                    if op.mem.index and canon_reg(op.mem.index) == reg:
+                        return True
+        return False
+
+    def _probe_sysv_target_args(self, addr: int) -> Optional[Tuple[int, List[int], List[Tuple[str, int]]]]:
+        """Infer register argument counts and SSE widths for a SysV target.
+
+        SysV keeps independent integer and SSE register sequences, so only the
+        number of used registers in each class and the scalar width of each
+        SSE argument are needed. Interleaving does not affect register
+        assignment for register-only arguments.
+        """
+        if addr in getattr(self, "_sysv_probe_active", ()):
+            return None
+        if addr in self._sysv_sig_cache:
+            return self._sysv_sig_cache[addr]
+        ints = list(self.abi.int_args)
+        floats = list(self.abi.float_args)
+        pos_of: Dict[str, Tuple[str, int]] = {}
+        for i, r in enumerate(ints):
+            pos_of[r] = ("I", i)
+        for i, r in enumerate(floats):
+            pos_of[r] = ("F", i)
+        all_args = frozenset(pos_of)
+        used_i: Set[int] = set()
+        used_f: Dict[int, int] = {}
+        no_dest = {"cmp", "test", "push", "call", "jmp", "nop", "ret", "retf",
+                   "iret", "iretq", "ucomisd", "comisd", "ucomiss", "comiss"}
+        rmw = {"add", "sub", "addsd", "subsd", "mulsd", "divsd",
+               "addss", "subss", "mulss", "divss", "and", "or",
+               "xor", "shl", "shr", "sar", "inc", "dec", "neg", "not"}
+        in_def: Dict[int, frozenset] = {addr: frozenset()}
+        queue: List[int] = [addr]
+        queued = {addr}
+        ok = False
+        opaque = False
+        steps = 0
+        while queue and steps < 4096:
+            va = queue.pop(0)
+            queued.discard(va)
+            steps += 1
+            defined = in_def.get(va)
+            if defined is None:
+                continue
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                continue
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if m in ("call", "jmp") and (
+                    not ops or ops[0].kind != "imm"):
+                opaque = True
+            if m == "call" and ops and ops[0].kind == "imm":
+                visiting = getattr(self, "_sysv_probe_active", None)
+                if visiting is None:
+                    visiting = set()
+                    self._sysv_probe_active = visiting
+                tgt = self.image.plt_targets.get(ops[0].imm, ops[0].imm)
+                if tgt not in self.image.imports \
+                        and tgt not in self.image.plt_imports \
+                        and tgt not in visiting and tgt != addr:
+                    visiting.add(addr)
+                    csig = self._probe_sysv_target_args(tgt)
+                    visiting.discard(addr)
+                    if csig is not None:
+                        c_int, c_widths, _ = csig
+                        for ci in range(min(c_int, len(ints))):
+                            r = ints[ci]
+                            if r not in defined:
+                                used_i.add(ci)
+                        for ci, w in enumerate(c_widths[:len(floats)]):
+                            r = floats[ci]
+                            if r not in defined:
+                                if ci not in used_f or (used_f[ci] == 0 and w):
+                                    used_f[ci] = w if w in (32, 64) else 64
+            reads: List[str] = []
+            if ops and ops[0].kind == "reg":
+                if m in no_dest or m.startswith("j"):
+                    reads.extend(self._operand_read_regs(ops))
+                else:
+                    if m in rmw:
+                        reads.append(canon_reg(ops[0].reg))
+                    reads.extend(self._operand_read_regs(ops[1:]))
+            else:
+                reads.extend(self._operand_read_regs(ops))
+            for r in reads:
+                if r in defined or r not in pos_of:
+                    continue
+                cat, idx = pos_of[r]
+                if cat == "I":
+                    used_i.add(idx)
+                else:
+                    w = self._xmm_read_width(m, ops, r)
+                    if idx not in used_f or (used_f[idx] == 0 and w):
+                        used_f[idx] = w if w in (32, 64) else 64
+            if m in ("ret", "retf", "iret", "iretq"):
+                ok = True
+                out_def = defined
+                succ: List[int] = []
+            else:
+                out_def = defined
+                if m == "call":
+                    out_def = all_args
+                elif ops and ops[0].kind == "reg" and not m.startswith("j") \
+                        and m not in no_dest:
+                    out_def = defined | {canon_reg(ops[0].reg)}
+                if m == "jmp":
+                    if ops and ops[0].kind == "imm":
+                        tgt = ops[0].imm
+                        ptgt = self.image.plt_targets.get(tgt, tgt)
+                        if ptgt in self.image.imports \
+                                or ptgt in self.image.plt_imports:
+                            opaque = True
+                            succ = []
+                        else:
+                            succ = [ptgt]
+                    else:
+                        succ = []
+                elif m.startswith("j"):
+                    if ops and ops[0].kind == "imm":
+                        succ = [ops[0].imm, ins.end]
+                    else:
+                        succ = [ins.end]
+                else:
+                    succ = [ins.end]
+            for sv in succ:
+                if sv == addr:
+                    continue
+                old = in_def.get(sv)
+                newd = out_def if old is None else (old & out_def)
+                if old is None or newd != old:
+                    in_def[sv] = newd
+                    if sv not in queued:
+                        queue.append(sv)
+                        queued.add(sv)
+        if not ok or opaque:
+            self._sysv_sig_cache[addr] = None
+            return None
+        n_int = (max(used_i) + 1) if used_i else 0
+        n_fp = (max(used_f) + 1) if used_f else 0
+        widths = [used_f.get(i, 64) for i in range(n_fp)]
+        stack_sig = self._probe_sysv_stack_args(addr)
+        out = (n_int, widths, stack_sig)
+        self._sysv_sig_cache[addr] = out
+        return out
+
+    def _probe_sysv_stack_args(self, addr: int) -> List[Tuple[str, int]]:
+        """Scan a SysV target for incoming reads above its return address."""
+        size = self.image.symbol_sizes.get(addr, 0)
+        if size <= 0:
+            return []
+        visiting = getattr(self, "_sysv_stack_active", None)
+        if visiting is None:
+            visiting = set()
+            self._sysv_stack_active = visiting
+        if addr in visiting:
+            return []
+        visiting.add(addr)
+        try:
+            return self._probe_sysv_stack_args_inner(addr, size, visiting)
+        finally:
+            visiting.discard(addr)
+
+    def _probe_sysv_stack_args_inner(self, addr: int, size: int,
+                                     visiting: set) -> List[Tuple[str, int]]:
+        found: Dict[int, Tuple[str, int]] = {}
+        out_src: Dict[int, int] = {}
+        va0 = addr
+        limit = addr + min(size, 4096)
+        work: List[Tuple[int, Optional[int], Optional[int]]] = [(va0, 0, None)]
+        seen: set = set()
+        steps = 0
+        while work and steps < 4096:
+            va, rsp_delta, rbp_off = work.pop()
+            key = (va, rsp_delta, rbp_off)
+            if key in seen:
+                continue
+            seen.add(key)
+            steps += 1
+            if va < addr or va >= limit:
+                continue
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                continue
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            for i, op in enumerate(ops):
+                if op.kind != "mem" or op.mem is None:
+                    continue
+                mem = op.mem
+                off = None
+                if mem.base in ("RBP", "EBP") and rbp_off is not None:
+                    off = rbp_off + mem.disp
+                elif mem.base in ("RSP", "ESP") and rsp_delta is not None:
+                    off = rsp_delta + mem.disp
+                if off is None or off < 8 or (off - 8) % 8 != 0:
+                    continue
+                x87_load = m.startswith("fld") or m.startswith("fild")
+                is_write = (i == 0 and not x87_load and m not in (
+                    "cmp", "test", "add", "sub", "or", "and", "xor",
+                    "addsd", "subsd", "mulsd", "divsd", "addss", "subss",
+                    "mulss", "divss", "comisd", "ucomisd", "comiss",
+                    "ucomiss", "push", "call", "jmp", "lea"))
+                if is_write:
+                    continue
+                idx = (off - 8) // 8
+                if idx > 64:
+                    continue
+                cat = "I"
+                w = 0
+                if m in ("fld", "fldt"):
+                    memw = op.width or (op.mem.width if op.mem else 0)
+                    if memw >= 80 or m == "fldt":
+                        cat, w = "L", 80
+                    elif memw == 64:
+                        cat, w = "F", 64
+                    elif memw == 32:
+                        cat, w = "F", 32
+                elif m == "fldl":
+                    cat, w = "F", 64
+                elif m == "flds":
+                    cat, w = "F", 32
+                elif m.endswith("sd") or m in ("movq",):
+                    cat, w = "F", 64
+                elif m.endswith("ss"):
+                    cat, w = "F", 32
+                elif m in ("cvtss2sd", "cvtsd2ss", "cvtsi2sd", "cvtsi2ss",
+                           "cvttsd2si", "cvtsd2si", "cvttss2si", "cvtss2si"):
+                    cat = "F"
+                    w = 64 if "sd" in m else 32
+                if cat == "L":
+                    found[idx] = ("L", 80)
+                    if found.get(idx + 1) != ("L", 80):
+                        found[idx + 1] = ("L2", 0)
+                else:
+                    found.setdefault(idx, (cat, w))
+            if m in ("call", "jmp") and ops and ops[0].kind == "imm" \
+                    and rsp_delta is not None:
+                tgt = self.image.plt_targets.get(ops[0].imm, ops[0].imm)
+                if tgt not in self.image.imports \
+                        and tgt not in self.image.plt_imports \
+                        and tgt != addr:
+                    csig = self._probe_sysv_target_args(tgt)
+                    if csig is not None and csig[2]:
+                        cstack = csig[2]
+                        for j, (cat, _) in enumerate(cstack):
+                            if cat != "L":
+                                continue
+                            if m == "jmp":
+                                src_off = (8 + j * 8) if rsp_delta == 0 else None
+                            else:
+                                src_off = out_src.get(rsp_delta + j * 8)
+                            if src_off is None or src_off < 8 \
+                                    or (src_off - 8) % 8 != 0:
+                                continue
+                            sidx = (src_off - 8) // 8
+                            if sidx <= 64:
+                                found[sidx] = ("L", 80)
+                                if found.get(sidx + 1) != ("L", 80):
+                                    found[sidx + 1] = ("L2", 0)
+            next_rsp = rsp_delta
+            next_rbp = rbp_off
+            push_src_off = None
+            if m == "push" and ops and ops[0].kind == "mem" \
+                    and ops[0].mem is not None:
+                pm = ops[0].mem
+                if pm.base in ("RBP", "EBP") and rbp_off is not None:
+                    push_src_off = rbp_off + pm.disp
+                elif pm.base in ("RSP", "ESP") and rsp_delta is not None:
+                    push_src_off = rsp_delta + pm.disp
+            if m in ("push", "pop"):
+                op = ops[0] if ops else None
+                reg = (op.reg or "").upper() if (
+                    op is not None and op.kind == "reg") else ""
+                if reg in ("RSP", "ESP"):
+                    next_rsp = None
+                elif next_rsp is not None:
+                    next_rsp += -8 if m == "push" else 8
+                    if m == "push" and push_src_off is not None:
+                        out_src[next_rsp] = push_src_off
+            elif m == "leave":
+                next_rsp = rbp_off
+                next_rbp = None
+            elif m == "lea" and len(ops) == 2:
+                a, b = ops
+                if a.kind == "reg" and b.kind == "mem" and b.mem:
+                    dst = canon_reg(a.reg)
+                    mem = b.mem
+                    if dst in ("RBP", "EBP") and mem.base in ("RSP", "ESP") \
+                            and not mem.index:
+                        next_rbp = (None if next_rsp is None
+                                    else next_rsp + mem.disp)
+                    elif dst in ("RSP", "ESP"):
+                        if mem.base in ("RSP", "ESP") and not mem.index \
+                                and next_rsp is not None:
+                            next_rsp += mem.disp
+                        else:
+                            next_rsp = None
+            elif m == "mov" and len(ops) == 2:
+                a, b = ops
+                if a.kind == "reg":
+                    dst = canon_reg(a.reg)
+                    if dst in ("RBP", "EBP") and b.kind == "reg" \
+                            and canon_reg(b.reg) in ("RSP", "ESP"):
+                        next_rbp = next_rsp
+                    elif dst in ("RSP", "ESP"):
+                        if not (b.kind == "reg"
+                                and canon_reg(b.reg) in ("RSP", "ESP")):
+                            next_rsp = None
+            elif m in ("sub", "add") and len(ops) == 2 \
+                    and ops[0].kind == "reg" \
+                    and canon_reg(ops[0].reg) in ("RSP", "ESP"):
+                if ops[1].kind == "imm" and next_rsp is not None:
+                    next_rsp += -ops[1].imm if m == "sub" else ops[1].imm
+                elif ops[1].kind == "reg":
+                    next_rsp = None
+            elif m in ("and", "or", "xor") and len(ops) == 2 \
+                    and ops[0].kind == "reg" \
+                    and canon_reg(ops[0].reg) in ("RSP", "ESP"):
+                next_rsp = None
+            if m in ("ret", "retf", "iret", "iretq"):
+                continue
+            if m == "jmp":
+                if ops and ops[0].kind == "imm":
+                    tgt = ops[0].imm
+                    if addr <= tgt < limit:
+                        work.append((tgt, next_rsp, next_rbp))
+                continue
+            if m.startswith("j"):
+                tgt = ops[0].imm if ops and ops[0].kind == "imm" else None
+                if tgt is not None and addr <= tgt < limit:
+                    work.append((tgt, next_rsp, next_rbp))
+                if ins.end < limit:
+                    work.append((ins.end, next_rsp, next_rbp))
+                continue
+            if ins.end < limit:
+                work.append((ins.end, next_rsp, next_rbp))
+        if not found:
+            return []
+        n = max(found) + 1
+        return [found.get(i, ("I", 0)) for i in range(n)]
+
+    def _fresh_param_slot(self) -> int:
+        used = set(self._arg_slot.values()) | self.params_used
+        return (max(used) + 1) if used else 0
+
+    def _sysv_seed_param(self, reg: str, width: int, cat: str) -> Var:
+        slot = self._arg_slot.get(reg)
+        if slot is None or slot >= self.abi.capacity:
+            slot = self._fresh_param_slot()
+            self._arg_slot[reg] = slot
+        if cat == "F":
+            w = width if width in (32, 64) else 64
+            var = self._float_param(slot, w)
+            self.xmm_params[reg] = var
+            self.regs[reg] = var
+            self._xmm_arg_active.add(reg)
+            self._xmm_reg_widths[reg] = w
+            self._fp_known[reg] = w
+            return var
+        var = self._param(slot)
+        self.regs[reg] = var
+        return var
+
+    def _push_src_stack_off(self, rsp_off: int) -> Optional[int]:
+        """Entry-relative stack offset a qword push was copied from."""
+        key = self._push_src.get(rsp_off)
+        if not isinstance(key, str) or not key.startswith("stk:"):
+            return None
+        try:
+            return int(key[4:])
+        except ValueError:
+            return None
+
+    def _note_ld_push_span(self, lo_off: int, hi_off: int) -> None:
+        """Record that a copied 16-byte stack argument is a long double."""
+        src_lo = self._push_src_stack_off(lo_off)
+        src_hi = self._push_src_stack_off(hi_off)
+        if src_lo is None or src_hi is None or src_lo < 8:
+            return
+        if src_hi == src_lo + 8:
+            self._ld_stack_starts.add(src_lo)
+
+    def _sysv_stack_ld_arg(self, off: int, tail: bool) -> Optional[Expr]:
+        """Build one 16-byte SysV long double stack argument at byte off."""
+        var = self.stackvars.get(f"stk:{off}")
+        if var is not None and var.width == X87_WIDTH:
+            return Load(addr=AddrOf(target=var), width=X87_WIDTH, fp=True)
+        lo = self._push_slots.get(off)
+        hi = self._push_slots.get(off + 8)
+        if lo is not None and hi is not None:
+            self._note_ld_push_span(off, off + 8)
+            return Call(target="br_f80_bits",
+                        args=[self._simplify(lo), self._simplify(hi)],
+                        width=X87_WIDTH)
+        if var is None and tail:
+            var = self._sysv_incoming_stack_param(off, "L", X87_WIDTH)
+        if var is not None:
+            if var.width < X87_WIDTH:
+                var.width = X87_WIDTH
+                self._fp_slot_keys.add(var.key)
+                self._ld_stack_starts.add(off)
+            return Load(addr=AddrOf(target=var), width=X87_WIDTH, fp=True)
+        return None
+
+    def _stack_slot_read_after(self, insn: Insn, off: int) -> bool:
+        """Whether a pending stack slot is read later in this basic block.
+
+        Distinguishes outgoing stack arguments (dead after the call) from
+        local temporaries that happen to sit contiguously above them.
+        """
+        va = insn.end
+        rsp = self.rsp_rel
+        blk = getattr(self, "_cur_block", None)
+        limit = (blk.insns[-1].end if blk is not None and blk.insns
+                 else getattr(getattr(self, "fn", None), "end", None))
+        for _ in range(64):
+            if limit is not None and va >= limit:
+                return False
+            nxt = self.dis.decode_one(va)
+            if nxt is None:
+                return False
+            m = (nxt.mnem or "").lower()
+            ops = nxt.ops
+            if m in ("ret", "retf", "iret", "iretq") or m.startswith("j"):
+                return False
+            if m == "call":
+                return False
+            for i, op in enumerate(ops):
+                if op.kind != "mem" or op.mem is None:
+                    continue
+                if m == "lea":
+                    continue
+                if i == 0 and m in (
+                        "mov", "movabs", "movzb", "movzw", "movsx", "movsxd",
+                        "movss", "movsd", "movups", "movaps", "movdqu",
+                        "movdqa", "movq", "fst", "fstp", "fist", "fistp",
+                        "fisttp", "fbstp", "fstcw", "fnstcw", "fstsw"):
+                    continue
+                mem = op.mem
+                if mem.base in ("RSP", "ESP") and rsp is not None:
+                    moff = rsp + mem.disp
+                elif mem.base in ("RBP", "EBP") and self.fp_off is not None:
+                    moff = self.fp_off + mem.disp
+                else:
+                    continue
+                nbytes = max(1, (op.width or mem.width or 64) // 8)
+                if moff < off + 16 and moff + nbytes > off:
+                    return True
+            if m == "lea" and len(ops) == 2 and ops[0].kind == "reg" \
+                    and ops[1].kind == "mem" and ops[1].mem \
+                    and canon_reg(ops[0].reg) in ("RSP", "ESP") \
+                    and ops[1].mem.base in ("RSP", "ESP") \
+                    and not ops[1].mem.index and rsp is not None:
+                rsp += ops[1].mem.disp
+            elif m in ("add", "sub") and len(ops) == 2 \
+                    and ops[0].kind == "reg" and ops[1].kind == "imm" \
+                    and canon_reg(ops[0].reg) in ("RSP", "ESP") \
+                    and rsp is not None:
+                rsp += ops[1].imm if m == "add" else -ops[1].imm
+            elif m == "push" and rsp is not None:
+                rsp -= 8
+            elif m == "pop" and rsp is not None:
+                rsp += 8
+            elif m == "leave":
+                rsp = self.fp_off
+            va = nxt.end
+        return False
+
+    def _sysv_call_args(self, insn: Insn, target_addr: Optional[int],
+                        op: Operand, tail: bool = False) -> List[Expr]:
+        ints = list(self.abi.int_args)
+        floats = list(self.abi.float_args)
+        target_reg = canon_reg(op.reg) if op.kind == "reg" else None
+        sig: Optional[Tuple[int, List[int], List[Tuple[str, int]]]] = None
+        if target_addr is not None and target_addr not in self.image.imports \
+                and target_addr not in self.image.plt_imports:
+            probe_addr = self.image.plt_targets.get(target_addr, target_addr)
+            if probe_addr not in self.image.imports \
+                    and probe_addr not in self.image.plt_imports:
+                sig = self._probe_sysv_target_args(probe_addr)
+        args: List[Expr] = []
+        external_target = (target_addr is not None and (
+            target_addr in self.image.imports
+            or target_addr in self.image.plt_imports))
+        if sig is None and not external_target:
+            for r in ints:
+                if r == target_reg:
+                    continue
+                if self.regs.get(r) is None and r not in self._arg_written \
+                        and not self._reg_mentioned_before(r, insn):
+                    self._sysv_seed_param(r, 64, "I")
+            for r in floats:
+                if r == target_reg:
+                    continue
+                if r in self.regs or r in self._xmm_arg_active:
+                    continue
+                if r in self._arg_written or self._reg_mentioned_before(r, insn):
+                    continue
+                self._sysv_seed_param(r, 64, "F")
+        if sig is not None:
+            n_int, widths, stack_sig = sig
+            int_added = 0
+            for i in range(min(n_int, len(ints))):
+                r = ints[i]
+                v = self.regs.get(r)
+                if v is None and r != target_reg and r not in self._arg_written \
+                        and not self._reg_mentioned_before(r, insn):
+                    v = self._sysv_seed_param(r, 64, "I")
+                if v is None and r not in self._arg_written \
+                        and not self._reg_mentioned_before(r, insn):
+                    v = self._sysv_seed_param(r, 64, "I")
+                args.append(self._simplify(v if v is not None else Const(0, 64)))
+                int_added += 1
+            float_added = 0
+            for i, w in enumerate(widths[:len(floats)]):
+                r = floats[i]
+                fv = self._xmm_arg_value(r)
+                if fv is None and r != target_reg \
+                        and not self._reg_mentioned_before(r, insn):
+                    fv = self._sysv_seed_param(r, w, "F")
+                if fv is None:
+                    fv = Cast(arg=Const(0, 64), width=w, fp=True)
+                args.append(self._simplify(fv))
+                float_added += 1
+            stack_eff = list(stack_sig)
+            base_off = None
+            if self.rsp_rel is not None:
+                base_off = self.rsp_rel
+                if tail and base_off == 0:
+                    base_off = self.abi.stack_arg_start_rsp
+                for key, var in self.stackvars.items():
+                    if var.width != X87_WIDTH:
+                        continue
+                    try:
+                        off = int(key.split(":", 1)[1])
+                    except (IndexError, ValueError):
+                        continue
+                    if off < base_off or (off - base_off) % 8 != 0:
+                        continue
+                    if self._push_slots and off >= max(self._push_slots) + 8:
+                        continue
+                    idx = (off - base_off) // 8
+                    if idx < 0 or idx > 64:
+                        continue
+                    while len(stack_eff) <= idx + 1:
+                        stack_eff.append(("X", 0))
+                    stack_eff[idx] = ("L", X87_WIDTH)
+                    stack_eff[idx + 1] = ("L2", 0)
+            if stack_eff:
+                if any(cat == "I" for cat, _ in stack_eff):
+                    while int_added < len(ints):
+                        args.append(Const(0, 64))
+                        int_added += 1
+                if any(cat == "F" for cat, _ in stack_eff):
+                    while float_added < len(floats):
+                        args.append(Cast(arg=Const(0, 64), width=64, fp=True))
+                        float_added += 1
+                if self.rsp_rel is not None:
+                    for j, (cat, w) in enumerate(stack_eff):
+                        if cat in ("L2", "X"):
+                            continue
+                        off = base_off + j * 8
+                        if cat == "L":
+                            arg = self._sysv_stack_ld_arg(off, tail)
+                            if arg is None:
+                                arg = Call(target="br_f80_bits",
+                                           args=[Const(0, 64), Const(0, 64)],
+                                           width=X87_WIDTH)
+                            args.append(arg)
+                            continue
+                        pushed = self._push_slots.get(off)
+                        if pushed is not None:
+                            if cat == "F":
+                                width = w if w in (32, 64) else 64
+                                if isinstance(pushed, Var):
+                                    args.append(Load(addr=AddrOf(target=pushed),
+                                                     width=width, fp=True))
+                                else:
+                                    helper = ("br_f32_bits" if width == 32
+                                              else "br_f64_bits")
+                                    args.append(Call(
+                                        target=helper,
+                                        args=[self._simplify(pushed)],
+                                        width=width))
+                            else:
+                                args.append(self._simplify(pushed))
+                            continue
+                        var = self.stackvars.get(f"stk:{off}")
+                        if var is None:
+                            if tail:
+                                var = self._sysv_incoming_stack_param(
+                                    off, cat, w)
+                            else:
+                                args.append(Const(0, 64))
+                                continue
+                        if cat == "F":
+                            width = w if w in (32, 64) else 64
+                            args.append(Load(addr=AddrOf(target=var),
+                                             width=width, fp=True))
+                        else:
+                            args.append(var)
+                elif self._push_slots:
+                    for off in sorted(self._push_slots):
+                        args.append(self._simplify(self._push_slots[off]))
+            elif self._push_slots:
+                for off in sorted(self._push_slots):
+                    args.append(self._simplify(self._push_slots[off]))
+            return args
+        stack_args: List[Expr] = []
+        if self.rsp_rel is not None:
+            off = self.rsp_rel
+            if tail and off == 0:
+                off = self.abi.stack_arg_start_rsp
+            for _ in range(128):
+                step = self.abi.stack_slot_size
+                pushed = self._push_slots.get(off)
+                if pushed is not None:
+                    stack_args.append(self._simplify(pushed))
+                else:
+                    svar = self.stackvars.get(f"stk:{off}")
+                    if svar is None:
+                        break
+                    if (svar.width and svar.width > 64
+                            and self._stack_slot_read_after(insn, off)):
+                        break
+                    stack_args.append(svar)
+                    if svar.width and svar.width > 64:
+                        step = 16
+                off += step
+        elif self._push_slots:
+            for off in sorted(self._push_slots):
+                stack_args.append(self._simplify(self._push_slots[off]))
+        if (tail and not stack_args and self.rsp_rel == 0
+                and sig is None and not external_target
+                and op.kind in ("reg", "mem")):
+            start = self.abi.stack_arg_start_rsp
+            for j in range(4):
+                off = start + j * 8
+                var = self._sysv_incoming_stack_param(off, "F", 64)
+                stack_args.append(Load(addr=AddrOf(target=var),
+                                       width=64, fp=True))
+        if stack_args:
+            for r in ints:
+                v = None if r == target_reg else self.regs.get(r)
+                args.append(self._simplify(v) if v is not None
+                            else Const(0, 64))
+            for r in floats:
+                if r == target_reg:
+                    continue
+                fv = self._xmm_arg_value(r)
+                if fv is None:
+                    fv = Cast(arg=Const(0, 64), width=64, fp=True)
+                args.append(self._simplify(fv))
+            args.extend(stack_args)
+            return args
+        for r in ints:
+            if r == target_reg:
+                continue
+            v = self.regs.get(r)
+            if v is not None:
+                args.append(self._simplify(v))
+        for r in floats:
+            if r == target_reg:
+                continue
+            fv = self._xmm_arg_value(r)
+            if fv is not None:
+                args.append(self._simplify(fv))
+        if self._push_slots:
+            for off in sorted(self._push_slots):
+                args.append(self._simplify(self._push_slots[off]))
+        return args
+
+    def _win_call_args(self, insn: Insn,
+                       target_addr: Optional[int] = None) -> List[Expr]:
+        ints = list(self.abi.int_args)
+        floats = list(self.abi.float_args[:4])
+        sig = self._probe_target_arg_sig(target_addr) if target_addr is not None else None
+        slots: List[Optional[Expr]] = [None] * 4
+        for i in range(4):
+            iv = self.regs.get(ints[i]) if i < len(ints) else None
+            fv = self._xmm_arg_value(floats[i]) if i < len(floats) else None
+            if sig is not None and sig[i][0] in ("F", "I"):
+                cat, width = sig[i]
+                if cat == "F":
+                    if fv is None and floats[i] not in self._arg_written \
+                            and not self._reg_mentioned_before(floats[i], insn):
+                        w = width if width in (32, 64) else 64
+                        p = self._float_param(i, w)
+                        self.xmm_params[floats[i]] = p
+                        self.regs[floats[i]] = p
+                        self._arg_slot[floats[i]] = i
+                        self._xmm_arg_active.add(floats[i])
+                        self._xmm_reg_widths[floats[i]] = w
+                        fv = p
+                    slots[i] = fv if fv is not None else iv
+                else:
+                    if iv is None and i < len(ints) and ints[i] not in self._arg_written \
+                            and not self._reg_mentioned_before(ints[i], insn):
+                        p = self._param(i)
+                        self.regs[ints[i]] = p
+                        self._arg_slot[ints[i]] = i
+                        iv = p
+                    slots[i] = iv if iv is not None else fv
+                continue
+            if iv is not None and fv is not None:
+                ti = self._write_at.get(ints[i], -1) if i < len(ints) else -1
+                tf = self._write_at.get(floats[i], -1)
+                if tf > ti:
+                    iv = None
+                else:
+                    fv = None
+            slots[i] = fv if fv is not None else iv
+        last = -1
+        for i, v in enumerate(slots):
+            if v is not None:
+                last = i
+        stack_args = self._win_stack_args(insn)
+        if stack_args and sig is None:
+            changed = False
+            for i in range(4):
+                if (slots[i] is None and i < len(ints)
+                        and ints[i] not in self._arg_written):
+                    p = self._param(i)
+                    self.regs[ints[i]] = p
+                    self._arg_slot[ints[i]] = i
+                    slots[i] = p
+                    changed = True
+            if changed:
+                last = -1
+                for i, v in enumerate(slots):
+                    if v is not None:
+                        last = i
+        if sig is not None and not stack_args:
+            sig_last = -1
+            for i, entry in enumerate(sig):
+                if entry[0] in ("F", "I"):
+                    sig_last = i
+            if sig_last >= 0:
+                last = min(last, sig_last)
+        args: List[Expr] = []
+        if last >= 0:
+            for i in range(last + 1):
+                v = slots[i]
+                args.append(self._simplify(v if v is not None else Const(0, 64)))
+            while args and isinstance(args[-1], Const) and args[-1].value == 0:
+                args.pop()
+        args.extend(stack_args)
+        return args
+
+    FP_RET_READ = {
+        "addss": 32, "subss": 32, "mulss": 32, "divss": 32, "sqrtss": 32,
+        "comiss": 32, "ucomiss": 32, "cvtss2sd": 32, "cvttss2si": 32,
+        "cvtss2si": 32, "movss": 32,
+        "addsd": 64, "subsd": 64, "mulsd": 64, "divsd": 64, "sqrtsd": 64,
+        "comisd": 64, "ucomisd": 64, "cvtsd2ss": 64, "cvttsd2si": 64,
+        "cvtsd2si": 64, "movsd": 64, "movq": 64, "movd": 32,
+    }
+    FP_PURE_WRITE_XMM0 = {
+        "movss", "movsd", "movaps", "movups", "movapd", "movupd",
+        "movq", "movd", "cvtsi2sd", "cvtsi2ss", "cvtsd2ss", "cvtss2sd",
+        "pxor", "xorps", "xorpd", "sqrtsd", "sqrtss",
+    }
+
+    def _call_ret_fp_width(self, insn: Insn,
+                           allow_stale_ret: bool = True) -> int:
+        blk = getattr(self, "_cur_block", None)
+        if blk is None:
+            return 0
+        try:
+            pos = blk.insns.index(insn) + 1
+        except ValueError:
+            return 0
+        rax_written = False
+        for nxt in blk.insns[pos:]:
+            m = (nxt.mnem or "").lower()
+            if m in ("ret", "retf", "iret", "iretq"):
+                if not allow_stale_ret:
+                    return 0
+                w = self._xmm_reg_widths.get("XMM0") or self._fp_known.get("XMM0")
+                if (not rax_written and w in (32, 64)
+                        and "XMM0" in self.xmm_params and not self._arg_written):
+                    return w
+                return 0
+            if m.startswith("j") or m in ("call",):
+                return 0
+            ops = nxt.ops
+            if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) in ("RAX", "EAX"):
+                if m not in ("cmp", "test", "push", "call", "jmp"):
+                    rax_written = True
+            has0 = any(op.kind == "reg" and canon_reg(op.reg) == "XMM0" for op in ops)
+            if not has0:
+                continue
+            first0 = bool(ops and ops[0].kind == "reg"
+                          and canon_reg(ops[0].reg) == "XMM0")
+            src0 = any(op.kind == "reg" and canon_reg(op.reg) == "XMM0"
+                       for op in ops[1:])
+            if first0 and m in self.FP_PURE_WRITE_XMM0 and not src0:
+                return 0
+            if first0 and m in ("cvtsi2sd", "cvtsi2ss"):
+                return 0
+            if src0 or m in self.FP_RET_READ or m in ("addss", "addsd",
+                    "subss", "subsd", "mulss", "mulsd", "divss", "divsd"):
+                w = self.FP_RET_READ.get(m, 0)
+                if not w and src0 and m in (
+                        "movapd", "movaps", "movups", "movupd",
+                        "movdqa", "movdqu"):
+                    w = (self._xmm_reg_widths.get("XMM0")
+                         or self._fp_known.get("XMM0") or 64)
+                if not w:
+                    w = self._xmm_reg_widths.get("XMM0", 0)
+                if w in (32, 64):
+                    return w
+            return 0
+        return 0
+
+    def _merge_win_stack_vals(self, blk: Block,
+                              win_out: Dict[int, Dict[str, Expr]]) -> Dict[str, Expr]:
+        maps = [win_out.get(p, {}) for p in blk.pred]
+        if not maps:
+            return {}
+        common = set(maps[0])
+        for m in maps[1:]:
+            common &= set(m)
+        out: Dict[str, Expr] = {}
+        for k in common:
+            v = maps[0][k]
+            if all(m[k] == v for m in maps[1:]):
+                out[k] = v
+        return out
+
+    def _note_win_stack_store(self, target: Optional[Expr],
+                              call_expr: Optional[Expr] = None) -> None:
+        if self.abi.name != "win64" or not isinstance(target, Var):
+            return
+        if not target.key.startswith("stk:"):
+            return
+        expr = call_expr if call_expr is not None else target
+        self._win_stack_vals[target.key] = (expr, self._cur_addr)
+
+    WRITE_ONLY_MNEMS = {
+        "mov", "movabs", "movq", "movd", "movss", "movsd", "movaps",
+        "movups", "movapd", "movupd", "movdqu", "movdqa", "movhps",
+        "movlps", "movhpd", "movlpd", "movntps", "movntpd", "movntdq",
+        "movnti", "fst", "fstp", "fstl", "fstp", "fist", "fistp",
+    }
+
+    @classmethod
+    def _mem_access_write_only(cls, insn: Insn, mem: MemRef) -> bool:
+        m = (insn.mnem or "").lower()
+        for idx, op in enumerate(insn.ops):
+            if op.kind == "mem" and op.mem is mem:
+                if idx != 0:
+                    return False
+                if m in cls.WRITE_ONLY_MNEMS or m.startswith("set"):
+                    return True
+                if m in ("pop", "fstp", "fistp"):
+                    return True
+                return False
+        return False
+
+    def _win_slot_live_after(self, blk: Optional[Block], insn: Insn,
+                             off: int) -> bool:
+        """True when the stack slot is read after this call before a new write."""
+        if blk is None:
+            return False
+        try:
+            pos = blk.insns.index(insn) + 1
+        except ValueError:
+            return False
+        work = [(blk.id, pos, self.rsp_rel)]
+        seen = set()
+        while work:
+            bid, start, rsp0 = work.pop()
+            state = (bid, start, rsp0)
+            if state in seen:
+                continue
+            seen.add(state)
+            b = self._block_by_id.get(bid)
+            if b is None:
+                continue
+            rsp = rsp0
+            killed = False
+            for ins in b.insns[start:]:
+                m = (ins.mnem or "").lower()
+                if m != "lea":
+                    for op in ins.ops:
+                        if op.kind != "mem" or op.mem is None:
+                            continue
+                        mem = op.mem
+                        base = mem.base
+                        moff = None
+                        if base in ("RBP", "EBP") and self.uses_fp:
+                            moff = mem.disp + self.fp_off
+                        elif base in ("RSP", "ESP") and rsp is not None:
+                            moff = rsp + mem.disp
+                        if moff == off and not mem.index:
+                            if self._mem_access_write_only(ins, mem):
+                                killed = True
+                                break
+                            return True
+                    if killed:
+                        break
+                if m in ("push",):
+                    if rsp is not None:
+                        rsp -= 8
+                elif m in ("pop",):
+                    if rsp is not None:
+                        rsp += 8
+                elif m == "leave":
+                    killed = True
+                    break
+                elif m in ("sub", "add") and len(ins.ops) == 2:
+                    a, c = ins.ops
+                    if a.kind == "reg" and a.reg == "RSP" and c.kind == "imm":
+                        if rsp is not None:
+                            rsp += (-c.imm if m == "sub" else c.imm)
+            if killed:
+                continue
+            if b.succ:
+                for sid in b.succ:
+                    work.append((sid, 0, rsp))
+        return False
+
+    def _win_slot_read_before_call(self, blk: Optional[Block], insn: Insn,
+                                   store_addr: int, off: int) -> bool:
+        """True when the slot is read after the store and before this call."""
+        if blk is None or store_addr >= insn.addr:
+            return False
+        if not self._rbp_mutated and self.uses_fp:
+            for cur in self.fn.insns:
+                if not (store_addr < cur.addr < insn.addr):
+                    continue
+                m = (cur.mnem or "").lower()
+                if m == "lea":
+                    continue
+                for op in cur.ops:
+                    if op.kind != "mem" or op.mem is None:
+                        continue
+                    mem = op.mem
+                    if mem.index or mem.base not in ("RBP", "EBP"):
+                        continue
+                    if mem.disp + self.fp_off != off:
+                        continue
+                    if not self._mem_access_write_only(cur, mem):
+                        return True
+        try:
+            pos = blk.insns.index(insn)
+        except ValueError:
+            return False
+        rsp = self.rsp_rel
+        if rsp is None:
+            return False
+        for cur in reversed(blk.insns[:pos]):
+            m = (cur.mnem or "").lower()
+            delta = 0
+            if m == "push":
+                delta = -8
+            elif m == "pop":
+                delta = 8
+            elif m in ("sub", "add") and len(cur.ops) == 2:
+                a, c = cur.ops
+                if a.kind == "reg" and a.reg == "RSP" and c.kind == "imm":
+                    delta = -c.imm if m == "sub" else c.imm
+            elif m == "leave":
+                return False
+            rsp_before = rsp - delta
+            if cur.addr > store_addr and m != "lea":
+                for op in cur.ops:
+                    if op.kind != "mem" or op.mem is None:
+                        continue
+                    mem = op.mem
+                    if mem.index:
+                        continue
+                    base = mem.base
+                    moff = None
+                    if base in ("RBP", "EBP") and self.uses_fp:
+                        moff = mem.disp + self.fp_off
+                    elif base in ("RSP", "ESP"):
+                        moff = rsp_before + mem.disp
+                    if moff == off and not self._mem_access_write_only(cur, mem):
+                        return True
+            rsp = rsp_before
+        return False
+
+    def _win_stack_args(self, insn: Insn, limit: Optional[int] = None) -> List[Expr]:
+        if self.abi.name != "win64" or self.rsp_rel is None:
+            return []
+        base = self.rsp_rel + 0x20
+        out: List[Expr] = []
+        off = base
+        step = self.abi.stack_slot_size or 8
+        blk = getattr(self, "_cur_block", None)
+        while limit is None or len(out) < limit:
+            if len(out) >= MAX_STACK_PARAM_SLOTS:
+                break
+            entry = self._win_stack_vals.get(f"stk:{off}")
+            if entry is None:
+                break
+            v, store_addr = entry
+            if self._win_slot_read_before_call(blk, insn, store_addr, off):
+                break
+            if self._win_slot_live_after(blk, insn, off):
+                break
+            out.append(self._simplify(v))
+            off += step
+        return out
+
+    def _clear_win_stack_out(self) -> None:
+        if self.abi.name != "win64" or self.rsp_rel is None:
+            return
+        base = self.rsp_rel + 0x20
+        for key in list(self._win_stack_vals):
+            try:
+                off = int(key.split(":", 1)[1])
+            except ValueError:
+                continue
+            if off >= base:
+                del self._win_stack_vals[key]
+
+    def _import_target_name(self, addr: Optional[int]) -> Optional[str]:
+        """Return the generated C name for an import slot or PLT import stub."""
+        if addr is None:
+            return None
+        slot = addr if addr in self.image.imports \
+            else self.image.plt_imports.get(addr)
+        if slot is None or slot not in self.image.imports:
+            return None
+        imp = self.image.imports[slot]
+        cname = c_ident(imp.name, "")
+        if cname != imp.name:
+            return "x_imp_" + cname
+        return cname
+
     def _handle_call(self, insn: Insn, stmts: List[Stmt]) -> None:
         """Emit a call statement and clobber the state a call destroys."""
         if not insn.ops:
@@ -2086,11 +4029,16 @@ class Lifter:
 
         if op.kind == "imm":
             target_addr = op.imm
-            name = c_ident(self.image.name_at(target_addr) or "", f"sub_{target_addr:x}")
+            imp_name = self._import_target_name(target_addr)
+            if imp_name is not None:
+                name = imp_name
+            else:
+                name = c_ident(self.image.name_at(target_addr) or "", f"sub_{target_addr:x}")
         elif op.kind == "mem":
             slot = self._mem_absolute(op.mem, insn)
             if slot is not None and slot in self.image.imports:
-                name = c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
+                name = self._import_target_name(slot) or \
+                    c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
                 target_addr = slot
             elif slot is not None:
                 g = self._global(slot)
@@ -2101,12 +4049,14 @@ class Lifter:
             else:
                 target_expr = self._address_of(op.mem, insn)
                 desc = self._describe(target_expr)
+                mem_var = (isinstance(target_expr, Var)
+                           and target_expr.key.startswith("stk:"))
                 if desc == "?":
                     name = "(*?)"
-                    indirect = "slot"
+                    indirect = "value" if mem_var else "slot"
                 else:
                     name = f"(*({desc}))"
-                    indirect = "slot"
+                    indirect = "value" if mem_var else "slot"
                     stmts.append(Comment(text=f"indirect call through {desc}"))
         elif op.kind == "reg":
             src = self.regs.get(op.reg)
@@ -2118,13 +4068,43 @@ class Lifter:
                 if desc != "?":
                     stmts.append(Comment(text=f"indirect call through {desc}"))
             else:
-                target_expr = src if src is not None else self._reg_var(op.reg)
+                if src is None:
+                    if self.abi.name == "sysv" and op.reg in self._arg_regs \
+                            and op.reg not in self._arg_written:
+                        src = self._read_reg(op.reg, 64)
+                    else:
+                        src = self._reg_var(op.reg)
+                target_expr = src
                 desc = self._describe(target_expr)
                 name = f"(*{desc})" if desc != "?" else "(*?)"
                 indirect = "value"
 
+        ret_ld = False
+        if target_addr is not None and self.x87_enabled:
+            probe_addr = self._probe_local_target(target_addr)
+            if probe_addr is not None:
+                ret_ld = self._probe_target_ret_ld(probe_addr)
+        if not ret_ld and self.x87_enabled \
+                and self._call_returns_x87_at(insn.end):
+            ret_ld = True
+        ret_fp = 0 if ret_ld else self._call_ret_fp_width(
+            insn, allow_stale_ret=target_addr is None)
+        if not ret_fp and not ret_ld and target_addr is not None:
+            probe_addr = self._probe_local_target(target_addr)
+            if probe_addr is not None:
+                ret_fp = self._probe_target_ret_fp(probe_addr)
+        if ret_ld:
+            self._call_ret_kind[insn.addr] = ("L", X87_WIDTH)
+        elif ret_fp:
+            self._call_ret_kind[insn.addr] = ("F", ret_fp)
+        else:
+            self._call_ret_kind[insn.addr] = ("I", 0)
+        if not ret_fp and not ret_ld:
+            self._note_write("RAX", 64)
+
         args: List[Expr] = []
         helper_argc = HELPER_ARGC.get(name)
+        direct_win = (self.abi.name == "win64" and helper_argc is None)
         if helper_argc is not None:
             for r in self._arg_regs[:helper_argc]:
                 v = self.regs.get(r)
@@ -2141,6 +4121,10 @@ class Lifter:
                 elif v is None:
                     v = self._read_reg(r, 64)
                 args.append(self._simplify(v))
+        elif direct_win:
+            args = self._win_call_args(insn, target_addr)
+        elif self.abi.name == "sysv":
+            args = self._sysv_call_args(insn, target_addr, op)
         else:
             for r in self._arg_regs:
                 v = self.regs.get(r)
@@ -2148,11 +4132,61 @@ class Lifter:
                     args.append(self._simplify(v))
             while args and isinstance(args[-1], Const) and args[-1].value == 0:
                 args.pop()
+            if self.abi.name == "win64":
+                args.extend(self._win_stack_args(insn))
+        if helper_argc is not None and self.abi.name == "win64":
+            need = max(0, helper_argc - len(args))
+            if need:
+                args.extend(self._win_stack_args(insn, limit=need))
+        if self.abi.name == "sysv":
+            self._push_slots.clear()
+        elif self.abi.name == "win64":
+            self._clear_win_stack_out()
 
-        call_width = 128 if name in HELPER_RET128 else 64
+        if (self.abi.name == "win64" and target_addr is not None
+                and args and target_addr not in self.image.imports):
+            stack_sig = self._probe_target_stack_args(target_addr)
+            for idx, (cat, w) in stack_sig.items():
+                if idx >= len(args) or cat != "F" or w != 64:
+                    continue
+                arg = args[idx]
+                if isinstance(arg, Var) and arg.is_param \
+                        and arg.key.startswith("stk:"):
+                    try:
+                        pidx = int(arg.key.split(":", 1)[1])
+                    except ValueError:
+                        pidx = idx
+                    if 0 <= pidx < self.abi.capacity:
+                        self._stack_param_fp[pidx] = w
+                        self._stack_param_widths[pidx] = w
+                        args[idx] = arg
+                elif not self._expr_is_fp(arg):
+                    args[idx] = Call(
+                        target="br_f64_bits",
+                        args=[Cast(arg=arg, width=64, signed=False)],
+                        width=64)
+        call_width = (X87_WIDTH if ret_ld
+                      else 128 if name in HELPER_RET128 else 64)
         call = Call(target=name, args=args, width=call_width, addr=target_addr or 0,
-                    site=insn.addr, indirect=indirect, target_expr=target_expr)
-        if call_width == 128:
+                    site=insn.addr, indirect=indirect, target_expr=target_expr,
+                    fp_width=X87_WIDTH if ret_ld else ret_fp)
+        if ret_ld:
+            tmp = self._new_temp_var(X87_WIDTH)
+            stmts.append(Assign(dst=tmp, src=call))
+            self.x87 = [tmp]
+            self._x87_write_at = insn.addr
+        elif ret_fp:
+            var = self._xmm_var("XMM0")
+            stmts.append(Assign(
+                dst=Load(addr=AddrOf(target=var), width=ret_fp, fp=True),
+                src=call))
+            self.regs["XMM0"] = var
+            self._note_write("XMM0", ret_fp)
+            self._xmm_arg_active.add("XMM0")
+            for r in self.abi.float_args[:4]:
+                if r != "XMM0":
+                    self._xmm_arg_active.discard(r)
+        elif call_width == 128:
             tmp = self._new_temp_var(128)
             stmts.append(Assign(dst=tmp, src=call))
             self.regs["RAX"] = Cast(arg=tmp, width=64, signed=False)
@@ -2160,6 +4194,12 @@ class Lifter:
                 arg=Binary(">>", tmp, Const(64, 128), 128),
                 width=64, signed=False)
             self._ret128_tmp = tmp
+        elif "RAX" in self.materialize:
+            var = self._reg_var("RAX")
+            pre = self._snapshot_dependents(var, "RAX")
+            stmts.extend(pre + [Assign(dst=var, src=call)])
+            self.regs["RAX"] = var
+            self.regs.pop("RDX", None)
         elif (self._call_result_reuses(insn) >= 2
               or (self._call_result_reuses(insn) >= 1
                   and not self._next_insn_reads_rax(insn))):
@@ -2173,6 +4213,13 @@ class Lifter:
                                     addr=target_addr or 0, site=insn.addr,
                                     indirect=indirect, target_expr=target_expr)
             self.regs.pop("RDX", None)
+        if not ret_fp:
+            for r in self.abi.float_args:
+                self._xmm_arg_active.discard(r)
+        else:
+            for r in self.abi.float_args:
+                if r != "XMM0":
+                    self._xmm_arg_active.discard(r)
         for r in self._arg_regs:
             if r not in ("RAX", "RDX"):
                 self.regs.pop(r, None)
@@ -2194,7 +4241,7 @@ class Lifter:
         """Addresses in the dispatch window that only compute the jump target.
 
         GCC can reuse the table index register for a live value right after
-        the table load (for example ``xor r9d, r9d`` to start a loop counter at
+        the table load (for example xor r9d, r9d to start a loop counter at
         zero). Skipping the whole window from the load to the indirect jump
         would drop that assignment, so slice backward from the jump target and
         leave every unrelated instruction to the normal lifter.
@@ -2249,6 +4296,467 @@ class Lifter:
         cases = [(groups[t], [Goto(label=f"loc_{t:x}")]) for t in order]
         stmts.append(Switch(value=value, cases=cases, default=[]))
 
+    @staticmethod
+    def _scalar_xmm_width(mnem: str) -> int:
+        m = mnem.lower()
+        if m in ("movss", "addss", "subss", "mulss", "divss", "sqrtss",
+                 "cvtsd2ss"):
+            return 32
+        if m in ("movsd", "addsd", "subsd", "mulsd", "divsd", "sqrtsd",
+                 "cvtss2sd"):
+            return 64
+        return 0
+
+    def _probe_target_ret_fp(self, addr: int) -> int:
+        """Return-width probe for a direct tail-call target.
+
+        Tracks XMM register widths across branches so copies such as
+        movapd xmm0, xmm1 do not lose the scalar width established by the
+        arithmetic that produced xmm1.
+        """
+        if addr is None:
+            return 0
+        work: List[Tuple[int, Optional[Tuple[str, int]], Tuple[int, int, int, int]]] = [
+            (addr, None, (0, 0, 0, 0))]
+        seen: Set[Tuple[int, Optional[Tuple[str, int]], Tuple[int, int, int, int]]] = set()
+        results: Set[object] = set()
+        steps = 0
+        no_dest = {"cmp", "test", "push", "call", "jmp", "nop", "ucomisd",
+                   "comisd", "ucomiss", "comiss", "bt"}
+        mov_w = {"movss": 32, "addss": 32, "subss": 32, "mulss": 32,
+                 "divss": 32, "sqrtss": 32, "cvtsd2ss": 32, "cvtsi2ss": 32,
+                 "movsd": 64, "addsd": 64, "subsd": 64, "mulsd": 64,
+                 "divsd": 64, "sqrtsd": 64, "cvtss2sd": 64, "cvtsi2sd": 64,
+                 "movq": 64, "movd": 32}
+        copy_m = {"movapd", "movaps", "movups", "movupd", "movdqa", "movdqu"}
+        while work and steps < 2048:
+            va, kind, widths = work.pop()
+            while va is not None and steps < 2048:
+                key = (va, kind, widths)
+                if key in seen:
+                    break
+                seen.add(key)
+                ins = self.dis.decode_one(va)
+                if ins is None:
+                    break
+                steps += 1
+                m = (ins.mnem or "").lower()
+                ops = ins.ops
+                if m in ("ret", "retf", "iret", "iretq"):
+                    if isinstance(kind, tuple) and kind[0] == "F" \
+                            and kind[1] in (32, 64):
+                        results.add(kind[1])
+                    else:
+                        results.add("I")
+                    break
+                if m == "jmp":
+                    if ops and ops[0].kind == "imm":
+                        va = ops[0].imm
+                        continue
+                    break
+                if m.startswith("j"):
+                    if ops and ops[0].kind == "imm":
+                        work.append((ops[0].imm, kind, widths))
+                    va = ins.end
+                    continue
+                if m == "call":
+                    kind = ("U", 0)
+                    widths = (0, 0, 0, 0)
+                    va = ins.end
+                    continue
+                if ops and ops[0].kind == "reg" and m not in no_dest:
+                    dst = canon_reg(ops[0].reg)
+                    if dst in ("RAX", "EAX", "AX", "AL"):
+                        kind = ("I", 0)
+                    elif dst.startswith("XMM") and len(dst) == 4 \
+                            and dst[3].isdigit():
+                        idx = int(dst[3])
+                        if idx < 4:
+                            wl = list(widths)
+                            w = mov_w.get(m, 0)
+                            if m in copy_m and len(ops) > 1:
+                                src = ops[1]
+                                if src.kind == "reg":
+                                    sr = canon_reg(src.reg)
+                                    if sr.startswith("XMM") and len(sr) == 4 \
+                                            and sr[3].isdigit():
+                                        si = int(sr[3])
+                                        if si < 4:
+                                            w = widths[si]
+                                elif src.kind == "mem":
+                                    w = 0
+                            if w in (32, 64):
+                                wl[idx] = w
+                            elif m in ("pxor", "xorps", "xorpd"):
+                                wl[idx] = 0
+                            widths = tuple(wl)
+                            if idx == 0:
+                                if w in (32, 64):
+                                    kind = ("F", w)
+                                elif m in ("pxor", "xorps", "xorpd"):
+                                    kind = ("F", 0)
+                va = ins.end
+        if results and all(isinstance(r, int) for r in results):
+            if len(results) == 1:
+                return next(iter(results))
+        return 0
+
+    def _probe_local_target(self, t: Optional[int]) -> Optional[int]:
+        """Resolve a direct call/jmp site to a local function when known."""
+        if t is None:
+            return None
+        if t in self.image.imports or t in self.image.plt_imports:
+            return None
+        pt = self.image.plt_targets.get(t, t)
+        if pt in self.image.imports or pt in self.image.plt_imports:
+            return None
+        if pt == t and not self.image.is_executable(t):
+            return None
+        return pt
+
+    @staticmethod
+    def _x87_depth_delta(m: str, ops: List[Operand]) -> int:
+        """Change in x87 stack depth caused by one instruction."""
+        if m in ("fldcw", "fnstcw", "fstcw", "fldenv", "fnstenv", "fstenv",
+                 "fnstsw", "fstsw", "fnclex", "fclex", "fwait", "fnop",
+                 "finit", "fninit"):
+            return 0
+        if m.startswith("fld") or m.startswith("fild"):
+            return 1
+        if m.startswith("fstp") or m.startswith("fistp") or m == "fbstp":
+            return -1
+        if m in ("faddp", "fsubp", "fsubrp", "fmulp", "fdivp", "fdivrp",
+                 "fyl2x", "fpatan"):
+            return -1
+        if m in ("fcompp", "fucompp"):
+            return -2
+        if m in ("fcomip", "fucomip", "fcomp", "fcomp1"):
+            return -1
+        if m in ("fcom", "fucom", "ftst", "fxam", "fchs", "fabs", "fsqrt",
+                 "fsin", "fcos", "fsincos", "frndint", "fscale", "fprem",
+                 "fprem1", "rndint"):
+            return 0
+        return 0
+
+    def _call_returns_x87_at(self, addr: int) -> bool:
+        """True when code right after a call consumes an x87 return in ST0.
+
+        Tracks values pushed after the call; an x87 instruction needing more
+        entries than were pushed must be using the callee's ST0 result.
+        """
+        pushed = 0
+        va = addr
+        for _ in range(16):
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                return False
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if m.startswith("j") or m in ("call", "jmp", "ljmp", "ret",
+                                          "retf", "iret", "iretq"):
+                return False
+            idxs = []
+            for o in ops:
+                if o.kind == "reg":
+                    idx = self._st_index(o)
+                    if idx is not None:
+                        idxs.append(idx)
+            if m.startswith("fld") or m.startswith("fild") or m.startswith("fbld"):
+                pushed += 1
+            elif m in X87_ARITH:
+                _, _, pop = X87_ARITH[m]
+                if pop:
+                    req = max(2, (max(idxs) + 1) if idxs else 2)
+                    if pushed < req:
+                        return True
+                    pushed -= 1
+                else:
+                    if ops and any(o.kind == "mem" for o in ops):
+                        req = 1
+                    elif len(idxs) >= 2:
+                        req = max(2, max(idxs) + 1)
+                    elif idxs:
+                        req = max(2, idxs[0] + 1)
+                    else:
+                        req = 1
+                    if pushed < req:
+                        return True
+            elif m in ("fst", "fstp", "fstpt", "fstpl", "fist", "fistp",
+                       "fisttp", "fbstp"):
+                req = 1
+                if idxs and max(idxs) > 0:
+                    req = max(2, max(idxs) + 1)
+                if pushed < req:
+                    return True
+                if m not in ("fst", "fist"):
+                    pushed -= 1
+            elif m == "fxch":
+                req = max(1, (max(idxs) + 1) if idxs else 1)
+                if idxs and max(idxs) > 0:
+                    req = max(2, req)
+                if pushed < req:
+                    return True
+            elif m in X87_CMP or m in X87_CMP_SW:
+                req = max(2, (max(idxs) + 1) if idxs else 2)
+                if pushed < req:
+                    return True
+                if m in X87_CMP_POP or m in X87_CMP_SW_POP:
+                    pushed -= 1
+            elif m in ("fcompp", "fucompp"):
+                if pushed < 2:
+                    return True
+                pushed -= 2
+            elif m in ("ftst", "fxam", "fchs", "fabs", "fsqrt", "fsin",
+                       "fcos", "fsincos", "frndint", "fscale", "fprem",
+                       "fprem1", "fyl2x", "fpatan", "f2xm1"):
+                if m in ("fyl2x", "fpatan"):
+                    if pushed < 2:
+                        return True
+                    pushed -= 1
+                else:
+                    if pushed < 1:
+                        return True
+            elif m in X87_FCMOV_CC:
+                if pushed < 2:
+                    return True
+            va = ins.end
+        return False
+
+    def _probe_target_ret_ld(self, addr: Optional[int]) -> bool:
+        """Whether a direct target returns a long double in ST(0).
+
+        Tracks x87 stack depth across the target CFG.  A return with a live
+        stack entry is an x87 return; nested local calls that themselves
+        return long double push one slot, which keeps wrappers such as
+        return sink(a) + a; recognized through the faddp/fstpt sequence.
+        """
+        if addr is None:
+            return False
+        if addr in self._ret_ld_cache:
+            return self._ret_ld_cache[addr]
+        if addr in self._ret_ld_active:
+            return False
+        self._ret_ld_active.add(addr)
+        try:
+            results: Set[bool] = set()
+            work: List[Tuple[int, int]] = [(addr, 0)]
+            seen: Set[Tuple[int, int]] = set()
+            steps = 0
+            while work and steps < 4096:
+                va, depth = work.pop()
+                while va is not None and steps < 4096:
+                    key = (va, depth)
+                    if key in seen:
+                        break
+                    seen.add(key)
+                    steps += 1
+                    ins = self.dis.decode_one(va)
+                    if ins is None:
+                        results.add(False)
+                        break
+                    m = (ins.mnem or "").lower()
+                    ops = ins.ops
+                    if m in ("ret", "retf", "iret", "iretq"):
+                        results.add(depth >= 1)
+                        break
+                    if m == "call":
+                        next_depth = 0
+                        if ops and ops[0].kind == "imm":
+                            tgt = self._probe_local_target(ops[0].imm)
+                            if tgt is not None and tgt != addr:
+                                next_depth = 1 if self._probe_target_ret_ld(
+                                    tgt) else 0
+                        if next_depth == 0 and self._call_returns_x87_at(ins.end):
+                            next_depth = 1
+                        depth = next_depth
+                        va = ins.end
+                        continue
+                    if m == "jmp":
+                        if ops and ops[0].kind == "imm":
+                            tgt_raw = ops[0].imm
+                            if self.fn.start <= tgt_raw < self.fn.end:
+                                va = tgt_raw
+                                continue
+                            tgt = self._probe_local_target(tgt_raw)
+                            if tgt is not None and tgt != addr:
+                                results.add(self._probe_target_ret_ld(tgt))
+                                break
+                            va = tgt_raw
+                            continue
+                        results.add(False)
+                        break
+                    if m.startswith("j"):
+                        if ops and ops[0].kind == "imm":
+                            work.append((ops[0].imm, depth))
+                        va = ins.end
+                        continue
+                    depth = max(0, depth + self._x87_depth_delta(m, ops))
+                    va = ins.end
+            out = bool(results) and all(results)
+            self._ret_ld_cache[addr] = out
+            return out
+        finally:
+            self._ret_ld_active.discard(addr)
+
+    def _probe_target_stack_args(self, addr: int) -> Dict[int, Tuple[str, int]]:
+        """Infer Win64 stack positions read by a direct tail-call target."""
+        cache = getattr(self, "_target_stack_cache", None)
+        if cache is not None and addr in cache:
+            return cache[addr]
+        out: Dict[int, Tuple[str, int]] = {}
+        if self.abi.name != "win64" or addr is None:
+            if cache is not None:
+                cache[addr] = out
+            return out
+        slot_size = self.abi.stack_slot_size or 8
+        fp_w = {
+            "movss": 32, "addss": 32, "subss": 32, "mulss": 32,
+            "divss": 32, "sqrtss": 32, "ucomiss": 32, "comiss": 32,
+            "cvtss2sd": 32,
+            "movsd": 64, "addsd": 64, "subsd": 64, "mulsd": 64,
+            "divsd": 64, "sqrtsd": 64, "ucomisd": 64, "comisd": 64,
+            "cvtsd2ss": 64,
+        }
+        work = [(addr, 0, 0, False)]
+        seen = set()
+        steps = 0
+        while work and steps < 1024:
+            va, rsp_rel, fp_off, uses_fp = work.pop()
+            while va is not None and steps < 1024:
+                state = (va, rsp_rel, fp_off, uses_fp)
+                if state in seen:
+                    break
+                seen.add(state)
+                steps += 1
+                ins = self.dis.decode_one(va)
+                if ins is None:
+                    break
+                m = (ins.mnem or "").lower()
+                ops = ins.ops
+                if m != "lea":
+                    for op in ops:
+                        if op.kind != "mem" or op.mem is None:
+                            continue
+                        mem = op.mem
+                        if mem.index or self._mem_access_write_only(ins, mem):
+                            continue
+                        base = (mem.base or "").upper()
+                        if base in ("RBP", "EBP") and uses_fp:
+                            off = mem.disp + fp_off
+                            start = self.abi.stack_arg_start_rbp
+                        elif base in ("RSP", "ESP"):
+                            off = mem.disp + rsp_rel
+                            start = self.abi.stack_arg_start_rsp
+                        else:
+                            continue
+                        if off < start:
+                            continue
+                        delta = off - start
+                        if delta % slot_size:
+                            continue
+                        sidx = delta // slot_size
+                        if sidx >= MAX_STACK_PARAM_SLOTS:
+                            continue
+                        pidx = 4 + sidx
+                        has_xmm = any(o.kind == "reg"
+                                      and canon_reg(o.reg).startswith("XMM")
+                                      for o in ops)
+                        w = fp_w.get(m, 0) if has_xmm else 0
+                        if w in (32, 64) and m in ("movss", "movsd", "movapd",
+                                                  "movaps", "movups", "movupd"):
+                            src_mem = any(i > 0 and op2.kind == "mem"
+                                          and op2.mem is mem
+                                          for i, op2 in enumerate(ops))
+                            if src_mem and ops and ops[0].kind == "reg" \
+                                    and canon_reg(ops[0].reg).startswith("XMM") \
+                                    and self._xmm_load_used_as_bits(
+                                        ins.end, canon_reg(ops[0].reg)):
+                                w = 0
+                        cat = "F" if w in (32, 64) else "I"
+                        width = w if cat == "F" else 64
+                        prev = out.get(pidx)
+                        if prev is None or (prev[0] != "F" and cat == "F"):
+                            out[pidx] = (cat, width)
+                if m in ("push", "pop"):
+                    reg = canon_reg(ops[0].reg) if ops and ops[0].kind == "reg" else ""
+                    frame_save = reg in ("RBP", "EBP")
+                    if m == "push" and not frame_save:
+                        rsp_rel -= 8
+                    elif m == "pop" and not frame_save:
+                        rsp_rel += 8
+                    va = ins.end
+                    continue
+                if m == "leave":
+                    rsp_rel = 0
+                    uses_fp = False
+                    va = ins.end
+                    continue
+                if m == "lea" and len(ops) == 2 and ops[0].kind == "reg" \
+                        and ops[1].kind == "mem":
+                    dst = canon_reg(ops[0].reg)
+                    mem = ops[1].mem
+                    if dst in ("RBP", "EBP") and mem is not None \
+                            and (mem.base or "").upper() in ("RSP", "ESP") \
+                            and not mem.index:
+                        fp_off = rsp_rel + mem.disp
+                        uses_fp = True
+                        va = ins.end
+                        continue
+                if m == "mov" and len(ops) == 2 and ops[0].kind == "reg" \
+                        and ops[1].kind == "reg":
+                    dst = canon_reg(ops[0].reg)
+                    src = canon_reg(ops[1].reg)
+                    if dst in ("RBP", "EBP") and src in ("RSP", "ESP"):
+                        fp_off = rsp_rel
+                        uses_fp = True
+                        va = ins.end
+                        continue
+                if m in ("sub", "add") and len(ops) == 2 \
+                        and ops[0].kind == "reg" \
+                        and canon_reg(ops[0].reg) == "RSP" \
+                        and ops[1].kind == "imm":
+                    if m == "sub":
+                        rsp_rel -= ops[1].imm
+                    else:
+                        rsp_rel += ops[1].imm
+                    va = ins.end
+                    continue
+                if m in ("ret", "retf", "iret", "iretq"):
+                    break
+                if m == "jmp":
+                    if ops and ops[0].kind == "imm":
+                        va = ops[0].imm
+                        continue
+                    break
+                if m.startswith("j"):
+                    if ops and ops[0].kind == "imm":
+                        work.append((ops[0].imm, rsp_rel, fp_off, uses_fp))
+                    va = ins.end
+                    continue
+                va = ins.end
+        if cache is not None:
+            cache[addr] = out
+        return out
+
+    def _table_targets(self, addr_expr: Optional[Expr]) -> List[int]:
+        """Executable relocation targets of a global pointer table expression."""
+        if addr_expr is None:
+            return []
+        for g in walk_expr(addr_expr):
+            if not isinstance(g, Global):
+                continue
+            targets: List[int] = []
+            off = g.addr
+            for _ in range(256):
+                tgt = self.image.reloc_addends.get(off)
+                if tgt is None or not self.image.is_executable(tgt):
+                    break
+                targets.append(tgt)
+                off += 8
+            if targets:
+                return targets
+        return []
+
     def _handle_jmp(self, insn: Insn, stmts: List[Stmt]) -> bool:
         """
         A jump that leaves the function is a tail call, not a control-flow edge.
@@ -2268,23 +4776,51 @@ class Lifter:
         name: Optional[str] = None
         indirect = ""
         target_expr: Optional[Expr] = None
+        target_addr: Optional[int] = None
 
         if op.kind == "imm":
             if self.fn.start <= op.imm < self.fn.end:
                 return True
-            name = c_ident(self.image.name_at(op.imm) or "", f"sub_{op.imm:x}")
+            target_addr = op.imm
+            imp_name = self._import_target_name(op.imm)
+            if imp_name is not None:
+                name = imp_name
+            else:
+                name = c_ident(self.image.name_at(op.imm) or "", f"sub_{op.imm:x}")
         elif op.kind == "mem":
             slot = self._mem_absolute(op.mem, insn)
             if slot is None:
                 if op.mem is not None and op.mem.index:
-                    return False
-                target_expr = self._address_of(op.mem, insn)
-                name = "(*?)"
-                indirect = "slot"
+                    et = self._address_of(op.mem, insn)
+                    targets = self._table_targets(et)
+                    if not targets:
+                        return False
+                    target_expr = et
+                    desc = self._describe(target_expr)
+                    name = f"(*({desc}))" if desc != "?" else "(*?)"
+                    indirect = "slot"
+                    args_probe = [self._probe_sysv_target_args(t)
+                                  for t in targets]
+                    first = args_probe[0] if args_probe else None
+                    if first is not None and all(x == first
+                                                 for x in args_probe[1:]):
+                        target_addr = targets[0]
+                    if all(self._probe_target_ret_ld(t) for t in targets):
+                        self.fp_ret_width = X87_WIDTH
+                    elif all(self._probe_target_ret_fp(t) == 64
+                             for t in targets):
+                        self.fp_ret_width = 64
+                    elif all(self._probe_target_ret_fp(t) == 32
+                             for t in targets):
+                        self.fp_ret_width = 32
+                else:
+                    target_expr = self._address_of(op.mem, insn)
+                    name = "(*?)"
+                    indirect = ("value" if isinstance(target_expr, Var)
+                                and target_expr.key.startswith("stk:") else "slot")
             elif slot in self.image.imports:
-                name = c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
-                if name == self.fn.name:
-                    name = f"x_imp_{name}"
+                name = self._import_target_name(slot) or \
+                    c_ident(self.image.imports[slot].name, f"sub_{slot:x}")
             else:
                 g = self._global(slot)
                 name = g.name or f"g_{slot:x}"
@@ -2301,6 +4837,10 @@ class Lifter:
                                          for n in walk_expr(val)):
                 return False
             else:
+                if val is None and self.abi.name == "sysv" \
+                        and op.reg in self._arg_regs \
+                        and op.reg not in self._arg_written:
+                    val = self._read_reg(op.reg, 64)
                 target_expr = val if val is not None else self._reg_var(op.reg)
                 desc = self._describe(target_expr)
                 name = f"(*{desc})" if desc != "?" else "(*?)"
@@ -2309,16 +4849,64 @@ class Lifter:
             return True
 
         args: List[Expr] = []
-        for r in self._arg_regs:
-            v = self.regs.get(r)
-            if v is not None:
-                args.append(self._simplify(v))
-        while args and isinstance(args[-1], Const) and args[-1].value == 0:
-            args.pop()
+        if self.abi.name == "win64":
+            args = self._win_call_args(insn, target_addr)
+            if target_addr is not None and len(args) <= 4:
+                stack_sig = self._probe_target_stack_args(target_addr)
+                if stack_sig:
+                    for i in range(len(args)):
+                        if isinstance(args[i], Const) and args[i].value == 0:
+                            args[i] = self._thunk_param(i, "I", 64)
+                    while len(args) < 4:
+                        args.append(self._thunk_param(len(args), "I", 64))
+                    max_idx = max(stack_sig)
+                    for idx in range(4, max_idx + 1):
+                        cat, width = stack_sig.get(idx, ("I", 64))
+                        args.append(self._thunk_param(idx, cat, width))
+            self._clear_win_stack_out()
+        elif self.abi.name == "sysv":
+            args = self._sysv_call_args(insn, target_addr, op, tail=True)
+            self._push_slots.clear()
+        else:
+            for r in self._arg_regs:
+                v = self.regs.get(r)
+                if v is not None:
+                    args.append(self._simplify(v))
+            while args and isinstance(args[-1], Const) and args[-1].value == 0:
+                args.pop()
 
-        stmts.append(Return(Call(target=name, args=args, width=64, addr=0,
-                                 site=insn.addr, indirect=indirect,
-                                 target_expr=target_expr)))
+        if (self.abi.name == "win64" and not args
+                and isinstance(target_expr, Var) and target_expr.is_param
+                and target_expr.name.startswith("a")):
+            suffix = target_expr.name[1:]
+            if suffix.isdigit():
+                target_slot = int(suffix) - 1
+                if 0 < target_slot <= 16:
+                    for i in range(target_slot):
+                        if i < 4:
+                            args.append(self._param(i))
+                        else:
+                            args.append(self._thunk_param(i, "I", 64))
+        ret_fp = 0
+        ret_ld = False
+        if self.abi.name in ("win64", "sysv") and target_addr is not None \
+                and target_addr not in self.image.plt_imports:
+            probe_addr = self._probe_local_target(target_addr)
+            if probe_addr is not None:
+                if self.x87_enabled:
+                    ret_ld = self._probe_target_ret_ld(probe_addr)
+                if ret_ld:
+                    if not self.fp_ret_width:
+                        self.fp_ret_width = X87_WIDTH
+                else:
+                    ret_fp = self._probe_target_ret_fp(probe_addr)
+                    if ret_fp and not self.fp_ret_width:
+                        self.fp_ret_width = ret_fp
+        stmts.append(Return(Call(
+            target=name, args=args,
+            width=X87_WIDTH if ret_ld else 64, addr=0,
+            site=insn.addr, indirect=indirect,
+            target_expr=target_expr, fp_width=X87_WIDTH if ret_ld else ret_fp)))
         return True
 
     @staticmethod
@@ -2876,8 +5464,12 @@ class Lifter:
                         if sw in (32, 64):
                             xw = sw
                 self._note_write(ops[0].reg, xw)
-                return self._xmm_write(var, ops[0].reg,
-                                       self._read_operand(ops[1], insn))
+                val = self._read_operand(ops[1], insn)
+                pair = self._pair_exprs.pop(id(val), None)
+                stmts = self._xmm_write(var, ops[0].reg, val)
+                if pair is not None:
+                    self._pair_var_src[var.key] = pair
+                return stmts
             if ops[1].kind == "reg" and ops[1].reg.startswith("XMM"):
                 src = self._xmm_var(ops[1].reg)
                 if m == "movq":
@@ -3055,7 +5647,8 @@ class Lifter:
         if m in ("sqrtsd", "sqrtss") and len(ops) == 2:
             w = 32 if m == "sqrtss" else 64
             src = self._fp_operand(ops[1], insn, w)
-            return self._write_fp(ops[0], Call(target="sqrt", args=[src], width=w), w, insn)
+            helper = "br_sqrtf" if w == 32 else "br_sqrt"
+            return self._write_fp(ops[0], Call(target=helper, args=[src], width=w), w, insn)
 
         if m in STRING_MNEMS and not (ops and ops[0].kind == "reg"
                                       and ops[0].reg.startswith("XMM")):
@@ -3296,6 +5889,8 @@ class Lifter:
                 delta += 1
             elif m in X87_POP_MNEMS:
                 delta -= 1
+            elif m == "call" and self._call_returns_x87_at(insn.end):
+                delta += 1
         return delta
 
     def _x87_plan(self, cfg: CFG) -> None:
@@ -3828,6 +6423,10 @@ class Lifter:
             if not isinstance(var, Var) or (var.is_param and var.key.startswith("argf:")):
                 var = self._xmm_var(op.reg)
             self._note_write(op.reg, width)
+            canon = canon_reg(op.reg)
+            if (canon in self.abi.float_args
+                    and width in (32, 64)):
+                self._xmm_arg_active.add(canon)
             pre = self._snapshot_dependents(var, canon_reg(op.reg))
             return pre + [Assign(dst=Load(addr=AddrOf(target=var), width=width, fp=True),
                                  src=self._simplify(value))]
@@ -3835,6 +6434,8 @@ class Lifter:
             target = self._address_of(op.mem, insn, fp_width=width)
             if target is None:
                 return self._asm(insn)
+            self._note_win_stack_store(
+                target, Load(addr=self._fp_addr(target), width=width, fp=True))
             pre = self._snapshot_indirect_store(target, value)
             if self._is_stack_var(target):
                 pre = pre + self._snapshot_stack_slot(target)
@@ -4012,8 +6613,64 @@ class Lifter:
             width = op.width or 64
             return Const(op.imm & ((1 << min(width, 64)) - 1), width)
         if op.kind == "mem":
-            addr = self._address_of(op.mem, insn)
             w = op.width or 64
+            if op.mem is not None and w in (8, 16, 32, 64) \
+                    and not self._frame_array_size \
+                    and op.mem.base in ("RBP", "EBP", "RSP", "ESP") \
+                    and not op.mem.index:
+                if op.mem.base in ("RBP", "EBP"):
+                    if not self.uses_fp:
+                        soff = None
+                    else:
+                        soff = op.mem.disp + self.fp_off
+                else:
+                    soff = ((self.rsp_rel or 0) + op.mem.disp
+                            if self.rsp_rel is not None else None)
+                if soff is not None:
+                    base_var = self.stackvars.get(f"stk:{soff - 8}")
+                    if base_var is not None and base_var.width == X87_WIDTH:
+                        hi = Call(target="br_f80_hi",
+                                  args=[Load(addr=AddrOf(target=base_var),
+                                             width=X87_WIDTH, fp=True)],
+                                  width=64)
+                        if w < 64:
+                            return Cast(arg=hi, width=w, signed=False)
+                        return hi
+            if (w == 128 and self.abi.name == "win64"
+                    and not self._frame_array_size and op.mem is not None
+                    and op.mem.base in ("RBP", "EBP", "RSP", "ESP")
+                    and not op.mem.index):
+                if op.mem.base in ("RBP", "EBP") and not self.uses_fp \
+                        and op.mem.disp > 0 and not self._rbp_mutated:
+                    self.uses_fp = True
+                start = self._stack_arg_start(op.mem)
+                if op.mem.base in ("RBP", "EBP"):
+                    off = op.mem.disp + self.fp_off
+                else:
+                    off = (self.rsp_rel or 0) + op.mem.disp
+                if (start is not None and off >= start
+                        and (off - start) % 8 == 0
+                        and (off - start) // 8 < MAX_STACK_PARAM_SLOTS):
+                    lo_mem = MemRef(base=op.mem.base, index=op.mem.index,
+                                    scale=op.mem.scale, disp=op.mem.disp,
+                                    width=64, rip_relative=op.mem.rip_relative)
+                    hi_mem = MemRef(base=op.mem.base, index=op.mem.index,
+                                    scale=op.mem.scale, disp=op.mem.disp + 8,
+                                    width=64, rip_relative=op.mem.rip_relative)
+                    lo = self._get_stack_var(lo_mem, 64, is_read=True)
+                    hi = self._get_stack_var(hi_mem, 64, is_read=True)
+                    if lo.is_param and hi.is_param:
+                        lo_bits = Load(addr=AddrOf(target=lo), width=64)
+                        hi_bits = Load(addr=AddrOf(target=hi), width=64)
+                        expr = Binary(
+                            "|",
+                            Binary("<<", Cast(arg=hi_bits, width=128,
+                                              signed=False),
+                                   Const(64, 128), 128),
+                            Cast(arg=lo_bits, width=128, signed=False), 128)
+                        self._pair_exprs[id(expr)] = (lo, hi)
+                        return expr
+            addr = self._address_of(op.mem, insn)
             if isinstance(addr, Global):
                 value = self._read_only_scalar(addr.addr, w)
                 if value is not None:
@@ -4130,6 +6787,41 @@ class Lifter:
         value = self._spill(value, pre, op.width or 64)
         return pre + self._store_operand(op, value, insn)
 
+    def _update_push_slot(self, target: Expr, value: Expr, width: int) -> None:
+        """Fold a stack store into an overlapping pending push slot."""
+        if not (isinstance(target, Var) and target.key.startswith("stk:")):
+            return
+        try:
+            off = int(target.key.split(":", 1)[1])
+        except ValueError:
+            return
+        nbytes = max(1, (width or 64) // 8)
+        if nbytes > 8:
+            return
+        for p_off in list(self._push_slots):
+            if p_off <= off and off + nbytes <= p_off + 8:
+                old = self._push_slots[p_off]
+                if nbytes == 8 and off == p_off:
+                    self._push_slots[p_off] = self._simplify(value)
+                    return
+                bits = min(width or 64, 64)
+                mask = (1 << bits) - 1
+                low = Binary("&", Cast(arg=value, width=bits, signed=False),
+                             Const(mask, 64), 64)
+                shift = (off - p_off) * 8
+                if shift:
+                    low = Binary("<<", low, Const(shift, 64), 64)
+                lane_mask = (mask << shift) & ((1 << 64) - 1)
+                clear = ((1 << 64) - 1) & ~lane_mask
+                merged = Binary(
+                    "|",
+                    Binary("&", old, Const(clear, 64), 64),
+                    low,
+                    64,
+                )
+                self._push_slots[p_off] = self._simplify(merged)
+                return
+
     def _store_operand(self, op: Operand, value: Expr, insn: Insn) -> List[Stmt]:
         """The store itself, without the spill preamble."""
         if value is None:
@@ -4141,7 +6833,7 @@ class Lifter:
                 return self._xmm_write(var, op.reg, value)
             if op.reg in self._arg_regs:
                 self._arg_written.add(op.reg)
-            if op.reg in ("RBP", "EBP") and self._frame_array_size:
+            if op.reg in ("RBP", "EBP"):
                 self._rbp_mutated = True
             w = op.width or 64
             self._note_write(op.reg, w)
@@ -4175,9 +6867,47 @@ class Lifter:
                 self.regs["EAX"] = value
             return pre
         if op.kind == "mem":
+            w = op.width or 64
+            if op.mem is not None and w in (8, 16, 32, 64) \
+                    and not self._frame_array_size \
+                    and op.mem.base in ("RBP", "EBP", "RSP", "ESP") \
+                    and not op.mem.index:
+                if op.mem.base in ("RBP", "EBP"):
+                    soff = ((op.mem.disp + self.fp_off)
+                            if self.uses_fp else None)
+                else:
+                    soff = ((self.rsp_rel or 0) + op.mem.disp
+                            if self.rsp_rel is not None else None)
+                if soff is not None:
+                    base_var = self.stackvars.get(f"stk:{soff - 8}")
+                    if base_var is not None and base_var.width == X87_WIDTH:
+                        mem_pre = (self._snapshot_frame_reads()
+                                   if self._frame_array_size
+                                   else self._snapshot_memory_reads())
+                        pre = mem_pre + self._snapshot_stack_slot(base_var)
+                        hi_val = Cast(arg=self._simplify(value), width=64,
+                                      signed=False)
+                        src = Call(target="br_f80_set_hi_ptr",
+                                   args=[AddrOf(target=base_var), hi_val],
+                                   width=X87_WIDTH)
+                        return pre + [Assign(dst=base_var, src=src)]
+                    low_var = self.stackvars.get(f"stk:{soff}")
+                    if low_var is not None and low_var.width == X87_WIDTH \
+                            and w == 64:
+                        mem_pre = (self._snapshot_frame_reads()
+                                   if self._frame_array_size
+                                   else self._snapshot_memory_reads())
+                        pre = mem_pre + self._snapshot_stack_slot(low_var)
+                        lo_val = Cast(arg=self._simplify(value), width=64,
+                                      signed=False)
+                        src = Call(target="br_f80_set_lo_ptr",
+                                   args=[AddrOf(target=low_var), lo_val],
+                                   width=X87_WIDTH)
+                        return pre + [Assign(dst=low_var, src=src)]
             target = self._address_of(op.mem, insn)
             if target is None:
                 return []
+            self._note_win_stack_store(target, target)
             mem_pre = (self._snapshot_frame_reads()
                        if self._frame_array_size
                        else self._snapshot_memory_reads())
@@ -4189,20 +6919,41 @@ class Lifter:
             if self._is_stack_var(target):
                 pre = mem_pre + self._snapshot_stack_slot(target)
                 width = op.width or 64
-                if target.key in self._fp_slot_keys:
+                self._update_push_slot(target, value, width)
+                if (width == 128 and self.abi.name == "win64"
+                        and isinstance(target, Var)
+                        and target.key.startswith("stk:")):
+                    try:
+                        off = int(target.key.split(":", 1)[1])
+                    except ValueError:
+                        off = None
+                    if off is not None:
+                        pair = None
+                        if isinstance(value, Var):
+                            pair = self._pair_var_src.get(value.key)
+                        if pair is not None:
+                            low, high = pair
+                        else:
+                            full = self._simplify(value)
+                            low = Cast(arg=full, width=64, signed=False)
+                            high = Cast(
+                                arg=Binary(">>", full, Const(64, 128), 128),
+                                width=64, signed=False)
+                        self._win_stack_vals[f"stk:{off}"] = (
+                            self._simplify(low), self._cur_addr)
+                        self._win_stack_vals[f"stk:{off + 8}"] = (
+                            self._simplify(high), self._cur_addr)
+                vw = getattr(value, "width", 0) or 0
+                if vw and vw < width and width <= 64:
+                    value = Cast(arg=value, width=width, signed=False)
+                if target.key in self._fp_slot_keys or (
+                        width in (8, 16, 32) and target.width > width):
                     return pre + [Assign(dst=Load(addr=AddrOf(target=target),
                                                  width=width),
                                         src=self._simplify(value))]
-                if width in (8, 16, 32) and target.width > width:
-                    tw = target.width
-                    mask = (1 << width) - 1
-                    low = Cast(arg=self._simplify(value), width=width, signed=False)
-                    low = Cast(arg=low, width=tw, signed=False)
-                    kept = Binary("&", target,
-                                  Const(((1 << tw) - 1) & ~mask, tw), tw)
-                    merged = Binary("|", kept, low, tw)
-                    return pre + [Assign(dst=target, src=self._simplify(merged))]
-                return pre + [Assign(dst=target, src=self._simplify(value))]
+                store = Assign(dst=target, src=self._simplify(value))
+                store.width = width
+                return pre + [store]
             pre = mem_pre + self._snapshot_indirect_store(target, value)
             return pre + [Assign(dst=Load(addr=target, width=op.width), src=self._simplify(value))]
         return []
@@ -4216,7 +6967,7 @@ class Lifter:
         first byte of, and were modelled as if they were that first byte.
         """
         canon = canon_reg(reg)
-        if canon == "RBP" and self._frame_array_size:
+        if canon == "RBP":
             self._rbp_mutated = True
         var = self._reg_var(canon)
         var.width = 64
@@ -4616,6 +7367,8 @@ class Lifter:
 
     def _first_xmm_is_read(self, reg: str) -> bool:
         """Does the earliest instruction touching reg read it rather than write it?"""
+        if reg in self._incoming_arg_info():
+            return True
         return self._first_xmm_read_pos(reg) is not None
 
     def _xmm_arg_index(self, name: str) -> Optional[int]:
@@ -4637,6 +7390,27 @@ class Lifter:
             width = 32
         var = Var(key=f"argf:{idx}", name=f"a{idx + 1}", width=width, is_param=True)
         self.float_params[idx] = width
+        return var
+
+    def _thunk_param(self, idx: int, cat: str, width: int) -> Var:
+        """Create or reuse a parameter forwarded to a tail-call target."""
+        if idx >= 4:
+            key = f"argstk:{idx}"
+        else:
+            key = f"arg:{idx}"
+        existing = self.regvars.get(key)
+        if existing is not None:
+            return existing
+        if idx >= 4 and cat == "F" and width in (32, 64):
+            var = Var(key=key, name=f"a{idx + 1}", width=width, is_param=True)
+            self._stack_param_fp[idx] = width
+            self._stack_param_widths[idx] = width
+        else:
+            var = Var(key=key, name=f"a{idx + 1}", width=64, is_param=True)
+            if idx >= 4:
+                self._stack_param_widths[idx] = 64
+        self.params_used.add(idx)
+        self.regvars[key] = var
         return var
 
     def _note_write(self, reg: str, width: int) -> None:
@@ -4700,8 +7474,35 @@ class Lifter:
             return None
         base = mem.base
         if base in ("RBP", "EBP") and not self.uses_fp and mem.disp > 0 \
-                and not self._frame_array_size:
+                and not self._frame_array_size and not self._rbp_mutated:
             self.uses_fp = True
+
+        if base and base not in ("RSP", "ESP", "RBP", "EBP") \
+                and not mem.index and self._stack_alias:
+            alias_off = self._stack_alias.get(canon_reg(base))
+            if alias_off is not None:
+                off = alias_off + mem.disp
+                fake = MemRef(base="RSP", disp=off - (self.rsp_rel or 0),
+                              width=mem.width)
+                m = (insn.mnem or "").lower()
+                is_read: Optional[bool] = None
+                for i, op in enumerate(insn.ops):
+                    if op.kind == "mem" and op.mem is mem:
+                        if m == "lea":
+                            is_read = None
+                        elif m in X87_MEM_WRITE:
+                            is_read = False
+                        elif m in X87_MEM_READ:
+                            is_read = True
+                        elif i == 0 and m not in CMP_MNEMS and m not in (
+                                "test", "push", "call", "jmp"):
+                            is_read = False
+                        else:
+                            is_read = True
+                        break
+                return self._get_stack_var(fake, mem.width,
+                                           is_read=is_read,
+                                           fp_width=fp_width)
 
         if base in ("RSP", "ESP") or (base in ("RBP", "EBP") and self.uses_fp
                                       and not self._rbp_mutated):
@@ -4717,11 +7518,24 @@ class Lifter:
                         is_read = False
                     elif m in X87_MEM_READ:
                         is_read = True
-                    elif i == 0 and m not in CMP_MNEMS and m not in ("test", "push"):
+                    elif i == 0 and m not in CMP_MNEMS and m not in (
+                            "test", "push", "call", "jmp"):
                         is_read = False
                     else:
                         is_read = True
                     break
+            if fp_width in (32, 64) and is_read:
+                m = (insn.mnem or "").lower()
+                if m in ("movss", "movsd", "movapd", "movaps",
+                         "movups", "movupd"):
+                    ops = insn.ops
+                    src_mem = any(i > 0 and op.kind == "mem" and op.mem is mem
+                                  for i, op in enumerate(ops))
+                    if src_mem and ops and ops[0].kind == "reg" \
+                            and canon_reg(ops[0].reg).startswith("XMM"):
+                        if self._xmm_load_used_as_bits(
+                                insn.end, canon_reg(ops[0].reg)):
+                            fp_width = None
             return self._get_stack_var(mem, mem.width, is_read=is_read,
                                        fp_width=fp_width)
 
@@ -4781,8 +7595,11 @@ class Lifter:
         if var is None:
             var = Var(key=key, name=f"v_{abs(off):x}", width=width_bits or 64)
             self.stackvars[key] = var
-        if (fp_width is not None and fp_width > 64) or (width_bits or 0) > 64:
-            var.width = max(var.width, 80)
+        if fp_width is not None and fp_width > 64:
+            var.width = max(var.width, min(fp_width, 128))
+            self._fp_slot_keys.add(key)
+        elif (width_bits or 0) > 64:
+            var.width = max(var.width, min(width_bits, 128))
             self._fp_slot_keys.add(key)
         elif width_bits in (8, 16, 32, 64):
             var.width = max(var.width, width_bits)
@@ -4803,6 +7620,8 @@ class Lifter:
                 self._mark_stack_param(var, 4 + slot, width_bits, fp)
             else:
                 self._stack_arg_offsets.add(off)
+                self._stack_arg_slots[off] = slot
+                self._stack_arg_rel[off] = off - start
                 var.is_param = True
         return var
 
@@ -4810,17 +7629,17 @@ class Lifter:
         """Offset of the first incoming stack slot for this memory base.
 
         An rbp frame uses the fixed after-frame offset. An rsp-only leaf uses
-        the entry-relative rsp_rel and is accepted only in the first 16
-        instructions, where incoming arguments are actually read; a block
-        reached across a control-flow edge has no trustworthy rsp delta and is
-        rejected rather than guessed.
+        the entry-relative rsp_rel; a block reached across a control-flow edge
+        has no trustworthy rsp delta and is rejected rather than guessed. The
+        instruction position is not a limit: optimized leaves often compute
+        before touching their incoming stack slots.
         """
         if mem.base in ("RBP", "EBP"):
             if not self.uses_fp:
                 return None
             return self.abi.stack_arg_start_rbp
         if mem.base in ("RSP", "ESP"):
-            if self.uses_fp or not self._rsp_valid or self._insn_pos > 16:
+            if self.uses_fp or not self._rsp_valid or self.rsp_rel is None:
                 return None
             return self.abi.stack_arg_start_rsp
         return None
@@ -4838,6 +7657,34 @@ class Lifter:
             self._stack_param_fp[slot] = fp_width
             var.width = fp_width
 
+    def _sysv_incoming_stack_param(self, off: int, cat: str,
+                                   width: int) -> Var:
+        """Create or reuse a forwarded incoming SysV stack parameter."""
+        key = f"stk:{off}"
+        var = self.stackvars.get(key)
+        if var is None:
+            var = Var(key=key, name=f"v_{abs(off):x}", width=64)
+            self.stackvars[key] = var
+        self._stack_access[off] = True
+        if cat == "L":
+            self._stack_fp.pop(off, None)
+            var.width = X87_WIDTH
+            self._fp_slot_keys.add(key)
+        elif cat == "F" and width in (32, 64):
+            self._stack_fp[off] = width
+            var.width = width
+        else:
+            self._stack_fp.pop(off, None)
+            var.width = max(var.width or 64, 64)
+        start = self.abi.stack_arg_start_rsp
+        slot = ((off - start) // self.abi.stack_slot_size
+                if off >= start else 0)
+        self._stack_arg_offsets.add(off)
+        self._stack_arg_slots[off] = slot
+        self._stack_arg_rel.setdefault(off, max(0, off - start))
+        var.is_param = True
+        return var
+
     def _finalize_stack_args(self) -> None:
         """Assign SysV stack slots after all register arguments are known.
 
@@ -4846,17 +7693,87 @@ class Lifter:
         lift. SysV has no shadow space and its stack arguments continue after
         the registers actually used, which can only be counted at the end.
         """
-        if not self._stack_arg_offsets:
+        if not self._stack_arg_offsets or self.abi.name != "sysv":
             return
-        base = max(self.params_used) + 1 if self.params_used else 0
-        for k, off in enumerate(sorted(self._stack_arg_offsets)):
+        ld_starts: Set[int] = set()
+        for off in self._stack_arg_offsets:
+            var = self.stackvars.get(f"stk:{off}")
+            if var is not None and var.width == X87_WIDTH:
+                ld_starts.add(off)
+        for off in self._ld_stack_starts:
+            if off not in self._stack_arg_offsets:
+                continue
             var = self.stackvars.get(f"stk:{off}")
             if var is None:
                 continue
-            self._mark_stack_param(var, base + k, var.width,
-                                   self._stack_fp.get(off))
+            var.width = X87_WIDTH
+            self._fp_slot_keys.add(var.key)
+            ld_starts.add(off)
+        covered: Set[int] = set()
+        for start in sorted(ld_starts):
+            start_var = self.stackvars.get(f"stk:{start}")
+            if start_var is None:
+                continue
+            for off in sorted(self._stack_arg_offsets):
+                if not (start < off < start + 16):
+                    continue
+                covered.add(off)
+                var = self.stackvars.get(f"stk:{off}")
+                if var is not None and var.is_param:
+                    var.is_param = False
+                    var.width = 64
+                    var.name = f"v_{abs(off):x}"
+                    self._stack_alias_inits.append(Assign(
+                        dst=var,
+                        src=Call(target="br_f80_hi", args=[start_var],
+                                 width=64)))
+        effective = {off for off in self._stack_arg_offsets
+                     if off not in covered}
+        float_slots = {s for s in self.float_params if s >= 0}
+        existing_max = max([-1] + list(self.params_used) + list(float_slots))
+        int_count = sum(1 for s in range(existing_max + 1)
+                        if s not in float_slots)
+        float_count = sum(1 for s in range(existing_max + 1)
+                          if s in float_slots)
+        next_slot = existing_max + 1
+        def is_long_double_stack(off: int) -> bool:
+            var = self.stackvars.get(f"stk:{off}")
+            return var is not None and var.width == X87_WIDTH
+        has_int_stack = any(off not in self._stack_fp
+                            and not is_long_double_stack(off)
+                            for off in effective)
+        has_fp_stack = any(off in self._stack_fp
+                           for off in effective)
+        if has_int_stack:
+            for _ in range(max(0, len(self.abi.int_args) - int_count)):
+                self.params_used.add(next_slot)
+                next_slot += 1
+        if has_fp_stack:
+            for _ in range(max(0, len(self.abi.float_args) - float_count)):
+                self.params_used.add(next_slot)
+                self.float_params[next_slot] = 64
+                next_slot += 1
+        base = next_slot
+        cursor_off = 0
+        slot = base
+        ordered = sorted(effective,
+                         key=lambda off: self._stack_arg_rel.get(off, off))
+        for off in ordered:
+            var = self.stackvars.get(f"stk:{off}")
+            if var is None:
+                continue
+            rel = self._stack_arg_rel.get(off, off)
+            while cursor_off + 8 <= rel:
+                self.params_used.add(slot)
+                self._stack_param_widths.setdefault(slot, 64)
+                slot += 1
+                cursor_off += 8
+            width = var.width or 64
+            self._mark_stack_param(var, slot, width, self._stack_fp.get(off))
+            slot += 1
+            cursor_off = max(cursor_off, rel) + (16 if width > 64 else 8)
         self._stack_note = ("note: stack argument numbering is heuristic; "
-                            "some register args may be unused")
+                            "missing register arguments are padded with zero")
 
     def _global(self, addr: int) -> Global:
         """Global expression for an address, created on first use."""
@@ -4900,7 +7817,8 @@ class Lifter:
         if isinstance(e, Load):
             return bool(e.fp)
         if isinstance(e, Call):
-            return e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits")
+            return e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits",
+                                "br_f80_set_lo_ptr", "br_f80_set_hi_ptr")
         if isinstance(e, Binary):
             return Lifter._expr_is_fp(e.left) or Lifter._expr_is_fp(e.right)
         if isinstance(e, Unary):
@@ -4981,6 +7899,8 @@ class Lifter:
             if e.op in ops:
                 val = ops[e.op]()
                 return Const(val & ((1 << min(e.width, 64)) - 1), e.width)
+        except MemoryError:
+            raise
         except Exception:
             pass
         return e
@@ -5025,16 +7945,22 @@ class Lifter:
                                     note(inner.src)
                                 elif isinstance(inner, CallStmt):
                                     note(inner.call)
+            call_sites = {
+                s.call.site
+                for lb in lifted.values()
+                for s in lb.stmts
+                if isinstance(s, CallStmt) and s.call is not None
+            }
             for lb in lifted.values():
                 kept: List[Stmt] = []
                 for s in lb.stmts:
                     if (isinstance(s, Assign) and isinstance(s.dst, Var)
                             and s.dst.key.startswith("t:")
-                            and s.dst.key not in used
-                            and not any(isinstance(n, Call)
-                                        for n in walk_expr(s.src))):
-                        changed = True
-                        continue
+                            and s.dst.key not in used):
+                        calls = [n for n in walk_expr(s.src) if isinstance(n, Call)]
+                        if not calls or all(c.site in call_sites for c in calls):
+                            changed = True
+                            continue
                     kept.append(s)
                 lb.stmts = kept
 
@@ -5048,7 +7974,10 @@ class Lifter:
                 if s.dst == s.src:
                     continue
                 if out and isinstance(out[-1], Assign) and out[-1].dst == s.dst:
-                    if not self._reads(out[-1].src, s.dst) and not self._reads(s.src, s.dst):
+                    if (not self._reads(out[-1].src, s.dst)
+                            and not self._reads(s.src, s.dst)
+                            and not self._has_call(out[-1].src)
+                            and not self._has_call(s.src)):
                         out[-1] = s
                         continue
             out.append(s)
@@ -5057,6 +7986,11 @@ class Lifter:
     def _reads(self, e: Optional[Expr], target: Expr) -> bool:
         """True when the expression contains this exact sub-expression."""
         return any(node == target for node in walk_expr(e))
+
+    @staticmethod
+    def _has_call(e: Optional[Expr]) -> bool:
+        """True when the expression contains a call with side effects."""
+        return any(isinstance(node, Call) for node in walk_expr(e))
 
     MAX_EXPR_NODES = 96
 

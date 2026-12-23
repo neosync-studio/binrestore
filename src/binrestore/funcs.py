@@ -240,7 +240,8 @@ class FunctionFinder:
                 self._tick()
                 if len(self.functions) >= max_funcs:
                     break
-                if target in self.functions or not self.image.is_executable(target):
+                if target in self.functions or not self.image.is_executable(target) \
+                        or self.image.is_plt(target):
                     continue
                 self._descend(target, "", "func", guess=True)
 
@@ -290,10 +291,10 @@ class FunctionFinder:
         seeds: Dict[int, Tuple[int, str, str]] = {}
 
         for addr, name in self.image.symbols.items():
-            if self.image.is_executable(addr):
+            if self.image.is_executable(addr) and not self.image.is_plt(addr):
                 seeds[addr] = (addr, name, "func")
         for addr, name in self.image.exports.items():
-            if self.image.is_executable(addr):
+            if self.image.is_executable(addr) and not self.image.is_plt(addr):
                 seeds[addr] = (addr, name, "func")
 
         entry = self.image.entry
@@ -311,7 +312,8 @@ class FunctionFinder:
     def _descend(self, start: int, name: str, kind: str, guess: bool = False,
                  source: str = "ref") -> Optional[Function]:
         """Walk from one seed, following calls and fall-through, recording one function."""
-        if start in self.functions or not self.image.is_executable(start):
+        if start in self.functions or not self.image.is_executable(start) \
+                or self.image.is_plt(start):
             return None
         owner = self._span_covering(start)
         if owner is not None:
@@ -368,7 +370,8 @@ class FunctionFinder:
                     if target is not None:
                         fn.calls.append((insn.addr, target))
                         self.refs.add(target)
-                        if self.image.is_executable(target) and target not in self.claimed:
+                        if self.image.is_executable(target) and target not in self.claimed \
+                                and not self.image.is_plt(target):
                             self._call_targets.add(target)
                     addr = insn.end
                     if len(fn.insns) > MAX_INSNS:
@@ -400,6 +403,7 @@ class FunctionFinder:
                             self.overlaps.append((target, start, start))
                         elif abs(target - insn.addr) < 0x10000 \
                                 and self.image.is_executable(target) \
+                                and not self.image.is_plt(target) \
                                 and target not in self.claimed:
                             worklist.append(target)
                     else:
@@ -427,9 +431,16 @@ class FunctionFinder:
         symbol_name = self.image.name_at(start) or ""
         if not fn.name:
             fn.name = c_ident(symbol_name, f"sub_{start:x}")
-        if fn.insns and fn.insns[-1].mnem == "jmp" and all(
-                i.mnem in ("endbr64", "nop") for i in fn.insns[:-1]):
-            fn.kind = "thunk"
+        if fn.insns and fn.insns[-1].mnem == "jmp" \
+                and all(i.mnem in ("endbr64", "nop") for i in fn.insns[:-1]):
+            last = fn.insns[-1]
+            tail_op = last.ops[0] if last.ops else None
+            indirect_tail = tail_op is not None and (
+                tail_op.kind == "reg"
+                or (tail_op.kind == "mem" and tail_op.mem is not None
+                    and not getattr(tail_op.mem, "rip_relative", False)))
+            if not indirect_tail and start not in self.image.exports:
+                fn.kind = "thunk"
             last = fn.insns[-1]
             target = self.dis.branch_target(last)
             if target is None and last.ops and last.ops[0].kind == "mem":

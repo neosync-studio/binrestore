@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from binrestore import cli
+from binrestore.disasm import Disassembler
 
 EXPECTED = ("error: MemoryError: out of memory during decompilation. "
             "Try reducing --max-funcs or processing smaller files.")
@@ -82,6 +83,29 @@ def main() -> int:
 
     code, err = capture(raise_memory_after_work)
     checks.append(("late memory error caught", code == 1 and EXPECTED in err))
+
+    class _BoomOperands:
+        """Fake capstone instruction whose operand walk runs out of memory."""
+
+        address = 0
+        size = 1
+        mnemonic = "nop"
+        op_str = ""
+        id = 0
+
+        @property
+        def operands(self):
+            raise MemoryError
+
+    try:
+        Disassembler.__new__(Disassembler)._convert(_BoomOperands())
+    except MemoryError:
+        propagated = True
+    except Exception:
+        propagated = False
+    else:
+        propagated = False
+    checks.append(("MemoryError from disasm._convert propagates", propagated))
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")

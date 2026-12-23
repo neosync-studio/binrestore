@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -95,6 +96,10 @@ def main() -> int:
     with wd:
         checks.append(("context manager publishes the active guard",
                        active() is wd))
+        if os.name != "nt":
+            live = {t.name for t in threading.enumerate()}
+            checks.append(("POSIX watchdog arms SIGALRM without a thread",
+                           "br-stall-watch" not in live))
         wd.beat("lift", "demo")
         deadline = time.monotonic() + 2.0
         while not events and time.monotonic() < deadline:

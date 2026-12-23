@@ -40,6 +40,11 @@ LIBRARY_NAMES = frozenset({
     "br_cpuid", "br_xgetbv", "br_fastfail",
 })
 
+FP_MINMAX_WIDTH = {
+    "__v_minsd": 64, "__v_maxsd": 64,
+    "__v_minss": 32, "__v_maxss": 32,
+}
+
 
 LIB_COLLISIONS = frozenset({
     "isalnum", "isalpha", "isblank", "iscntrl", "isdigit", "isgraph", "islower",
@@ -218,6 +223,8 @@ class Emitter:
         self.params_count = 0
         self.float_param_names: Dict[str, int] = {}
         self.var_fp: Dict[str, int] = {}
+        self.fp_funcs: Dict[str, int] = {}
+        self.func_args: Dict[str, List[str]] = {}
 
     def var_name(self, v: Var) -> str:
         """Identifier for a Var, registering it so it gets declared."""
@@ -244,7 +251,7 @@ class Emitter:
 
     def _frame_ref(self, idx: int, t: str) -> str:
         if idx:
-            return f"*({t}*)((uint8_t*){self.frame_name} + 0x{idx:x})"
+            return f"*({t}*){self._frame_ptr(idx)}"
         return f"*({t}*)((uint8_t*){self.frame_name})"
 
     def _frame_ptr(self, idx: int) -> str:
@@ -329,7 +336,12 @@ class Emitter:
                     or e.key in self.var_fp
                     or (self.var_width.get(e.key, e.width) == 80))
         if isinstance(e, Call):
-            return e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits")
+            if getattr(e, "fp_width", 0) in (32, 64, 80):
+                return True
+            return (e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits",
+                                 "br_f80_set_lo_ptr", "br_f80_set_hi_ptr")
+                    or (e.target in FP_MINMAX_WIDTH
+                        and getattr(e, "width", None) in (32, 64)))
         if isinstance(e, Binary):
             if e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
                 return False
@@ -338,6 +350,8 @@ class Emitter:
             return self._is_fp(e.left) or self._is_fp(e.right)
         if isinstance(e, Select):
             return self._is_fp(e.a) or self._is_fp(e.b)
+        if isinstance(e, Unary):
+            return self._is_fp(e.arg)
         return False
 
     def _fp_width(self, e: Expr) -> int:
@@ -356,17 +370,24 @@ class Emitter:
                 return self.var_width.get(e.key, e.width)
             return 0
         if isinstance(e, Call):
-            if e.target == "br_f80_bits":
+            if getattr(e, "fp_width", 0) in (32, 64, 80):
+                return e.fp_width
+            if e.target in ("br_f80_bits", "br_f80_set_lo_ptr",
+                            "br_f80_set_hi_ptr"):
                 return 80
             if e.target == "br_f64_bits":
                 return 64
             if e.target == "br_f32_bits":
                 return 32
+            if e.target in FP_MINMAX_WIDTH:
+                return FP_MINMAX_WIDTH[e.target]
             return 0
         if isinstance(e, Binary):
             return max(self._fp_width(e.left), self._fp_width(e.right))
         if isinstance(e, Select):
             return max(self._fp_width(e.a), self._fp_width(e.b))
+        if isinstance(e, Unary):
+            return self._fp_width(e.arg)
         return 0
 
     def _bit_operand(self, e: Expr, text: str) -> str:
@@ -399,8 +420,7 @@ class Emitter:
         if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
             fidx = self._frame_index(inner.target)
             if fidx is not None:
-                off = f" + 0x{fidx:x}" if fidx else ""
-                return f"(uint64_t)br_addr((uint8_t*){self.frame_name}{off})"
+                return f"(uint64_t)br_addr{self._frame_ptr(fidx)}"
             return f"(uint64_t)br_addr(&{self.var_name(inner.target)})"
         return self.expr(e)
 
@@ -419,6 +439,8 @@ class Emitter:
             return (self.used_vars.get(e.key) or e).width
         if isinstance(e, Load):
             return e.width
+        if isinstance(e, Call):
+            return e.width or 64
         if isinstance(e, Global):
             return 64
         if isinstance(e, Unary):
@@ -469,6 +491,9 @@ class Emitter:
             return not e.fp
         if isinstance(e, Unary):
             return e.op == "~" or (e.op == "-" and Emitter._is_unsigned(e.arg))
+        if isinstance(e, Select):
+            return (Emitter._is_unsigned(e.a)
+                    and Emitter._is_unsigned(e.b))
         return False
 
     @staticmethod
@@ -486,19 +511,22 @@ class Emitter:
         kind = getattr(e, "indirect", "")
         if not kind:
             return e.target
+        fpw = getattr(e, "fp_width", 0)
+        fn_t = ("br_fn_ld" if fpw == 80 else "br_fn_f64" if fpw == 64
+                else "br_fn_f32" if fpw == 32 else "br_fn")
         if kind == "global":
             te = getattr(e, "target_expr", None)
             if isinstance(te, Global):
                 obj, off = self._global_parts(te)
                 if off:
-                    return f"(*(br_fn*)((uintptr_t)&{obj} + 0x{off:x}))"
-                return f"(*(br_fn*)&{obj})"
-            return f"(*(br_fn*)&{c_name(e.target)})"
+                    return f"(*(%s*)((uintptr_t)&{obj} + 0x{off:x}))" % fn_t
+                return f"(*(%s*)&{obj})" % fn_t
+            return f"(*(%s*)&{c_name(e.target)})" % fn_t
         te = getattr(e, "target_expr", None)
         inner = self.expr(te, 1) if te is not None else self._indirect_inner(e.target)
         if kind == "slot":
-            return f"(*(br_fn*)(uintptr_t)({inner}))"
-        return f"((br_fn)(uintptr_t)({inner}))"
+            return f"(*(%s*)(uintptr_t)({inner}))" % fn_t
+        return f"((%s)(uintptr_t)({inner}))" % fn_t
 
     def expr(self, e: Optional[Expr], parent_prec: int = 0) -> str:
         """Render an expression, parenthesising by its parent's precedence."""
@@ -573,8 +601,7 @@ class Emitter:
             if isinstance(t, Var):
                 fidx = self._frame_index(t)
                 if fidx is not None:
-                    off = f" + 0x{fidx:x}" if fidx else ""
-                    return f"(uint64_t)(uintptr_t)((uint8_t*){self.frame_name}{off})"
+                    return f"(uint64_t)(uintptr_t){self._frame_ptr(fidx)}"
                 return f"(uint64_t)(uintptr_t)&{self.var_name(t)}"
             return f"(uint64_t)(uintptr_t)({self.expr(t, 1)})"
 
@@ -646,6 +673,11 @@ class Emitter:
                 right_prec = prec + 1
             left = self.expr(e.left, left_prec)
             right = self.expr(e.right, right_prec)
+            if e.op == "||":
+                if isinstance(e.left, Binary) and e.left.op == "&&":
+                    left = f"({left})"
+                if isinstance(e.right, Binary) and e.right.op == "&&":
+                    right = f"({right})"
             if e.op in ("<", ">", "<=", ">=", "==", "!="):
                 lc = e.left if isinstance(e.left, Cast) else None
                 rc = e.right if isinstance(e.right, Cast) else None
@@ -724,11 +756,52 @@ class Emitter:
                 target = c_name(e.target)
             else:
                 target = self._call_target(e)
+            if not getattr(e, "indirect", "") and e.target in FP_MINMAX_WIDTH \
+                    and getattr(e, "width", None) in (32, 64):
+                w = FP_MINMAX_WIDTH[e.target]
+                conv = "br_f32_to_bits" if w == 32 else "br_f64_to_bits"
+                back = "br_f32_bits" if w == 32 else "br_f64_bits"
+                ctype = "uint32_t" if w == 32 else "uint64_t"
+                args = []
+                for a in e.args:
+                    text = self.expr(a, 1)
+                    if self._is_fp(a):
+                        text = f"{conv}({text})"
+                    args.append(text)
+                call = f"{target}({', '.join(args)})"
+                return f"{back}(({ctype}){call})"
+            if target in ("br_f80_set_hi_ptr", "br_f80_set_lo_ptr") \
+                    and len(e.args) == 2 \
+                    and isinstance(e.args[0], AddrOf) \
+                    and isinstance(e.args[0].target, Var):
+                return "%s(&%s, %s)" % (
+                    target, self.expr(e.args[0].target, 1),
+                    self.expr(e.args[1], 1))
             args = [self.expr(a, 1) for a in e.args]
             if not getattr(e, "indirect", "") and target == c_name(self.lf.fn.name):
                 while len(args) < self.params_count:
                     args.append("0")
                 del args[self.params_count:]
+            # An empty parameter list in C promotes float arguments to double.
+            # Give calls that pass a 32-bit float an explicit prototype cast so
+            # the callee receives the value in the ABI slot it expects.
+            if getattr(e, "indirect", "") and any(
+                    self._is_fp(a) and self._fp_width(a) == 32 for a in e.args):
+                ptypes = []
+                for a in e.args:
+                    if self._is_fp(a):
+                        ptypes.append("float" if self._fp_width(a) == 32 else "double")
+                    else:
+                        ptypes.append("uint64_t")
+                fpw = getattr(e, "fp_width", 0)
+                if fpw == 32:
+                    rtype = "float"
+                elif fpw == 64:
+                    rtype = "double"
+                else:
+                    rtype = "uint64_t"
+                call = f"(({rtype} (*)({', '.join(ptypes)})){target})({', '.join(args)})"
+                return call
             return f"{target}({', '.join(args)})"
 
         return f"/* unsupported expr: {type(e).__name__} */"
@@ -804,9 +877,19 @@ class Emitter:
             if isinstance(s.dst, Var):
                 fidx = self._frame_index(s.dst)
                 if fidx is not None:
-                    width = self.var_width.get(s.dst.key) or s.dst.width or 64
+                    width = (getattr(s, "width", None)
+                             or self.var_width.get(s.dst.key)
+                             or s.dst.width or 64)
                     lines.append(f"{pad}{self._frame_store(self._frame_ptr(fidx), src, width)}")
                     return lines
+                sw = getattr(s, "width", None)
+                if sw and s.dst.key.startswith("stk:"):
+                    declared = self.var_width.get(s.dst.key, s.dst.width or 64)
+                    if sw < declared:
+                        name = self.var_name(s.dst)
+                        t = type_of(sw)
+                        lines.append(f"{pad}*({t}*)&{name} = ({t})({src});")
+                        return lines
             if isinstance(s.dst, Load) and (self._expr_uses_frame(s.dst.addr)
                                             or self.frame_mode):
                 addr = s.dst.addr
@@ -994,6 +1077,20 @@ class Emitter:
                 elif isinstance(node, Call):
                     if not getattr(node, "indirect", "") and not is_library(node.target):
                         self.used_funcs.add(node.target)
+                        if getattr(node, "fp_width", 0) in (32, 64, 80):
+                            self.fp_funcs[node.target] = node.fp_width
+                        if any(self._is_fp(a) and self._fp_width(a) == 32
+                               for a in node.args):
+                            types = []
+                            for a in node.args:
+                                if self._is_fp(a):
+                                    types.append("float" if self._fp_width(a) == 32
+                                                 else "double")
+                                else:
+                                    types.append("uint64_t")
+                            prev = self.func_args.get(node.target)
+                            if prev is None or len(types) > len(prev):
+                                self.func_args[node.target] = types
 
     def _note_fp_vars(self, stmts: List[Stmt]) -> None:
         """Declare plain local temporaries that hold floating-point values.
@@ -1112,9 +1209,14 @@ class Emitter:
                 ret = self.ret_type
             elif n in HELPER_RET128:
                 ret = "unsigned __int128"
+            elif n in self.fp_funcs:
+                ret = type_of(self.fp_funcs[n], fp=True)
             else:
                 ret = "uint64_t"
-            out.append(f"extern {ret} {c_name(n)}();")
+            if n in self.func_args:
+                out.append(f"extern {ret} {c_name(n)}({', '.join(self.func_args[n])});")
+            else:
+                out.append(f"extern {ret} {c_name(n)}();")
         for g in globs:
             out.append(f"extern unsigned char {c_name(self.global_name(g))}[];")
         return out
@@ -1153,7 +1255,9 @@ class Emitter:
             lines.append("")
         lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params, param_widths, param_fp)} {{")
         decls = self.declare_locals(body, volatile=_calls_setjmp(stmt_lines))
-        if self.frame_mode:
+        if self.frame_mode and any(
+                re.search(r"\b" + re.escape(self.frame_name) + r"\b", line)
+                for line in stmt_lines):
             words = max(1, (int(getattr(self.lf, "frame_size", 0)) + 7) // 8)
             decls.append(f"    uint64_t {self.frame_name}[{words}] = {{0}};")
         if decls:
@@ -1187,7 +1291,7 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
                 has_ret = True
     ret_width = lf.ret_expr.width if lf.ret_expr is not None else 32
     ret_fp = bool(lf.ret_fp)
-    if lf.ret_fp and lf.ret_fp > ret_width:
+    if lf.ret_fp:
         ret_width = lf.ret_fp
     if lf.ret_expr is not None and isinstance(lf.ret_expr, Load) and lf.ret_expr.fp:
         ret_fp = True

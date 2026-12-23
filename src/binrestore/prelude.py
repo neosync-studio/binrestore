@@ -163,6 +163,9 @@ static inline br_u128 br_srem128(br_u128 a, br_u128 b)
  * is an address the decompiler could only describe, never a typed pointer.
  * () leaves the parameter list unspecified, so any argument count compiles. */
 typedef uint64_t (*br_fn)();
+typedef double (*br_fn_f64)();
+typedef float (*br_fn_f32)();
+typedef long double (*br_fn_ld)();
 
 /* A recovered function can return a pointer into its own frame
  * (lea rax, [rsp+0x10]). The value is faithful, but printing &v1 in a
@@ -298,6 +301,19 @@ static inline uint64_t br_f64_to_bits(double v)
     return x.qw[0];
 }
 
+/* sqrtsd and sqrtss.  A call to plain sqrt() would need <math.h> and a
+ * live libm import; these wrappers keep the emitted C self-contained and give
+ * the call the double/float return type its destination view expects. */
+static inline double br_sqrt(double v)
+{
+    return __builtin_sqrt(v);
+}
+
+static inline float br_sqrtf(float v)
+{
+    return __builtin_sqrtf(v);
+}
+
 static inline long double br_f80_bits(uint64_t lo, uint16_t hi)
 {
     union {
@@ -323,6 +339,41 @@ static inline br_u128 br_f80_to_bits(long double v)
     x.ld = v;
     for (i = 0; i < 10; ++i) r |= (br_u128)x.b[i] << (i * 8);
     return r;
+}
+
+static inline uint64_t br_f80_hi(long double v)
+{
+    return (uint64_t)(br_f80_to_bits(v) >> 64);
+}
+
+static inline long double br_f80_set_lo_ptr(void *p, uint64_t lo)
+{
+    union {
+        long double ld;
+        uint8_t b[16];
+    } v;
+    const uint8_t *s = (const uint8_t *)p;
+    int i;
+    for (i = 0; i < 8; ++i) v.b[i] = (uint8_t)(lo >> (i * 8));
+    v.b[8] = s[8];
+    v.b[9] = s[9];
+    for (i = 10; i < 16; ++i) v.b[i] = 0;
+    return v.ld;
+}
+
+static inline long double br_f80_set_hi_ptr(void *p, uint64_t hi)
+{
+    union {
+        long double ld;
+        uint8_t b[16];
+    } v;
+    const uint8_t *s = (const uint8_t *)p;
+    int i;
+    for (i = 0; i < 8; ++i) v.b[i] = s[i];
+    v.b[8] = (uint8_t)hi;
+    v.b[9] = (uint8_t)(hi >> 8);
+    for (i = 10; i < 16; ++i) v.b[i] = 0;
+    return v.ld;
 }
 
 /* ------------------------------------------------------------------ *

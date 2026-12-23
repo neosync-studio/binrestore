@@ -25,11 +25,12 @@ from .ir import (
     AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, For, Global, If,
     Load, Return, Select, Stmt, Switch, Unary, While, walk_expr,
 )
-from .lift import Lifter, LiftedFunction, UnmodeledInstruction
+from .lift import Lifter, LiftedFunction, UnmodeledInstruction, UnsupportedStack
 from .loader import Image, load
 from .naming import c_ident, rename_locals
 from .opt import (
     annotate_undefined_reads, const_copy_prop, fix_unsigned_guards,
+    inline_single_use_temps,
     prune_dead_stores, simplify_casts,
 )
 from .progress import heartbeat
@@ -449,6 +450,12 @@ class Decompiler:
             return DecompiledFunction(
                 fn=fn, cfg=cfg, lifted=None, body=[Comment(text=str(exc))],
                 code=note, elapsed=time.time() - t0, timed_out=True)
+        except UnsupportedStack as exc:
+            note = (f"/* {fn.name} @ 0x{fn.start:x}: {exc}; "
+                    "body omitted rather than emitting wrong code */")
+            return DecompiledFunction(
+                fn=fn, cfg=cfg, lifted=None, body=[Comment(text=str(exc))],
+                code=note, elapsed=time.time() - t0, error=str(exc))
         heartbeat("structure", fn.name)
         structurer = Structurer(lifted, deadline=deadline)
         body = structurer.run()
@@ -458,6 +465,7 @@ class Decompiler:
         heartbeat("rename", fn.name)
         rename_locals(lifted, body)
         prune_dead_stores(body, frame_mode=bool(lifted.frame_size))
+        inline_single_use_temps(body)
         fix_unsigned_guards(body)
         if opt_copy_prop:
             const_copy_prop(body)
@@ -500,6 +508,8 @@ class Decompiler:
                                           timeout=timeout, strict=strict,
                                           opt_copy_prop=opt_copy_prop))
             except UnmodeledInstruction:
+                raise
+            except MemoryError:
                 raise
             except Exception as exc:
                 out.append(DecompiledFunction(
@@ -575,6 +585,8 @@ class Decompiler:
         for fn in self.functions:
             try:
                 result = self.decompile(fn)
+            except MemoryError:
+                raise
             except Exception:
                 continue
             reads: set = set()

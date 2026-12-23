@@ -336,6 +336,138 @@ def fix_unsigned_guards(body: List[Stmt]) -> int:
     return changed
 
 
+def _var_uses(body: List[Stmt]) -> Dict[str, int]:
+    """Count Var occurrences in every expression of the tree, writes included."""
+    counts: Dict[str, int] = {}
+
+    def add(e: Optional[object]) -> None:
+        """Count Var nodes in one expression."""
+        for node in walk_expr(e):
+            if isinstance(node, Var):
+                counts[node.key] = counts.get(node.key, 0) + 1
+
+    def scan(stmts: List[Stmt]) -> None:
+        """Walk nested statements, counting vars in all expressions."""
+        for s in stmts:
+            if isinstance(s, Assign):
+                add(s.dst)
+                add(s.src)
+            elif isinstance(s, CallStmt):
+                add(s.call)
+            elif isinstance(s, Return):
+                add(s.value)
+            elif isinstance(s, If):
+                add(s.cond)
+                scan(s.then_body)
+                scan(s.else_body)
+            elif isinstance(s, While):
+                add(s.cond)
+                scan(s.body)
+            elif isinstance(s, For):
+                if s.init is not None:
+                    scan([s.init])
+                add(s.cond)
+                if s.step is not None:
+                    scan([s.step])
+                scan(s.body)
+            elif isinstance(s, Switch):
+                add(s.value)
+                for _values, case in s.cases:
+                    scan(case)
+                scan(s.default)
+
+    scan(body)
+    return counts
+
+
+def inline_single_use_temps(body: List[Stmt]) -> int:
+    """Fold a temporary into the next statement when it is used once.
+
+    Frame lifting materialises stack reads into temporaries before a store;
+    many of them are consumed by the immediately following assignment or
+    return. Moving the RHS into that single use removes both the temporary
+    and one statement without changing evaluation order: the source has no
+    call and the destination statement has no call, so only plain reads and
+    arithmetic are reordered. Shared, escaped or called temporaries stay put.
+    """
+    counts = _var_uses(body)
+    changed = 0
+
+    def rewrite(stmts: List[Stmt]) -> None:
+        nonlocal changed
+        for s in stmts:
+            if isinstance(s, If):
+                rewrite(s.then_body)
+                rewrite(s.else_body)
+            elif isinstance(s, While):
+                rewrite(s.body)
+            elif isinstance(s, For):
+                if s.init is not None:
+                    rewrite([s.init])
+                rewrite(s.body)
+                if s.step is not None:
+                    rewrite([s.step])
+            elif isinstance(s, Switch):
+                for _values, case in s.cases:
+                    rewrite(case)
+                rewrite(s.default)
+        i = 0
+        while i + 1 < len(stmts):
+            a = stmts[i]
+            b = stmts[i + 1]
+            key = ""
+            if (isinstance(a, Assign) and isinstance(a.dst, Var)
+                    and a.dst.key.startswith("t:") and a.src is not None
+                    and not _has_call(a.src)):
+                key = a.dst.key
+            if not key or counts.get(key) != 2:
+                i += 1
+                continue
+            if isinstance(b, Assign) and isinstance(b.dst, Var) \
+                    and b.dst.key == key:
+                i += 1
+                continue
+            if any(getattr(node, "fp", False) for node in walk_expr(a.src)) \
+                    or getattr(a.dst, "width", 64) == 80:
+                i += 1
+                continue
+            width = getattr(a.dst, "width", 0) or 64
+            value = a.src
+            if getattr(value, "width", 0) != width \
+                    or (isinstance(value, Cast) and value.signed):
+                value = Cast(arg=value, width=width, signed=False)
+            if isinstance(b, Assign):
+                if _has_call(b.dst) or _has_call(b.src) \
+                        or key in _reads(b.dst):
+                    i += 1
+                    continue
+                stats = CopyPropStats()
+                new_src = _subst(b.src, {key: value}, stats)
+                if stats.replaced != 1:
+                    i += 1
+                    continue
+                b.src = new_src
+            elif isinstance(b, Return) and b.value is not None:
+                if _has_call(b.value):
+                    i += 1
+                    continue
+                stats = CopyPropStats()
+                new_val = _subst(b.value, {key: value}, stats)
+                if stats.replaced != 1:
+                    i += 1
+                    continue
+                b.value = new_val
+            else:
+                i += 1
+                continue
+            del stmts[i]
+            changed += 1
+        return
+
+    rewrite(body)
+    return changed
+
+
 def prune_dead_stores(body: List[Stmt], frame_mode: bool = False) -> int:
     """Drop assignments no later statement can observe; return how many went."""
     before = _count(body)

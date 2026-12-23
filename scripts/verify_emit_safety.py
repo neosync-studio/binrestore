@@ -20,7 +20,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from types import SimpleNamespace
+
 from binrestore.diffexec import find_cc
+from binrestore.emit import render
+from binrestore.ir import Assign, Binary, Call, Const, If, Load, Return, Var
+from binrestore.lift import LiftedFunction
+from binrestore.opt import inline_single_use_temps
 
 OUT = ROOT / "out" / "verify" / "emit_safety"
 TARGET = OUT / "emit_safety.dll"
@@ -146,6 +152,70 @@ def main() -> int:
         if not built:
             checks.append(("frame_addr error",
                            log.splitlines()[0] if log else "?"))
+
+    lf = LiftedFunction(fn=SimpleNamespace(name="demo"), cfg=None, blocks={},
+                        stackvars={}, globals={}, frame_size=16)
+    v1 = Var(key="r:RAX", name="r_rax", width=64)
+    v2 = Var(key="r:RCX", name="r_rcx", width=64)
+    v3 = Var(key="r:RDX", name="r_rdx", width=64)
+    cond = Binary(op="||",
+                  left=Binary(op="&&",
+                              left=Binary(op="==", left=v1, right=Const(0, 64),
+                                          width=64),
+                              right=Binary(op="==", left=v2, right=Const(0, 64),
+                                           width=64), width=64),
+                  right=Binary(op="==", left=v3, right=Const(0, 64), width=64),
+                  width=64)
+    unit_c = render(lf, [If(cond=cond, then_body=[Return(value=Const(1, 64))])])
+    checks.append(("&& nested inside || is parenthesized",
+                   "(r_rax == 0 && r_rcx == 0) ||" in unit_c))
+    checks.append(("unused frame array is not declared", "br_frame" not in unit_c))
+
+    src_load = Load(addr=Var(key="r:RAX", name="r_rax", width=64), width=64)
+    tmp = Var(key="t:1", name="t1", width=64)
+    dst = Var(key="r:RCX", name="r_rcx", width=64)
+    single = [Assign(dst=tmp, src=src_load), Assign(dst=dst, src=tmp)]
+    removed = inline_single_use_temps(single)
+    checks.append(("single-use temp is inlined into next statement",
+                   removed == 1 and len(single) == 1
+                   and single[0].src is src_load))
+    shared = [Assign(dst=Var(key="t:2", name="t2", width=64), src=src_load),
+              Assign(dst=dst, src=Var(key="t:2", name="t2", width=64)),
+              Assign(dst=dst, src=Var(key="t:2", name="t2", width=64))]
+    inline_single_use_temps(shared)
+    checks.append(("shared temp is not inlined", len(shared) == 3))
+    called = [Assign(dst=Var(key="t:3", name="t3", width=64),
+                     src=Call(target="helper", args=[], width=64)),
+              Assign(dst=dst, src=Var(key="t:3", name="t3", width=64))]
+    inline_single_use_temps(called)
+    checks.append(("call-valued temp is not inlined", len(called) == 2))
+
+    if os.name != "nt":
+        asm = OUT / "partial_wide.s"
+        asm.write_text(
+            ".text\n.globl br_partial_wide\n"
+            ".type br_partial_wide, @function\nbr_partial_wide:\n"
+            "    push %rbp\n    mov %rsp, %rbp\n    sub $0x30, %rsp\n"
+            "    lea -0x20(%rbp), %rax\n    movl $0, -0x20(%rbp)\n"
+            "    movdqu %xmm0, -0x20(%rbp)\n    leave\n    ret\n"
+            ".size br_partial_wide, .-br_partial_wide\n",
+            encoding="utf-8")
+        so = OUT / "partial_wide.so"
+        procc = subprocess.run(cc_command() + ["-shared", "-fPIC", "-o",
+                                                str(so), str(asm)],
+                               cwd=str(ROOT), capture_output=True, text=True)
+        checks.append(("wide slot fixture builds", procc.returncode == 0))
+        if procc.returncode == 0:
+            run(["dec", str(so), "--func", "br_partial_wide",
+                 "--no-refs", "--out", str(OUT)])
+            wide_files = sorted(OUT.glob("br_partial_wide*.c"))
+            checks.append(("wide slot fixture decompiles", bool(wide_files)))
+            if wide_files:
+                built, log = compiles(wide_files[0])
+                checks.append(("partial wide stack slot compiles", built))
+                if not built:
+                    checks.append(("partial wide error",
+                                   log.splitlines()[0] if log else "?"))
 
     bad = 0
     for name, passed in checks:
