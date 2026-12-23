@@ -14,3 +14,6 @@ prune out
 prune dist
 prune build
 prune .git
+
+prune src/binrestore.egg-info
+global-exclude *.egg-info/*

@@ -5,6 +5,65 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3.5] - 2026-12-24
+
+Pro Preview release. Research code, not a stable product.
+
+### Added
+- Linux ELF SysV ABI regressions for 80-bit long double arguments and
+  returns, indirect function-pointer calls, tail forwarding, multiple calls,
+  negation, comparison branches, passing through two function pointers and
+  global function-pointer tables (`verify_elf_long_double_args.py`,
+  `verify_elf_long_double_indirect.py`).
+- Linux ELF SysV ABI regressions for stack arguments, mixed integer/SSE
+  calls, PLT-local symbols, GOT materialization, canonical register seeding,
+  exported tail thunks and stack-protector epilogue returns
+  (`verify_elf_sysv_abi.py`, `verify_elf_sysv_stack.py`,
+  `verify_elf_sysv_round5.py`, `verify_elf_indirect_tail.py`,
+  `verify_elf_canary_return.py`).
+- Adversarial differential regressions for stack-pointer escape, shld/shrd,
+  stale block joins, duplicate call side effects, XMM/scalar mixes, 32-bit
+  predicates, partial-width stores, dynamic-stack refusal and Win64
+  stack/return paths (`verify_round2_fixes.py`, `verify_round3_fixes.py`,
+  `verify_round4_fixes.py`).
+- Emitter-safety and low-memory regression checks
+  (`verify_emit_safety.py`, `verify_memory_error.py`).
+
+### Fixed
+- SysV long double parameters and return values retain 80-bit width across
+  stack slots, x87 arithmetic and comparisons, indirect calls, tail calls and
+  function-pointer table dispatch.
+- Stack frame and call-argument recovery handles extra callee-saved pushes,
+  overlapping caller slots and live locals, frameless push rbp, red-zone
+  slots and stack slots that are only read in a later basic block.
+- ELF PIC and GOT paths resolve PLT-local symbols and materialize globals
+  without re-reading updated slots; exported tail thunks are kept.
+- Stack-protector epilogues no longer steal the return register from XMM0
+  float/double returns.
+- Scalar SSE moves, min/max helpers, 32-bit compare/setcc/cmov predicates,
+  signed division, narrow shifts, loop structuring and partial-width stores
+  preserve their operand widths and evaluation order.
+- Emitted C avoids float bitwise operations, constant division by zero and
+  returning addresses of local frames under -Werror.
+- MemoryError keeps its message and is re-raised before broad fallback
+  handlers so low-memory runs stop with exit code 1 instead of spinning.
+- Single-use non-call temporaries fold into the following statement, keeping
+  generated functions shorter and easier to compile.
+
+### Changed
+- The in-process progress watchdog uses a POSIX interval signal on the main
+  thread instead of a background thread, avoiding a second allocator arena
+  under tight memory limits.
+
+### Verification
+- Linux x86-64 (GCC, Python 3.12): 56 runnable `scripts/verify_*.py`
+  scripts exited 0, `selftest` reported 38 passed / 0 failed, and
+  `scripts/smoke.py` reported ALL OK (10/10). Logs are under
+  `out/verify/release_0.5.3.5/`.
+- `verify_abi.py`, `verify_recovery.py` and `verify_stack.py` depend on zig
+  cross-compilation, which hangs in this cloud host environment and were not
+  included in this run.
+
 ## [0.5.3.4] - 2026-12-22
 
 Pro Preview release. Research code, not a stable product.
