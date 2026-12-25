@@ -321,4 +321,24 @@ lines and CHANGELOG were updated. The source commit is tagged v0.5.4 as a
 Pro Preview; release artifacts and publication state are recorded in the
 artifact addendum on main.
 
+Release artifacts
+
+- binrestore-0.5.4-py3-none-any.whl, 254440 bytes, SHA256
+  c7e4dff35379c000210d57781c72e6c2378631cb230280c19f7a6e2e23866591;
+  installed into an isolated virtual environment, reports binrestore 0.5.4,
+  METADATA Version 0.5.4, selftest reports 38 passed / 0 failed, and the raw
+  loop sample decodes to 2 C files.
+- binrestore-0.5.4.tar.gz, 574960 bytes, SHA256
+  8a99d8ff9cd95b12dd6b0abc6adfa3a9b482d06836d0dadc3715fe8c22b7a6a7;
+  149 entries, includes source, docs and verify scripts including
+  docs/release-0.5.4.md and the round7/round8/round9 and loop return
+  regressions, with no out, dist, build, __pycache__, egg-info or .venv
+  entries; installed from the sdist into an isolated virtual environment,
+  selftest reports 38 passed / 0 failed.
+
+Both artifacts were built from source commit cae6f9f, the commit tagged
+v0.5.4. Push to origin and publication as a GitHub pre-release named
+binrestore 0.5.4 Pro Preview are pending GitHub authentication from this
+cloud host.
+
 [End of file.]
