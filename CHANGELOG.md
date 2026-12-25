@@ -5,6 +5,182 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-25
+
+Pro Preview release. Research code, not a stable product.
+
+### Fixed
+- SysV target argument, x87 return and mixed float/integer probes are cached
+  across passes and across functions of one image. Recursive probing now has
+  a 64-level depth cap and active-target guards; the 300-function libc sample
+  drops from 123-138 seconds to about 32-34 seconds on this host, and full libc
+  batch decompilation finishes in 83 seconds for 2637 functions instead of
+  stalling for 23 minutes with no output.
+- Zeroing idioms such as xor r9d, r9d are no longer counted as argument
+  reads, and suffix-saved argument registers in variadic functions no longer
+  inflate target signatures; x_abort and sub_48230 now emit consistent
+  prototypes and calls. The emitter falls back to a flexible declaration with
+  per-call casts when a callee is called with inconsistent argument counts or
+  floating-point widths.
+- Pre-scanning x87 frame slots marks 80-bit long double slots before lifting,
+  so x_modfl low-half loads no longer produce invalid uint64_t bitwise
+  operations.
+- SysV mixed integer and floating-point parameter positions are filled from
+  full ABI register ranges before interleaving, restoring double/int/float
+  order in recovered signatures.
+- Post-call x87 return tests and return-width probes are memoized, and
+  per-function register first-mention lookup avoids repeated scans.
+- ELF .cold fragments are indexed by containing symbol range and decoded as a
+  whole cold symbol, so multi-entry .cold symbols keep every stub instead of
+  only the first. This fixes optimized switch loops whose guard jumps to later
+  cold stubs; missing default paths previously left unguarded switches and
+  infinite loops in emitted C (fp_switch_f at -O3).
+- RBP/EBP liveness is preserved when it is read through memory operands, and
+  frame-layout scanning understands add/sub/shift stack-array address
+  arithmetic and indexed stack accesses. Frame scanning keeps entry-RSP
+  offset coordinates when GCC emits sub rsp,N before mov rbp,rsp, fixing
+  out-of-bounds br_frame accesses at -O2 (call_late_arg). Zeroing idioms such
+  as pxor xmm0, xmm0 no longer imply an XMM0 floating return, all remaining
+  RAX-valued returns are rewritten to XMM0 after a floating return width is
+  recovered, and empty endbr64/ret targets plus O3 movhpd stores are handled.
+- Duplicate-call elimination materializes call results at the call site so
+  side-effecting calls keep their order relative to later memory writes
+  (fp_frame_escape at -O3). SysV argument probes record spill and memory read
+  widths and restore XMM0 argument activation on register writes; unoptimised
+  float/double direct calls no longer receive zeroed integer arguments.
+- Indirect calls and tail jumps through materialized pointer variables resolve
+  exact relocation targets, including long-double return probes and x87
+  post-call detection. Local jmp bounds in return probes use the callee symbol
+  size so internal branches no longer look like recursion. Frame variables
+  holding 80-bit long double values are typed and loaded/stored as floating
+  point, and SysV tail-call stack long double arguments resolve the incoming
+  frame-pointer slot and skip incoming parameters in the outgoing scan.
+- Frame-pointer state is reset at the start of each basic block and pop rbp
+  clears it within that block, keeping optimized switch returns stable while
+  restoring Win64 stack-thunk tail calls such as pop rbp; jmp [rsp+0x38] with
+  all seven recovered arguments.
+- Loop-counter return inference now requires the skipped instruction to write
+  RAX directly, checks that RAX is not read after the loop, and keeps the
+  integer return only when RAX writes are loop bookkeeping rather than an
+  unconsumed value that must leave through RAX. Exit-path return states also
+  restore floating returns for df_while, df_do and ff_while at -O0/-O2/-O3 and
+  integer returns for do_mix, for_mix, f_infloop and g_while at -O0/-O1/-O2/-O3
+  (plus d2 and w_mix at -O0/-O1). Exact byte-identical twins at -O2/-O3
+  (d2/df_do and w_mix/df_while) and d2/df_do at -O1 are inherently ambiguous
+  from machine code alone; the lifter keeps one consistent answer per binary,
+  favoring the float-return forms at -O2/-O3 and the integer-return form at
+  -O1. The shared-ret df_while/ff_while -O1 cases remain a legacy limitation.
+- Bare-ret floating fallback now separates a live FP return value from RAX
+  loop bookkeeping. Entry-origin RAX values propagate only through blocks
+  that never write RAX, must be control-flow tested, and lose to an explicit
+  XMM0 return on the exit path; explicit integer exit states keep the
+  integer return. A store from XMM0 is an observable side effect, not a
+  consumer of the return value: explicit FP-return evidence and constrained
+  address-only RAX tracking restore frm4/ff1/frm5/frm6, fsr1/fsr2/fsr5,
+  loop-store and loop-global-store return functions to double/float, while
+  zeroing-only XMM0 ret paths and incoming-XMM0 early returns infer the
+  implicit float parameter. A last RAX address load used only as a store base
+  in the same ret block is ignored for return classification, but call
+  results and branch-path RAX values stay live; this fixes pointer-return
+  functions that load through RAX and return it, including libc callrpc
+  fragments sub_15d7f0 and sub_167d20. x87 long-double returns are protected
+  from the XMM0 return-forcing rules. verify_loop_int_return.py reports 537
+  checks / 0 failures, and verify_round7_fixes.py adds ld_mixed_args
+  long-double mixed-argument checks. The pg1/pg2/pg3 global-pointer store
+  returns and the pg4 double return are exact machine twins at -O2/-O3/-Os:
+  the policy emits double for all four, reports the trade-off as a NOTE in
+  verify_loop_int_return.py, and documents it in docs/release-0.5.4.md;
+  -O1 pr12 remains on the older double pointer path and is also noted.
+
+### Verification
+- Linux x86-64 GCC Python 3.12: all 60 scripts/verify_*.py exited 0,
+  including zig cross-compiled verify_abi.py (10/10, 144s),
+  verify_recovery.py (13/13 samples, 257s) and verify_stack.py (74s).
+  verify_round4_fixes.py passed 100/100 checks. selftest 38 passed / 0
+  failed, smoke ALL OK (10/10). Adversarial fuzz suites fuzz1-4, fuzz8,
+  fuzz9 and fuzz10 all matched with 0 value mismatches and 0 -Werror
+  failures; fuzz9/fuzz10 cover frame-pointer, long-double indirect tail call
+  and 6-7 optimization-level variants.
+- The 300-function sample (dec libc --all -n 300 --min-size 16) took 26
+  seconds on the final run and produced 301 C files, all compiling under
+  strict -O1 -Wall -Wextra -Werror with 0 failures. The full libc batch
+  finished in 83 seconds and generated 2638 C files, all compiling with 0
+  failures under both -w and -Wall -Wextra -Werror. Earlier memory checks
+  passed 3/3 at 384MB; 192MB exits rc=1 with MemoryError in 6.3-6.7 seconds
+  without spinning. Dynamic stack allocation still emits comment-only files
+  for 69 of 2637 full-libc functions (14 of 300 in the sample).
+- Follow-up loop-counter return fix (2026-12-25): verify_loop_int_return.py
+  passed 80/80 checks; local rerun of the 57 non-zig verify scripts exited 0;
+  selftest 38/0; smoke 10/10; fuzz13 ALL OK; the 300-function libc sample
+  took 16 seconds and all 301 files compiled with strict -Werror. The four
+  zig cross-compiled scripts were not rerun for this follow-up.
+- Follow-up exit-path return repair (2026-12-25): verify_loop_int_return.py
+  expanded to paired int/double/float loops and reports 176 checks / 0
+  failures; verify_round7_fixes.py 49/0; all 57 non-zig verify scripts exited
+  0; selftest 38/0; smoke 10/10; fuzz13 ALL OK; the 300-function libc sample
+  took 15.4 seconds and all 301 files compiled under strict -Werror; full
+  libc dec --all took 43.2 seconds and all 2638 C files compiled under strict
+  -Werror. The four zig cross-compiled scripts were not rerun.
+- Follow-up bare-ret return repair (2026-12-25): verify_loop_int_return.py
+  extended with loop_i_return and loop_cond_fp and reports 208 checks / 0
+  failures; verify_round7_fixes.py 49/0; all 57 non-zig verify scripts exited
+  0; selftest 38/0; smoke 10/10; fuzz13 ALL OK; the 300-function libc sample
+  took 16.5 seconds and all 301 C files compiled under strict -Werror; full
+  libc dec --all took 44.3 seconds and all 2638 C files compiled under strict
+  -Werror. The four zig cross-compiled scripts were not rerun.
+- Follow-up integer-branch float-return repair (2026-12-25):
+  verify_loop_int_return.py extended with frm4/ff1/frm5/frm6 and reports 272
+  checks / 0 failures; verify_round7_fixes.py 49/0;
+  verify_round4_fixes.py 100/0; all 57 non-zig verify scripts exited 0;
+  selftest 38/0; smoke 10/10; fuzz13 ALL OK; the 300-function libc sample
+  took 15.7 seconds and all 301 C files compiled under strict -Werror; full
+  libc dec --all took 44.1 seconds and all 2638 C files compiled under strict
+  -Werror. The four zig cross-compiled scripts were not rerun.
+- Follow-up float-store and pointer-return repair (2026-12-25):
+  verify_loop_int_return.py extended with fsr1/fsr2/fsr5, int_count_fp,
+  fp_early_zero/fp_early_const, fp_early_zero_simple/fp_early_negzero_simple,
+  fp_loop_global_return/ff_loop_global_return and ptr_carry_after_load and
+  reports 512 checks / 0 failures; verify_round7_fixes.py extended with
+  ld_mixed_args and reports 52/0; verify_round4_fixes.py 100/0; all 58
+  non-zig verify scripts exited 0; the three zig checks passed (verify_abi
+  10/10 14s, verify_recovery 13/13 125s, verify_stack 48/48 21s); selftest
+  38/0; smoke 10/10; fuzz1-6 and fuzz8-13 all passed with 0 mismatches and
+  0 -Werror failures; the 300-function libc sample took 15.6 seconds and all
+  301 C files compiled under strict -Werror; full libc dec --all took 43.6
+  seconds and all 2638 C files compiled under strict -Werror; 384MB memory
+  limit passed 3/3 and 192MB exited rc=1 with MemoryError in 4.9-5.3 seconds
+  in 3/3 runs.
+- Follow-up pointer-store twin documentation (2026-12-25):
+  verify_loop_int_return.py extended with pg1/pg2/pg3/pg4 non-PIC twin
+  fixtures and pr12 pointer fixtures and reports 537 checks / 0 failures.
+  Explicit NOTEs record the exact instruction-sequence twin between the
+  pg1/pg2/pg3 pointer returns and pg4 double return at -O2/-O3/-Os under
+  the current double policy, and the legacy -O1 pr12 double limitation.
+  The lifter is unchanged in this follow-up; verify_round7_fixes.py remains
+  52/0 and earlier full-suite, libc, fuzz and memory results remain valid.
+- Variadic libc calls that spill value arguments past the six integer
+  registers now forward those stack slots; fixed integer-argument, math,
+  mixed SSE/integer and variadic libc signature tables were extended for
+  common math, integer-returning math (lround/llround/lrint/llrint/ilogb),
+  jn/yn, scanf/open/fcntl/ioctl and related entry points; getdelim now takes
+  four parameters instead of three.
+- Cross-block flag borrowing now rebuilds memory compares whose address and
+  value registers are arguments or materialized variables without mutating
+  the current block register state, restoring cmp_ptr at -O2 (previously an
+  unmodeled jg with a possible infinite loop). Dead-store pruning now passes
+  loop-entry and break-target live sets through Continue and Break, keeping
+  the cmp_ptr increment at -Os instead of deleting it.
+- Follow-up semantic bug hunt verification (2026-12-25):
+  verify_round9_fixes.py expanded to 610 checks / 0 failures across
+  -O0/-O1/-O2/-O3/-Os; all 60 non-zig verify scripts exited 0;
+  verify_abi.py 10/10 (10s), verify_recovery.py 13/13 (92s),
+  verify_stack.py 48/48 (15s); selftest 38/0; smoke 10/10; fuzz1-6 and
+  fuzz8-13 all matched with 0 mismatches; the 300-function libc sample took
+  16.8 seconds with 301/301 strict compiles; full libc dec --all took 47.5
+  seconds with 2638/2638 strict compiles; 384MB limit passed 3/3 in
+  16.8-17.2 seconds and 192MB exited rc=1 with MemoryError in 5.3-5.4
+  seconds in 3/3 runs.
+
 ## [0.5.3.5] - 2026-12-24
 
 Pro Preview release. Research code, not a stable product.

@@ -94,6 +94,50 @@ class FunctionFinder:
         self.anchors: List[int] = []
         self.anchor_stops = 0
         self._stage_name = "scan"
+        self._sym_span_entries: List[Tuple[int, int, int]] = []
+        self._sym_span_starts: List[int] = []
+
+    def _prepare_symbol_spans(self) -> None:
+        """Build authoritative ELF symbol ranges for cross-function jump checks."""
+        entries: List[Tuple[int, int, int]] = []
+        if self.image.fmt == "ELF":
+            for addr, size in self.image.symbol_sizes.items():
+                if size <= 0 or not self.image.is_executable(addr) \
+                        or self.image.is_plt(addr):
+                    continue
+                entries.append((addr, addr + size, addr))
+        entries.sort()
+        self._sym_span_entries = entries
+        self._sym_span_starts = [e[0] for e in entries]
+
+    def _foreign_symbol_span(self, addr: int, start: int) -> Optional[int]:
+        """Start of another symbol whose declared bytes contain addr."""
+        entries = self._sym_span_entries
+        if not entries:
+            return None
+        i = bisect.bisect_right(self._sym_span_starts, addr) - 1
+        checked = 0
+        while i >= 0 and checked < 16:
+            saddr, end, owner = entries[i]
+            if saddr <= addr < end:
+                if owner != start:
+                    return owner
+                return None
+            if end <= addr and checked > 0:
+                break
+            checked += 1
+            i -= 1
+        return None
+
+    def _foreign_owner(self, addr: int, start: int) -> Optional[int]:
+        """Owner of code at addr when it belongs to a different function."""
+        owner = self._foreign_symbol_span(addr, start)
+        if owner is not None:
+            return owner
+        claimed = self._span_covering(addr)
+        if claimed is not None and claimed != start:
+            return claimed
+        return None
 
     def _span_covering(self, addr: int) -> Optional[int]:
         """Start of the function whose byte range contains addr, if any.
@@ -225,6 +269,7 @@ class FunctionFinder:
             addr for addr in self.image.exports
             if self.image.is_executable(addr)
         )
+        self._prepare_symbol_spans()
         self._prescan_calls()
         seeds = self._collect_seeds()
         self._set_anchors(self._known_entries())
@@ -289,8 +334,14 @@ class FunctionFinder:
     def _collect_seeds(self) -> List[Tuple[int, str, str]]:
         """Collect starting points: symbols, exports, entry point, call targets."""
         seeds: Dict[int, Tuple[int, str, str]] = {}
+        symbol_names = set(self.image.symbols.values())
 
         for addr, name in self.image.symbols.items():
+            if self.image.fmt == "ELF" and name:
+                base = name.split(".cold", 1)[0]
+                if base != name and base in symbol_names \
+                        and self.image.is_executable(addr):
+                    continue
             if self.image.is_executable(addr) and not self.image.is_plt(addr):
                 seeds[addr] = (addr, name, "func")
         for addr, name in self.image.exports.items():
@@ -350,6 +401,8 @@ class FunctionFinder:
                         self.anchor_stops += 1
                         self.data_hits.append((limit, "anchor-boundary"))
                         break
+                    if self._foreign_owner(addr, start) is not None:
+                        break
                 insn = self.dis.decode_one(addr)
                 if insn is None:
                     self.data_hits.append((addr, "decode-failed"))
@@ -383,10 +436,12 @@ class FunctionFinder:
                 if m in JCC_MNEMS:
                     target = self.dis.branch_target(insn)
                     if target is not None:
-                        self.refs.add(target)
+                        foreign = self._foreign_owner(target, start)
+                        if foreign is None:
+                            self.refs.add(target)
                         if self._inside_decoded(fn.insns, target):
                             self.overlaps.append((target, start, start))
-                        elif self.image.is_executable(target):
+                        elif foreign is None and self.image.is_executable(target):
                             worklist.append(target)
                     addr = insn.end
                     if len(fn.insns) > MAX_INSNS:
@@ -398,10 +453,13 @@ class FunctionFinder:
                 if m in ("jmp", "ljmp"):
                     target = self.dis.branch_target(insn)
                     if target is not None:
-                        self.refs.add(target)
+                        foreign = self._foreign_owner(target, start)
+                        if foreign is None:
+                            self.refs.add(target)
                         if self._inside_decoded(fn.insns, target):
                             self.overlaps.append((target, start, start))
-                        elif abs(target - insn.addr) < 0x10000 \
+                        elif foreign is None \
+                                and abs(target - insn.addr) < 0x10000 \
                                 and self.image.is_executable(target) \
                                 and not self.image.is_plt(target) \
                                 and target not in self.claimed:

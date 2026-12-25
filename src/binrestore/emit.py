@@ -224,7 +224,8 @@ class Emitter:
         self.float_param_names: Dict[str, int] = {}
         self.var_fp: Dict[str, int] = {}
         self.fp_funcs: Dict[str, int] = {}
-        self.func_args: Dict[str, List[str]] = {}
+        self.func_sigs: Dict[str, set] = {}
+        self.flex_funcs: set = set()
 
     def var_name(self, v: Var) -> str:
         """Identifier for a Var, registering it so it gets declared."""
@@ -330,7 +331,9 @@ class Emitter:
         if isinstance(e, Cast):
             return bool(e.fp)
         if isinstance(e, Var):
-            if self._is_frame_var(e) or self._is_frame_base(e):
+            if self._is_frame_var(e):
+                return e.width == 80
+            if self._is_frame_base(e):
                 return False
             return (self.var_name(e) in self.float_param_names
                     or e.key in self.var_fp
@@ -354,6 +357,17 @@ class Emitter:
             return self._is_fp(e.arg)
         return False
 
+    def _c_arg_type(self, e: Expr) -> str:
+        """C parameter type for one call argument in an ABI cast."""
+        if self._is_fp(e):
+            aw = self._fp_width(e)
+            if aw == 32:
+                return "float"
+            if aw == 80:
+                return "long double"
+            return "double"
+        return "uint64_t"
+
     def _fp_width(self, e: Expr) -> int:
         """Width in bits of a floating-point expression, when known."""
         if isinstance(e, Load):
@@ -361,7 +375,9 @@ class Emitter:
         if isinstance(e, Cast):
             return e.width if e.fp else 0
         if isinstance(e, Var):
-            if self._is_frame_var(e) or self._is_frame_base(e):
+            if self._is_frame_var(e):
+                return 80 if e.width == 80 else 0
+            if self._is_frame_base(e):
                 return 0
             name = self.var_name(e)
             if name in self.float_param_names:
@@ -557,7 +573,9 @@ class Emitter:
                 return f"(uint64_t)(uintptr_t){self.frame_name}"
             fidx = self._frame_index(e)
             if fidx is not None:
-                return self._frame_load(self._frame_ptr(fidx), e.width or 64)
+                w = e.width or 64
+                return self._frame_load(self._frame_ptr(fidx), w,
+                                        fp=(w == 80))
             return self.var_name(e)
 
         if isinstance(e, Global):
@@ -681,9 +699,13 @@ class Emitter:
             if e.op in ("<", ">", "<=", ">=", "==", "!="):
                 lc = e.left if isinstance(e.left, Cast) else None
                 rc = e.right if isinstance(e.right, Cast) else None
-                if lc is not None and rc is None and not isinstance(e.right, Const):
+                if (lc is not None and rc is None
+                        and not isinstance(e.right, Const)
+                        and (e.width or lc.width) == lc.width):
                     right = f"({type_of(lc.width, lc.signed)})({right})"
-                elif rc is not None and lc is None and not isinstance(e.left, Const):
+                elif (rc is not None and lc is None
+                        and not isinstance(e.left, Const)
+                        and (e.width or rc.width) == rc.width):
                     left = f"({type_of(rc.width, rc.signed)})({left})"
             if e.op in ("<<", ">>"):
                 lw = self._static_width(e.left)
@@ -785,22 +807,42 @@ class Emitter:
             # An empty parameter list in C promotes float arguments to double.
             # Give calls that pass a 32-bit float an explicit prototype cast so
             # the callee receives the value in the ABI slot it expects.
-            if getattr(e, "indirect", "") and any(
-                    self._is_fp(a) and self._fp_width(a) == 32 for a in e.args):
-                ptypes = []
-                for a in e.args:
-                    if self._is_fp(a):
-                        ptypes.append("float" if self._fp_width(a) == 32 else "double")
-                    else:
-                        ptypes.append("uint64_t")
-                fpw = getattr(e, "fp_width", 0)
+            fpw = getattr(e, "fp_width", 0)
+            has_f32 = any(self._is_fp(a) and self._fp_width(a) == 32
+                          for a in e.args)
+            needs_cast = fpw in (32, 64, 80) or has_f32
+            if getattr(e, "indirect", "") and needs_cast:
+                cast_call = True
+            elif (not getattr(e, "indirect", "")
+                  and e.target in self.flex_funcs
+                  and e.target != self.lf.fn.name):
+                cast_call = True
+            else:
+                cast_call = False
+            if cast_call:
+                ptypes = [self._c_arg_type(a) for a in e.args]
                 if fpw == 32:
                     rtype = "float"
                 elif fpw == 64:
                     rtype = "double"
+                elif fpw == 80:
+                    rtype = "long double"
+                elif not getattr(e, "indirect", ""):
+                    rwidth = self.fp_funcs.get(e.target, 0)
+                    if rwidth == 32:
+                        rtype = "float"
+                    elif rwidth == 64:
+                        rtype = "double"
+                    elif rwidth == 80:
+                        rtype = "long double"
+                    else:
+                        rtype = "uint64_t"
                 else:
                     rtype = "uint64_t"
-                call = f"(({rtype} (*)({', '.join(ptypes)})){target})({', '.join(args)})"
+                if getattr(e, "indirect", ""):
+                    call = f"(({rtype} (*)({', '.join(ptypes)})){target})({', '.join(args)})"
+                else:
+                    call = f"(({rtype} (*)({', '.join(ptypes)}))(uintptr_t){target})({', '.join(args)})"
                 return call
             return f"{target}({', '.join(args)})"
 
@@ -880,7 +922,7 @@ class Emitter:
                     width = (getattr(s, "width", None)
                              or self.var_width.get(s.dst.key)
                              or s.dst.width or 64)
-                    lines.append(f"{pad}{self._frame_store(self._frame_ptr(fidx), src, width)}")
+                    lines.append(f"{pad}{self._frame_store(self._frame_ptr(fidx), src, width, fp=self._is_fp(s.src))}")
                     return lines
                 sw = getattr(s, "width", None)
                 if sw and s.dst.key.startswith("stk:"):
@@ -1079,18 +1121,11 @@ class Emitter:
                         self.used_funcs.add(node.target)
                         if getattr(node, "fp_width", 0) in (32, 64, 80):
                             self.fp_funcs[node.target] = node.fp_width
-                        if any(self._is_fp(a) and self._fp_width(a) == 32
-                               for a in node.args):
-                            types = []
-                            for a in node.args:
-                                if self._is_fp(a):
-                                    types.append("float" if self._fp_width(a) == 32
-                                                 else "double")
-                                else:
-                                    types.append("uint64_t")
-                            prev = self.func_args.get(node.target)
-                            if prev is None or len(types) > len(prev):
-                                self.func_args[node.target] = types
+                        types = tuple(self._c_arg_type(a) for a in node.args)
+                        sigs = self.func_sigs.setdefault(node.target, set())
+                        sigs.add(types)
+                        if len(sigs) > 1:
+                            self.flex_funcs.add(node.target)
 
     def _note_fp_vars(self, stmts: List[Stmt]) -> None:
         """Declare plain local temporaries that hold floating-point values.
@@ -1204,6 +1239,8 @@ class Emitter:
         if not names and not globs:
             return []
         out = ["/* referenced but not defined in this file */"]
+        aliases = getattr(self.lf, "import_aliases", {}) or {}
+        imported_raw = getattr(self.lf, "imported_raw", set()) or set()
         for n in names:
             if n == own:
                 ret = self.ret_type
@@ -1213,10 +1250,24 @@ class Emitter:
                 ret = type_of(self.fp_funcs[n], fp=True)
             else:
                 ret = "uint64_t"
-            if n in self.func_args:
-                out.append(f"extern {ret} {c_name(n)}({', '.join(self.func_args[n])});")
+            sigs = self.func_sigs.get(n, set())
+            asm = ""
+            alias = aliases.get(n)
+            if alias is None and n in imported_raw and c_name(n) != n:
+                alias = n
+            if alias is not None:
+                asm = ' __asm__("%s")' % alias.replace('"', '\\"')
+            if n in self.flex_funcs:
+                out.append(f"extern char {c_name(n)}[];")
+                continue
+            if len(sigs) == 1:
+                types = next(iter(sigs))
             else:
-                out.append(f"extern {ret} {c_name(n)}();")
+                types = ()
+            if types and "float" in types:
+                out.append(f"extern {ret} {c_name(n)}({', '.join(types)}){asm};")
+            else:
+                out.append(f"extern {ret} {c_name(n)}(){asm};")
         for g in globs:
             out.append(f"extern unsigned char {c_name(self.global_name(g))}[];")
         return out
@@ -1234,8 +1285,8 @@ class Emitter:
                                   for i, w in (float_params or {}).items()}
         self.float_param_names.update({f"a{i + 1}": w
                                        for i, w in (param_fp or {}).items()})
-        self.note_refs(body)
         self._note_fp_vars(body)
+        self.note_refs(body)
         if has_ret:
             wide = max((self._static_width(s.value) for s in _flat(body)
                         if isinstance(s, Return) and s.value is not None), default=0)

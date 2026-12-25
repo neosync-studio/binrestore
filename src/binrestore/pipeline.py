@@ -183,6 +183,7 @@ class Decompiler:
         self.code_map: Dict[str, List] = {"overlapping_code": [], "data": [],
                                           "sharedtail": [], "anchor": []}
         self.branch_overlaps: List[Tuple[int, int]] = []
+        self._probe_cache: dict = {}
         heartbeat("loaded", os.path.basename(path))
 
     def _build_display_globals(self) -> Dict[str, str]:
@@ -443,7 +444,8 @@ class Decompiler:
             lifted = Lifter(self.image, self.dis, self.image.bits,
                             strict=strict, abi=self.abi,
                             deadline=deadline,
-                            x87=(self.lang or "c").lower() == "c").lift_function(fn, cfg)
+                            x87=(self.lang or "c").lower() == "c",
+                            probe_cache=self._probe_cache).lift_function(fn, cfg)
         except TimeoutError as exc:
             note = (f"/* {fn.name} @ 0x{fn.start:x}: {exc}; "
                     "body omitted to keep the output valid */")

@@ -27,9 +27,9 @@ from dataclasses import dataclass, fields, is_dataclass
 from typing import Dict, List, Optional, Set
 
 from .ir import (
-    AddrOf, Assign, Binary, Call, CallStmt, Cast, Comment, Const, Expr, For, Global,
-    Goto, If, Label, Load, Reg, Return, Select, Stmt, Switch, Unary, Var, While,
-    walk_expr,
+    AddrOf, Assign, Binary, Break, Call, CallStmt, Cast, Comment, Const,
+    Continue, Expr, For, Global, Goto, If, Label, Load, Reg, Return, Select,
+    Stmt, Switch, Unary, Var, While, walk_expr,
 )
 
 
@@ -133,8 +133,16 @@ def _has_call(e: Optional[object]) -> bool:
     return any(isinstance(node, Call) for node in walk_expr(e))
 
 
-def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stmt]:
-    """Backward walk over one statement list, dropping dead local stores."""
+def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str],
+                loop_live: Optional[Set[str]] = None,
+                break_live: Optional[Set[str]] = None) -> List[Stmt]:
+    """Backward walk over one statement list, dropping dead local stores.
+
+    loop_live / break_live carry the variables live at a loop continue target
+    and after a loop break.  Without them, a store before a continue can be
+    killed by a later return arm and pruned even though the next iteration
+    reads it.
+    """
     out: List[Stmt] = []
     for s in reversed(body):
         if isinstance(s, Assign) and isinstance(s.dst, Var):
@@ -155,27 +163,35 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
         if isinstance(s, If):
             cond_reads = _reads(s.cond)
             then_live = set(live)
-            s.then_body = _prune_list(s.then_body, then_live, escaped)
+            s.then_body = _prune_list(s.then_body, then_live, escaped,
+                                      loop_live, break_live)
             else_live = set(live)
-            s.else_body = _prune_list(s.else_body, else_live, escaped)
+            s.else_body = _prune_list(s.else_body, else_live, escaped,
+                                      loop_live, break_live)
             live.update(cond_reads)
             live.update(then_live)
             live.update(else_live)
             out.append(s)
             continue
         if isinstance(s, While):
+            outer_live = set(live)
             loop_reads = _all_reads(s.body) | _reads(s.cond)
-            s.body = _prune_list(s.body, live | loop_reads, escaped)
+            loop_entry = outer_live | loop_reads
+            s.body = _prune_list(s.body, set(loop_entry), escaped,
+                                 loop_entry, outer_live)
             live.update(loop_reads)
             out.append(s)
             continue
         if isinstance(s, For):
+            outer_live = set(live)
             loop_reads = _all_reads(s.body) | _reads(s.cond)
             if s.step is not None:
                 loop_reads |= _all_reads([s.step])
             if s.init is not None:
                 loop_reads |= _all_reads([s.init])
-            s.body = _prune_list(s.body, live | loop_reads, escaped)
+            loop_entry = outer_live | loop_reads
+            s.body = _prune_list(s.body, set(loop_entry), escaped,
+                                 loop_entry, outer_live)
             live.update(loop_reads)
             out.append(s)
             continue
@@ -184,10 +200,12 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
             cases = []
             for values, case in s.cases:
                 case_live = set(live)
-                cases.append((values, _prune_list(case, case_live, escaped)))
+                cases.append((values, _prune_list(case, case_live, escaped,
+                                                  loop_live, break_live)))
                 merged |= case_live
             default_live = set(live)
-            s.default = _prune_list(s.default, default_live, escaped)
+            s.default = _prune_list(s.default, default_live, escaped,
+                                    loop_live, break_live)
             s.cases = cases
             live.update(_reads(s.value))
             live.update(merged)
@@ -200,6 +218,16 @@ def _prune_list(body: List[Stmt], live: Set[str], escaped: Set[str]) -> List[Stm
             continue
         if isinstance(s, Return):
             live.update(_reads(s.value))
+            out.append(s)
+            continue
+        if isinstance(s, Continue):
+            if loop_live is not None:
+                live.update(loop_live)
+            out.append(s)
+            continue
+        if isinstance(s, Break):
+            if break_live is not None:
+                live.update(break_live)
             out.append(s)
             continue
         if isinstance(s, Assign):

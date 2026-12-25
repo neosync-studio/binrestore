@@ -793,10 +793,31 @@ static inline br_u128 __v_andnps(br_u128 a, br_u128 b) /* dst = ~dst & src */
     return x.q;
 }
 
+static inline br_u128 __v_andnpd(br_u128 a, br_u128 b) /* dst = ~dst & src */
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.q = ~x.q & y.q;
+    return x.q;
+}
+
 static inline br_u128 __v_cmpunordss(br_u128 a, br_u128 b)
 {
     br_vec x = {.q = a}, y = {.q = b};
     x.d[0] = (x.f[0] != x.f[0] || y.f[0] != y.f[0]) ? 0xFFFFFFFFu : 0u;
+    return x.q;
+}
+
+static inline br_u128 __v_cmpnless(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.d[0] = !(x.f[0] <= y.f[0]) ? 0xFFFFFFFFu : 0u;
+    return x.q;
+}
+
+static inline br_u128 __v_cmpnlesd(br_u128 a, br_u128 b)
+{
+    br_vec x = {.q = a}, y = {.q = b};
+    x.qw[0] = !(x.df[0] <= y.df[0]) ? ~(uint64_t)0 : 0u;
     return x.q;
 }
 
