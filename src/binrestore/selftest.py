@@ -294,7 +294,7 @@ CASES = [
     ("mxcsr", SAMPLE_MXCSR, ["mxcsr", "(int32_t)"]),
     ("shift_carry", SAMPLE_SHIFT_CARRY, ["& 1"]),
     ("self_loop", SAMPLE_SELF_LOOP, ["do {", "+ 3"]),
-    ("pextrw", SAMPLE_PEXTRW, ["__v_pextrw(xmm0, 1)"]),
+    ("pextrw", SAMPLE_PEXTRW, ["__v_pextrw(br_v16_to_bits(a1), 1)"]),
     ("fp_lea", SAMPLE_FP_LEA, ["= a1"], ["&v", "(rbp -"]),
 ]
 

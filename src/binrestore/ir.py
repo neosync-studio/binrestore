@@ -62,6 +62,7 @@ class Var(Expr):
     name: str = ""
     width: int = 64
     is_param: bool = False
+    struct_kind: str = ""
 
     def __repr__(self):
         """Debug form, used by the tests and by traces, never by the emitter."""
@@ -170,10 +171,36 @@ class Call(Expr):
     refs: List[Expr] = field(default_factory=list)
     target_expr: Optional[Expr] = None
     fp_width: int = 0
+    abi_struct: str = ""
 
     def __repr__(self):
         """Debug form, used by the tests and by traces, never by the emitter."""
         return f"{self.target}(...)"
+
+
+@dataclass(eq=True)
+class StructField(Expr):
+    """One field of a small returned struct held in a local or call value."""
+
+    base: Optional[Expr] = None
+    field_name: str = "x"
+    width: int = 64
+    fp: bool = False
+
+    def __repr__(self):
+        return f"{self.base}.{self.field_name}"
+
+
+@dataclass(eq=True)
+class StructMake(Expr):
+    """Construct a small SysV-returned struct from its field values."""
+
+    kind: str = "sse2"
+    fields: List[Expr] = field(default_factory=list)
+    width: int = 128
+
+    def __repr__(self):
+        return f"<{self.kind} struct>"
 
 
 @dataclass(eq=True)
@@ -342,6 +369,11 @@ def walk_expr(e: Optional[Expr]):
         for r in e.refs:
             yield from walk_expr(r)
         yield from walk_expr(e.target_expr)
+    elif isinstance(e, StructField):
+        yield from walk_expr(e.base)
+    elif isinstance(e, StructMake):
+        for f in e.fields:
+            yield from walk_expr(f)
 
 
 def count_calls(stmts: List[Stmt]) -> List[Call]:

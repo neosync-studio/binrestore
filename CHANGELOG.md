@@ -10,6 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pro Preview release. Research code, not a stable product.
 
 ### Fixed
+- libc difftime now returns double in XMM0 instead of being declared as an
+  integer return, and open/fcntl/ioctl calls keep their explicit third mode
+  argument in recovered prototypes and calls.
+- SysV aggregate returns are recovered for {double,double} in XMM0/XMM1 and
+  {double,uint64_t} in XMM0/RAX, including direct calls, call+ret and
+  tail-jump forwarding wrappers, conditional returns and loop-carried
+  aggregates at -O0 through -Os. Scalar float-temporary loop returns keep
+  their integer return policy. 16-byte integer structs and F2/U3/I2/U1
+  aggregate paths are covered as well.
+- Verify script verify_round14_fixes.py covers aggregate wrappers, branches,
+  loops, callers, 128-bit integer structs and strict -Werror compilation
+  with 544 checks / 0 failed across five optimization levels, covering
+  aggregate loops and direct-call suffix updates (loopDX/sumcall/
+  condLoopDX/loopCondD2) plus call+ret/tail-jump wrappers. The same fixture
+  passes with -fstack-protector-all for every optimization level through
+  verify_round14_stack_protector.py (544 checks / 0 failed). Canary epilogues
+  no longer confuse return-lane classification, __stack_chk_fail calls are
+  treated as noreturn during target probing, DX lanes produced by
+  cvttsd2si/movq are recovered, and movq/movd moves from GPR or memory into
+  XMM registers keep their 64/32-bit return width.
 - SysV target argument, x87 return and mixed float/integer probes are cached
   across passes and across functions of one image. Recursive probing now has
   a 64-level depth cap and active-target guards; the 300-function libc sample

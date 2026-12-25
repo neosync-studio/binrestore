@@ -110,6 +110,21 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 #endif
 
 typedef unsigned __int128 br_u128;
+typedef unsigned char br_v16 __attribute__((vector_size(16)));
+typedef struct { double x; double y; } br_sse2;
+typedef struct { double x; uint64_t y; } br_sse_int;
+static inline br_u128 br_v16_to_bits(br_v16 v)
+{
+    union { br_v16 v; br_u128 u; } x;
+    x.v = v;
+    return x.u;
+}
+static inline br_v16 br_v16_from_bits(br_u128 u)
+{
+    union { br_v16 v; br_u128 u; } x;
+    x.u = u;
+    return x.v;
+}
 
 /* 128-bit division without relying on the compiler runtime helpers
  * (__udivti3/__umodti3).  Emitted code can define those very helpers, and a
@@ -345,6 +360,31 @@ static inline uint64_t br_f80_hi(long double v)
 {
     return (uint64_t)(br_f80_to_bits(v) >> 64);
 }
+static inline uint64_t br_fxam_status(long double v)
+{
+    br_u128 bits = br_f80_to_bits(v);
+    uint64_t lo = (uint64_t)bits;
+    uint64_t hi = (uint64_t)(bits >> 64);
+    int exp = (int)(hi & 0x7fffu);
+    int intbit = (int)((lo >> 63) & 1u);
+    uint64_t frac = lo & 0x7fffffffffffffffULL;
+    uint64_t cls;
+    if (exp == 0) {
+        if (!intbit && frac == 0) cls = 0x4000u;       /* zero */
+        else if (!intbit) cls = 0x4400u;              /* denormal */
+        else cls = 0;                                 /* pseudo-denormal */
+    } else if (exp == 0x7fff) {
+        if (intbit && frac == 0) cls = 0x500u;        /* infinity */
+        else if (!intbit && frac == 0) cls = 0;       /* pseudo-infinity */
+        else if (intbit) cls = 0x100u;                /* NaN */
+        else cls = 0;                                 /* pseudo-NaN */
+    } else {
+        cls = intbit ? 0x400u : 0;                    /* normal / unnormal */
+    }
+    if ((hi >> 15) & 1u) cls |= 0x200u;               /* C1 = sign */
+    return cls;
+}
+
 
 static inline long double br_f80_set_lo_ptr(void *p, uint64_t lo)
 {

@@ -33,7 +33,8 @@ from .disasm import (
 from .funcs import Function
 from .ir import (
     AddrOf, Assign, AsmHint, Binary, Call, CallStmt, Cast, Comment, Const, Expr, Global,
-    Goto, Load, Return, Select, Stmt, Switch, Unary, Var, walk_expr,
+    Goto, If, Load, Return, Select, Stmt, StructField, StructMake, Switch, Unary, Var,
+    While, For, walk_expr,
 )
 from .loader import Image
 from .naming import c_ident
@@ -92,12 +93,12 @@ _LIBC_MATH_1D = (
     "tanh", "asinh", "acosh", "atanh", "exp", "exp2", "expm1", "exp10",
     "log", "log2", "log10", "log1p", "logb", "floor", "ceil", "trunc",
     "round", "rint", "nearbyint", "cbrt", "fabs", "erf", "erfc", "lgamma",
-    "tgamma", "j0", "j1", "y0", "y1", "significand",
+    "tgamma", "gamma", "j0", "j1", "y0", "y1", "significand",
 )
 _LIBC_MATH_1F = tuple(n + "f" for n in _LIBC_MATH_1D)
 _LIBC_MATH_2D = (
     "pow", "atan2", "fmod", "fdim", "hypot", "copysign", "fmin", "fmax",
-    "remainder", "nextafter",
+    "remainder", "nextafter", "drem", "scalb",
 )
 _LIBC_MATH_2F = tuple(n + "f" for n in _LIBC_MATH_2D)
 _LIBC_MATH_3D = ("fma",)
@@ -120,48 +121,247 @@ for _n in _LIBC_MATH_3F:
 # at -O1 and above has no signature source at all and is emitted as a
 # zero-argument function; the generic fallback also forwards stale argument
 # registers as trailing call arguments.
-_LIBC_C_0 = ("abort", "rand", "clock", "getpid", "getchar")
+
+_LIBC_C_0 = (
+    "__ctype_b_loc", "__ctype_get_mb_cur_max", "__ctype_tolower_loc",
+    "__ctype_toupper_loc", "__errno_location", "__h_errno_location",
+    "__libc_current_sigrtmax", "__libc_current_sigrtmin", "__stack_chk_fail",
+    "__stack_chk_fail_local", "abort", "clearenv",
+    "clock", "drand48", "endhostent", "endnetent", "endnetgrent",
+    "endprotoent", "endrpcent", "endservent", "endusershell", "fork",
+    "get_avphys_pages", "get_nprocs", "get_nprocs_conf", "get_phys_pages",
+    "getchar", "getchar_unlocked", "getdtablesize", "getegid", "geteuid",
+    "getgid", "gethostid", "getlogin", "getpagesize", "getpgrp", "getpid",
+    "getppid", "getuid", "getusershell", "getwchar", "localeconv", "lrand48",
+    "mrand48", "munlockall", "pause", "pthread_self", "pthread_testcancel",
+    "rand", "random", "sched_getcpu", "sched_yield", "setpgrp", "setsid",
+    "setusershell", "siggetmask", "sync", "tmpfile", "ttyslot", "tzset",
+    "vfork", "vhangup",
+)
+
 _LIBC_C_1 = (
-    "strlen", "malloc", "free", "puts", "putchar", "atoi", "atol", "atoll",
-    "getenv", "fclose", "srand", "exit", "system", "perror", "unlink",
-    "remove", "time", "localtime", "gmtime", "mktime", "abs", "labs",
-    "llabs", "isdigit", "isalpha", "isalnum", "isspace", "toupper",
-    "tolower", "strdup", "fileno", "rewind", "ferror", "feof",
-    "fgetc", "getc", "fflush", "ftell", "close", "dup", "pipe",
-    "strerror", "strsignal", "putenv", "imaxabs",
+    "_Exit", "_IO_getc", "_IO_puts", "__fpurge", "__freading", "__fwriting",
+    "__getpgid", "__pthread_register_cancel", "__pthread_unregister_cancel",
+    "__pthread_unwind_next", "__sched_cpualloc", "__sched_cpufree", "__uflow",
+    "__underflow", "_exit", "_setjmp", "a64l", "abs", "acct", "alarm",
+    "alloca", "asctime", "at_quick_exit", "atexit", "atoi", "atol", "atoll",
+    "basename", "brk", "btowc", "canonicalize_file_name", "cfgetispeed",
+    "cfgetospeed", "cfmakeraw", "chdir", "chroot", "clearerr",
+    "clearerr_unlocked", "close", "closedir", "closefrom", "ctermid", "ctime",
+    "dirfd", "dirname", "dlclose", "dup", "duplocale", "dysize", "endmntent",
+    "epoll_create", "epoll_create1", "exit", "fchdir", "fclose", "fdatasync",
+    "fdopendir", "feof", "feof_unlocked", "ferror", "ferror_unlocked",
+    "fflush", "fflush_unlocked", "ffs", "ffsl", "ffsll", "fgetc",
+    "fgetc_unlocked", "fgetwc", "fileno", "fileno_unlocked", "flockfile",
+    "free", "freeaddrinfo", "freeifaddrs", "freelocale", "fsync", "ftell",
+    "ftello", "ftrylockfile", "funlockfile", "gai_strerror", "getauxval",
+    "getc", "getc_unlocked", "getcontext", "getdate", "getenv", "getgrgid",
+    "getgrnam", "gethostbyname", "getifaddrs", "getmntent", "getnetbyname",
+    "getpass", "getpgid", "getprotobyname", "getprotobynumber", "getpwnam",
+    "getpwuid", "gets", "getsid", "getw", "getwc", "getwd", "globfree",
+    "gmtime", "grantpt", "gsignal", "herror", "hstrerror", "htonl", "htons",
+    "iconv_close", "if_nametoindex", "imaxabs", "inet_addr", "inotify_init1",
+    "isalnum", "isalpha", "isatty", "isblank", "iscntrl", "isdigit",
+    "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper",
+    "isxdigit", "jrand48", "l64a", "labs", "lcong48", "llabs", "localtime",
+    "malloc", "malloc_usable_size", "mbsinit", "mkdtemp", "mkstemp", "mktemp",
+    "mktime", "mlockall", "nice", "nl_langinfo", "nrand48", "ntohl", "ntohs",
+    "opendir", "pclose", "perror", "personality", "pipe", "posix_openpt",
+    "pthread_attr_destroy", "pthread_attr_init", "pthread_barrier_destroy",
+    "pthread_barrier_wait", "pthread_barrierattr_destroy",
+    "pthread_barrierattr_init", "pthread_cancel", "pthread_cond_broadcast",
+    "pthread_cond_destroy", "pthread_cond_signal", "pthread_condattr_destroy",
+    "pthread_condattr_init", "pthread_detach", "pthread_exit",
+    "pthread_getspecific", "pthread_key_delete", "pthread_mutex_consistent",
+    "pthread_mutex_destroy", "pthread_mutex_lock", "pthread_mutex_trylock",
+    "pthread_mutex_unlock", "pthread_mutexattr_destroy",
+    "pthread_mutexattr_init", "pthread_rwlock_destroy",
+    "pthread_rwlock_rdlock", "pthread_rwlock_tryrdlock",
+    "pthread_rwlock_trywrlock", "pthread_rwlock_unlock",
+    "pthread_rwlock_wrlock", "pthread_rwlockattr_destroy",
+    "pthread_rwlockattr_init", "pthread_spin_destroy", "pthread_spin_lock",
+    "pthread_spin_trylock", "pthread_spin_unlock", "ptsname", "putchar",
+    "putchar_unlocked", "putenv", "puts", "putwchar", "pvalloc", "quick_exit",
+    "raise", "rand_r", "readdir", "reboot", "regfree", "remove", "revoke",
+    "rewind", "rewinddir", "rmdir", "rpmatch", "rresvport", "sbrk",
+    "sched_get_priority_max", "sched_get_priority_min", "sched_getscheduler",
+    "secure_getenv", "seed48", "sem_close", "sem_destroy", "sem_post",
+    "sem_trywait", "sem_unlink", "sem_wait", "setcontext", "setegid",
+    "seteuid", "setfsgid", "setfsuid", "setgid", "sethostent", "sethostid",
+    "setlinebuf", "setlogin", "setnetent", "setnetgrent", "setprotoent",
+    "setrpcent", "setservent", "setstate", "setuid", "shm_unlink", "shmdt",
+    "sigblock", "sigemptyset", "sigfillset", "sigpending", "sigsetmask",
+    "sigsuspend", "sleep", "sockatmark", "srand", "srand48", "srandom",
+    "strdup", "strerror", "strerrordesc_np", "strerrorname_np", "strlen",
+    "strsignal", "swapoff", "sysconf", "sysinfo", "system", "tcgetpgrp",
+    "telldir", "textdomain", "time", "timegm", "timer_delete",
+    "timer_getoverrun", "tmpnam", "tmpnam_r", "tolower", "toupper", "ttyname",
+    "umask", "umount", "uname", "unlink", "unlockpt", "unsetenv", "unshare",
+    "uselocale", "usleep", "valloc", "wait", "wcsdup", "wcslen", "wctob",
 )
+
 _LIBC_C_2 = (
-    "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strncat",
-    "strchr", "strrchr", "strstr", "strspn", "strcspn", "strcoll",
-    "strtok", "fopen", "fdopen", "fputs", "putc", "fputc", "calloc",
-    "realloc", "difftime", "strcasecmp", "strncasecmp", "strndup",
-    "strnlen", "stpcpy", "stpncpy", "bzero", "access", "fgetpos",
-    "fsetpos", "stat", "lstat", "mkdir", "chmod", "vprintf",
+    "_IO_putc", "__fsetlocking", "__overflow", "__sched_cpucount", "__stpcpy",
+    "__sysv_signal", "access", "aligned_alloc", "asctime_r", "backtrace",
+    "backtrace_symbols", "bindtextdomain", "bzero", "calloc", "cfsetispeed",
+    "cfsetospeed", "chmod", "clock_getcpuclockid", "clock_getres",
+    "clock_gettime", "clock_settime", "creat", "crypt", "ctime_r", "daemon",
+    "difftime", "div", "dl_iterate_phdr", "dladdr", "dlopen", "dlsym", "dup2",
+    "eventfd", "execv", "execvp", "explicit_bzero", "fchmod", "fdopen",
+    "fgetpos", "flock", "fopen", "fopen64", "fpathconf", "fputc",
+    "fputc_unlocked", "fputs", "fputs_unlocked", "fputwc", "fputws",
+    "fsetpos", "fstat", "fstatfs", "fstatvfs", "ftruncate", "fwide", "getcpu",
+    "getcwd", "getdomainname", "getentropy", "getgroups", "gethostbyname2",
+    "gethostname", "getitimer", "getloadavg", "getlogin_r", "getnetbyaddr",
+    "getpriority", "getrlimit", "getrusage", "getservbyname", "getservbyport",
+    "gettimeofday", "gmtime_r", "hasmntopt", "iconv_open", "if_indextoname",
+    "imaxdiv", "index", "initgroups", "inotify_rm_watch", "isfdtype", "kill",
+    "killpg", "lchmod", "ldiv", "link", "listen", "lldiv", "localtime_r",
+    "longjmp", "lstat", "mallopt", "mblen", "memalign", "memfrob", "mkdir",
+    "mkfifo", "mkostemp", "mkstemps", "mlock", "msgget", "munlock", "munmap",
+    "nanosleep", "nl_langinfo_l", "open_memstream", "open_wmemstream",
+    "pathconf", "pipe2", "popen", "psiginfo", "psignal",
+    "pthread_attr_getdetachstate", "pthread_attr_getguardsize",
+    "pthread_attr_getinheritsched", "pthread_attr_getschedpolicy",
+    "pthread_attr_getscope", "pthread_attr_getstackaddr",
+    "pthread_attr_getstacksize", "pthread_attr_setdetachstate",
+    "pthread_attr_setguardsize", "pthread_attr_setinheritsched",
+    "pthread_attr_setschedpolicy", "pthread_attr_setscope",
+    "pthread_attr_setstackaddr", "pthread_attr_setstacksize",
+    "pthread_barrierattr_getpshared", "pthread_barrierattr_setpshared",
+    "pthread_cond_init", "pthread_cond_wait", "pthread_condattr_getclock",
+    "pthread_condattr_getpshared", "pthread_condattr_setclock",
+    "pthread_condattr_setpshared", "pthread_equal", "pthread_getcpuclockid",
+    "pthread_join", "pthread_key_create", "pthread_kill",
+    "pthread_mutex_getprioceiling", "pthread_mutex_init",
+    "pthread_mutexattr_getprioceiling", "pthread_mutexattr_getprotocol",
+    "pthread_mutexattr_getpshared", "pthread_mutexattr_getrobust",
+    "pthread_mutexattr_gettype", "pthread_mutexattr_setprioceiling",
+    "pthread_mutexattr_setprotocol", "pthread_mutexattr_setpshared",
+    "pthread_mutexattr_setrobust", "pthread_mutexattr_settype",
+    "pthread_once", "pthread_rwlock_init", "pthread_rwlockattr_getkind_np",
+    "pthread_rwlockattr_getpshared", "pthread_rwlockattr_setkind_np",
+    "pthread_rwlockattr_setpshared", "pthread_setcancelstate",
+    "pthread_setcanceltype", "pthread_setschedprio", "pthread_setspecific",
+    "pthread_spin_init", "putc", "putc_unlocked", "putw", "putwc",
+    "rawmemchr", "realloc", "realpath", "rename", "rindex", "rresvport_af",
+    "sched_getparam", "sched_setparam", "seekdir", "sem_getvalue", "setbuf",
+    "setdomainname", "setgroups", "sethostname", "setlocale", "setmntent",
+    "setns", "setpgid", "setregid", "setreuid", "setrlimit", "shutdown",
+    "sigaddset", "sigaltstack", "sigdelset", "siginterrupt", "sigismember",
+    "siglongjmp", "signal", "sigwait", "sigwaitinfo", "ssignal", "stat",
+    "statfs", "statvfs", "stpcpy", "strcasecmp", "strcasestr", "strcat",
+    "strchr", "strchrnul", "strcmp", "strcoll", "strcpy", "strcspn",
+    "strerror_l", "strndup", "strnlen", "strpbrk", "strrchr", "strsep",
+    "strspn", "strstr", "strtok", "strverscmp", "swapcontext", "swapon",
+    "symlink", "tcgetattr", "tcsetpgrp", "tempnam", "timerfd_create",
+    "timerfd_gettime", "truncate", "twalk", "ualarm", "umount2", "ungetc",
+    "ungetwc", "vprintf", "vwarn", "vwarnx", "vwprintf", "vwscanf", "wcpcpy",
+    "wcscasecmp", "wcscat", "wcschr", "wcscmp", "wcscoll", "wcscpy",
+    "wcscspn", "wcsnlen", "wcspbrk", "wcsrchr", "wcsspn", "wcsstr", "wcstod",
+    "wcstold", "wctomb",
 )
+
 _LIBC_C_3 = (
-    "memcpy", "memmove", "memset", "memcmp", "memchr", "strtol",
-    "strtoul", "strtoll", "strtoull", "fseek", "bcmp", "mempcpy",
-    "strtok_r", "strxfrm", "read", "write", "lseek", "fgets",
-    "freopen", "getline", "setenv",
+    "__assert", "__mbrlen", "__memcmpeq", "__stpncpy", "__strtok_r", "accept",
+    "backtrace_symbols_fd", "bcmp", "bcopy", "bind", "c16rtomb", "c32rtomb",
+    "chown", "confstr", "connect", "dcgettext", "dlvsym", "dup3", "execve",
+    "fchown", "fexecve", "fgets", "fgets_unlocked", "fgetws", "fmemopen",
+    "fnmatch", "freopen", "freopen64", "fseek", "fseeko", "fseeko64", "ftw",
+    "gethostbyaddr", "getline", "getnetgrent", "getopt", "getpeername",
+    "getrandom", "getsockname", "getsubopt", "inet_pton", "initstate",
+    "inotify_add_watch", "klogctl", "lchown", "lockf", "lseek", "madvise",
+    "mbrlen", "mbstowcs", "mbtowc", "memchr", "memcmp", "memcpy", "memmove",
+    "mempcpy", "memrchr", "memset", "mincore", "mkdirat", "mkfifoat", "mknod",
+    "mprotect", "msgctl", "msync", "newlocale", "posix_fallocate",
+    "posix_madvise", "posix_memalign", "pthread_attr_getstack",
+    "pthread_attr_setstack", "pthread_barrier_init",
+    "pthread_mutex_setprioceiling", "pthread_sigmask", "read", "readlink",
+    "readv", "reallocarray", "recvmsg", "regcomp", "sched_getaffinity",
+    "sched_setaffinity", "sched_setscheduler", "sem_init", "semget", "semop",
+    "sendmsg", "setbuffer", "setenv", "setitimer", "setpriority", "shm_open",
+    "shmat", "shmctl", "shmget", "sigaction", "signalfd", "sigprocmask",
+    "sigqueue", "sigtimedwait", "socket", "stpncpy", "strcasecmp_l",
+    "strcoll_l", "strerror_r", "strncasecmp", "strncat", "strncmp", "strncpy",
+    "strptime", "strtod_l", "strtof_l", "strtoimax", "strtok_r", "strtol",
+    "strtold_l", "strtoll", "strtoq", "strtoul", "strtoull", "strtoumax",
+    "strtouq", "strxfrm", "symlinkat", "tcsetattr", "tdelete", "tfind",
+    "tsearch", "ttyname_r", "unlinkat", "verr", "verrx", "vfwprintf",
+    "vfwscanf", "vswscanf", "waitpid", "wcpncpy", "wcrtomb", "wcscasecmp_l",
+    "wcscoll_l", "wcsncasecmp", "wcsncat", "wcsncmp", "wcsncpy", "wcstod_l",
+    "wcstof_l", "wcstok", "wcstol", "wcstold_l", "wcstoll", "wcstombs",
+    "wcstoul", "wcstoull", "wcsxfrm", "wmemchr", "wmemcmp", "wmemcpy",
+    "wmemmove", "wmemset", "write", "writev",
 )
-_LIBC_C_4 = ("fread", "fwrite", "qsort", "pread", "pwrite", "memmem",
-             "scandir", "strftime", "getdelim")
-_LIBC_C_5 = ("bsearch", "qsort_r")
-for _n in _LIBC_C_0:
-    LIBC_FP_SIGS.setdefault(_n, (0, (), (), 0))
-for _n in _LIBC_C_1:
-    LIBC_FP_SIGS.setdefault(_n, (1, (), (), 0))
-for _n in _LIBC_C_2:
-    LIBC_FP_SIGS.setdefault(_n, (2, (), (), 0))
-for _n in _LIBC_C_3:
-    LIBC_FP_SIGS.setdefault(_n, (3, (), (), 0))
-for _n in _LIBC_C_4:
-    LIBC_FP_SIGS.setdefault(_n, (4, (), (), 0))
-for _n in _LIBC_C_5:
-    LIBC_FP_SIGS.setdefault(_n, (5, (), (), 0))
+
+_LIBC_C_4 = (
+    "__assert_fail", "__assert_perror_fail", "accept4", "clock_nanosleep",
+    "epoll_ctl", "epoll_wait", "faccessat", "fchmodat", "fread",
+    "fread_unlocked", "fstatat", "fwrite", "fwrite_unlocked", "getaddrinfo",
+    "getdelim", "getdirentries", "getgrouplist", "glob", "inet_ntop",
+    "innetgr", "iruserok", "mbrtoc16", "mbrtoc32", "mbrtowc", "mbsrtowcs",
+    "memccpy", "memmem", "mknodat", "mremap", "msgsnd", "nftw",
+    "posix_fadvise", "pread", "preadv", "prlimit", "profil", "pthread_create",
+    "ptrace", "pwrite", "pwritev", "qsort", "readlinkat", "recv", "renameat",
+    "ruserok", "scandir", "send", "setvbuf", "socketpair", "strftime",
+    "strncasecmp_l", "strxfrm_l", "timerfd_settime", "utimensat", "verror",
+    "vswprintf", "wcsncasecmp_l", "wcsrtombs", "wcsxfrm_l",
+)
+
+_LIBC_C_5 = (
+    "bsearch", "dcngettext", "epoll_pwait", "fchownat", "getnetgrent_r",
+    "getopt_long", "getopt_long_only", "getpwuid_r", "getsockopt", "iconv",
+    "iruserok_af", "lfind", "linkat", "lsearch", "mbsnrtowcs", "mount",
+    "msgrcv", "qsort_r", "regexec", "ruserok_af", "select", "setsockopt",
+    "wcsnrtombs",
+)
+
+_LIBC_C_6 = (
+    "__vsnprintf_chk", "mmap", "process_vm_readv", "process_vm_writev",
+    "pselect", "rcmd", "recvfrom", "rexec", "sendto", "verror_at_line",
+)
+
+_LIBC_C_7 = (
+    "getnameinfo", "rcmd_af", "rexec_af",
+)
+
+for _arity, _names in (
+    (0, _LIBC_C_0), (1, _LIBC_C_1), (2, _LIBC_C_2),
+    (3, _LIBC_C_3), (4, _LIBC_C_4), (5, _LIBC_C_5),
+    (6, _LIBC_C_6), (7, _LIBC_C_7),
+):
+    for _n in _names:
+        LIBC_FP_SIGS.setdefault(_n, (_arity, (), (), 0))
 LIBC_FP_SIGS["atof"] = (1, (), (), 64)
 LIBC_FP_SIGS["strtod"] = (2, (), (), 64)
 LIBC_FP_SIGS["strtof"] = (2, (), (), 32)
+LIBC_FP_SIGS["drand48"] = (0, (), (), 64)
+LIBC_FP_SIGS["erand48"] = (1, (), (), 64)
+LIBC_FP_SIGS["nan"] = (1, (), (), 64)
+LIBC_FP_SIGS["nanf"] = (1, (), (), 32)
+LIBC_FP_SIGS["wcstod"] = (2, (), (), 64)
+LIBC_FP_SIGS["wcstof"] = (2, (), (), 32)
+LIBC_FP_SIGS["strtod_l"] = (3, (), (), 64)
+LIBC_FP_SIGS["strtof_l"] = (3, (), (), 32)
+LIBC_FP_SIGS["wcstod_l"] = (3, (), (), 64)
+LIBC_FP_SIGS["wcstof_l"] = (3, (), (), 32)
+LIBC_FP_SIGS.setdefault("__longjmp_chk", (2, (), (), 0))
+LIBC_FP_SIGS["finite"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["finitef"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["isinf"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["isinff"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["isnan"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["isnanf"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["signbit"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["signbitf"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["fpclassify"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["fpclassifyf"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["issignaling"] = (0, (64,), (("F", 0),), 0)
+LIBC_FP_SIGS["issignalingf"] = (0, (32,), (("F", 0),), 0)
+LIBC_FP_SIGS["iseqsig"] = (0, (64, 64), (("F", 0), ("F", 1)), 0)
+LIBC_FP_SIGS["iseqsigf"] = (0, (32, 32), (("F", 0), ("F", 1)), 0)
+# difftime takes two integer time_t values but returns a double in XMM0.
+LIBC_FP_SIGS["difftime"] = (2, (), (), 64)
 
 # Floating-point math entry points that return an integer value in RAX.
 for _n in ("lround", "llround", "lrint", "llrint", "ilogb"):
@@ -191,6 +391,15 @@ LIBC_MIXED_FP_SIGS = {
     "modff": (1, (32,), (("F", 0), ("I", 0)), 32),
     "remquof": (1, (32, 32), (("F", 0), ("F", 1), ("I", 0)), 32),
     "sincosf": (2, (32,), (("F", 0), ("I", 0), ("I", 1)), 0),
+    "lgamma_r": (1, (64,), (("F", 0), ("I", 0)), 64),
+    "lgammaf_r": (1, (32,), (("F", 0), ("I", 0)), 32),
+    "ecvt": (3, (64,), (("F", 0), ("I", 0), ("I", 1), ("I", 2)), 0),
+    "fcvt": (3, (64,), (("F", 0), ("I", 0), ("I", 1), ("I", 2)), 0),
+    "gcvt": (2, (64,), (("F", 0), ("I", 0), ("I", 1)), 0),
+    "ecvt_r": (5, (64,), (("F", 0), ("I", 0), ("I", 1), ("I", 2),
+                          ("I", 3), ("I", 4)), 0),
+    "fcvt_r": (5, (64,), (("F", 0), ("I", 0), ("I", 1), ("I", 2),
+                          ("I", 3), ("I", 4)), 0),
 }
 LIBC_FP_SIGS.update(LIBC_MIXED_FP_SIGS)
 
@@ -200,6 +409,30 @@ for _n in ("__strcpy_chk", "__strcat_chk", "__stpcpy_chk"):
 for _n in ("__memcpy_chk", "__memmove_chk", "__memset_chk",
            "__strncpy_chk", "__strncat_chk", "__stpncpy_chk"):
     LIBC_FP_SIGS.setdefault(_n, (4, (), (), 0))
+for _n in ("__open_2", "__open64_2"):
+    LIBC_FP_SIGS.setdefault(_n, (2, (), (), 0))
+for _n in ("__openat_2", "__openat64_2"):
+    LIBC_FP_SIGS.setdefault(_n, (3, (), (), 0))
+for _n, _arity in (
+        ("__fgets_chk", 4), ("__fgets_unlocked_chk", 4),
+        ("__getdelim", 4), ("__readlink_chk", 4),
+        ("__readlinkat_chk", 5), ("__realpath_chk", 3),
+        ("__getcwd_chk", 3), ("__gethostname_chk", 3),
+        ("__confstr_chk", 4), ("__getgroups_chk", 3),
+        ("__fread_chk", 5), ("__fread_unlocked_chk", 5),
+        ("__poll_chk", 4), ("__pread_chk", 5), ("__pread64_chk", 5),
+        ("__pwrite_chk", 5), ("__pwrite64_chk", 5),
+        ("__recv_chk", 5), ("__recvfrom_chk", 7), ("__read_chk", 4),
+        ("__mempcpy_chk", 4), ("__ttyname_r_chk", 3),
+        ("__getlogin_r_chk", 3), ("__explicit_bzero_chk", 3)):
+    LIBC_FP_SIGS.setdefault(_n, (_arity, (), (), 0))
+for _n, _arity in (
+        ("vfprintf", 3), ("vsprintf", 3), ("vsnprintf", 4),
+        ("vdprintf", 3), ("vasprintf", 3), ("vscanf", 2),
+        ("vfscanf", 3), ("vsscanf", 3), ("__vprintf_chk", 3),
+        ("__vfprintf_chk", 4), ("__vdprintf_chk", 4),
+        ("__vsprintf_chk", 5), ("__vasprintf_chk", 4)):
+    LIBC_FP_SIGS.setdefault(_n, (_arity, (), (), 0))
 
 # Variadic libc entry points: value is the number of fixed integer argument
 # registers.  Extra integer/SSE registers are forwarded only when they carry
@@ -209,10 +442,26 @@ LIBC_VARARGS_SIGS = {
     "fprintf": 2, "dprintf": 2, "sprintf": 2, "asprintf": 2, "syslog": 2,
     "snprintf": 3,
     "__printf_chk": 2, "__asprintf_chk": 3, "__fprintf_chk": 3,
+    "__syslog_chk": 3,
     "__dprintf_chk": 3, "__sprintf_chk": 4, "__snprintf_chk": 5,
     "scanf": 1, "fscanf": 2, "sscanf": 2,
     "__isoc99_scanf": 1, "__isoc99_fscanf": 2, "__isoc99_sscanf": 2,
-    "open": 2, "open64": 2, "fcntl": 2, "ioctl": 2,
+    "open": 2, "open64": 2, "openat": 3, "openat64": 3,
+    "fcntl": 2, "ioctl": 2,
+    "err": 2, "errx": 2, "warn": 1, "warnx": 1,
+    "error": 3, "error_at_line": 6, "syscall": 1,
+    "execl": 2, "execlp": 2, "execle": 2,
+    "wprintf": 1, "fwprintf": 2, "swprintf": 3,
+    "wscanf": 1, "fwscanf": 2, "swscanf": 2,
+}
+
+# Variadic libc entry points whose optional integer argument is commonly
+# forwarded untouched by a wrapper.  In a pure thunk RDI/RSI/RDX still hold
+# the incoming arguments at -O1 and above, so RDX is a real third parameter
+# even though no instruction inside the wrapper mentions it.
+LIBC_VARARGS_OPTIONAL_INT = {
+    "open": 3, "open64": 3, "openat": 4, "openat64": 4,
+    "fcntl": 3, "ioctl": 3, "syscall": 6,
 }
 
 # Long double math entry points: arguments are passed on the stack as
@@ -225,6 +474,54 @@ for _n in _LIBC_MATH_2D:
     LIBC_LD_SIGS[_n + "l"] = ("L", "L")
 for _n in _LIBC_MATH_3D:
     LIBC_LD_SIGS[_n + "l"] = ("L", "L", "L")
+LIBC_LD_SIGS["nexttowardl"] = ("L", "L")
+
+# Mixed long-double and integer/SSE entry points.  Categories follow source
+# order and describe the ABI classes passed to the callee.  The first map
+# returns long double in ST0; the second returns an integer/pointer in RAX.
+LIBC_LD_MIXED_SIGS = {
+    "frexpl": (("L", "I"), "L"),
+    "ldexpl": (("L", "I"), "L"),
+    "modfl": (("L", "I"), "L"),
+    "scalbnl": (("L", "I"), "L"),
+    "scalblnl": (("L", "I"), "L"),
+    "lgammal_r": (("L", "I"), "L"),
+    "jnl": (("I", "L"), "L"),
+    "ynl": (("I", "L"), "L"),
+    "remquol": (("L", "L", "I"), "L"),
+    "nexttoward": (("F64", "L"), 64),
+    "nexttowardf": (("F32", "L"), 32),
+}
+LIBC_LD_IN_SIGS = {
+    "signbitl": ("L",),
+    "fpclassifyl": ("L",),
+    "issignalingl": ("L",),
+    "iseqsigl": ("L", "L"),
+    "finitel": ("L",),
+    "isinfl": ("L",),
+    "isnanl": ("L",),
+    "ilogbl": ("L",),
+    "lrintl": ("L",),
+    "llrintl": ("L",),
+    "lroundl": ("L",),
+    "llroundl": ("L",),
+    "qecvt": ("L", "I", "I", "I"),
+    "qfcvt": ("L", "I", "I", "I"),
+    "qgcvt": ("L", "I", "I"),
+    "qecvt_r": ("L", "I", "I", "I", "I", "I"),
+    "qfcvt_r": ("L", "I", "I", "I", "I", "I"),
+}
+
+# libc entry points that take ordinary register arguments and return a
+# long double in x87 ST0.  Values use the same tuple layout as the FP
+# signatures: (integer argument count, SSE widths, call order).
+LIBC_LD_INT_SIGS = {
+    "strtold": (2, (), ()),
+    "wcstold": (2, (), ()),
+    "strtold_l": (3, (), ()),
+    "wcstold_l": (3, (), ()),
+    "nanl": (1, (), ()),
+}
 
 PREFIX_MNEMS = {"lock", "bnd", "rep", "repe", "repne", "xacquire", "xrelease", "notrack"}
 
@@ -265,7 +562,7 @@ X87_MNEMS = {
     "fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr",
     "fcom", "fcomp", "fcomi", "fcomip", "fcompi", "fucom", "fucomp", "fucomi",
     "fucomip", "fucompi",
-    "fabs", "fchs", "fsqrt", "fld1", "fldz", "fldpi",
+    "fabs", "fchs", "fsqrt", "fxam", "fld1", "fldz", "fldpi",
     "fcmovb", "fcmove", "fcmovbe", "fcmovu",
     "fcmovnb", "fcmovne", "fcmovnbe", "fcmovnu",
 }
@@ -347,6 +644,7 @@ class LiftedFunction:
     ret_expr: Optional[Expr] = None
     params_used: List[int] = field(default_factory=list)
     float_params: Dict[int, int] = field(default_factory=dict)
+    vector_params: Dict[int, int] = field(default_factory=dict)
     ret_fp: Optional[int] = None
     unmodeled: List[Tuple[int, str, str]] = field(default_factory=list)
     abi_name: str = ""
@@ -358,6 +656,7 @@ class LiftedFunction:
     frame_size: int = 0
     import_aliases: Dict[str, str] = field(default_factory=dict)
     imported_raw: Set[str] = field(default_factory=set)
+    struct_ret: str = ""
 
 
 def sar_mask(width: int) -> int:
@@ -393,6 +692,16 @@ class Lifter:
         self._ret_fp_cache = {}
         self._x87_ret_cache = {}
         self._target_sig_cache = {}
+        self._ret128_cache = {}
+        self._ret_struct_cache = {}
+        self._ret_struct_active: Set[int] = set()
+        self._i128_raw = False
+        self._ret_rdx_map: Dict[int, Optional[Expr]] = {}
+        self._ret_xmm0_map: Dict[int, Optional[Expr]] = {}
+        self._ret_xmm1_map: Dict[int, Optional[Expr]] = {}
+        self._ret_xmm0_written: Dict[int, bool] = {}
+        self._ret_rax_map: Dict[int, Optional[Expr]] = {}
+        self.struct_ret = ""
         self._reg_mention_fn = None
         self._reg_first_addr: Dict[str, int] = {}
         self._target_stack_cache = {}
@@ -415,7 +724,10 @@ class Lifter:
                 "x87_ret": {},
                 "target_sig": {},
                 "target_stack": {},
+                "ret128": {},
+                "ret_struct": {},
             }
+            bundle.setdefault("ret_struct", {})
             self._probe_cache[key] = bundle
         self._probe_cache_key = key
         self._sysv_sig_cache = bundle["sysv"]
@@ -425,6 +737,8 @@ class Lifter:
         self._x87_ret_cache = bundle["x87_ret"]
         self._target_sig_cache = bundle["target_sig"]
         self._target_stack_cache = bundle["target_stack"]
+        self._ret128_cache = bundle["ret128"]
+        self._ret_struct_cache = bundle["ret_struct"]
 
     def lift_function(self, fn: Function, cfg: CFG) -> LiftedFunction:
         """Lift a whole function: find merge registers, then walk every block."""
@@ -495,6 +809,7 @@ class Lifter:
                             and (prev.mnem or "").lower() not in ("cmp", "test")):
                         self._canary_addrs.add(prev.addr)
 
+        self._i128_raw_evidence = self._i128_raw_scan(cfg)
         lifted = self._lift_passes(cfg)
         carried = self._loop_carried(cfg, lifted) | self._merge_regs(cfg, lifted)
         if carried:
@@ -502,7 +817,10 @@ class Lifter:
             self.regvars = {}
             lifted = self._lift_passes(cfg)
 
+        self._fix_vector_returns(lifted)
         self._fix_float_returns(lifted)
+        self._fix_int128_returns(lifted)
+        self._fix_struct_returns(lifted)
         if self.fp_ret_width in (32, 64):
             for lb in lifted.values():
                 for s in lb.stmts:
@@ -521,11 +839,13 @@ class Lifter:
             first_lifted = lifted.get(first_block.id) if first_block else None
             if first_lifted is not None:
                 first_lifted.stmts[:0] = list(self._stack_alias_inits)
+        self._trim_unused_trailing_params(lifted)
         return LiftedFunction(
             fn=fn, cfg=cfg, blocks=lifted, stackvars=self.stackvars,
             globals=self.globals, ret_expr=ret_expr,
             params_used=sorted(self.params_used),
             float_params=dict(self.float_params),
+            vector_params=dict(self.vector_params),
             ret_fp=self.fp_ret_width,
             unmodeled=list(self.unmodeled),
             abi_name=self.abi.name,
@@ -537,6 +857,7 @@ class Lifter:
             frame_size=self._frame_array_size,
             import_aliases=dict(self._import_aliases),
             imported_raw=set(self._imported_raw),
+            struct_ret=getattr(self, "struct_ret", "") or "",
         )
 
     @staticmethod
@@ -1266,6 +1587,11 @@ class Lifter:
         self.uses_fp = bool(getattr(self, "_frame_uses_fp", False))
         self._wb_seq = 0
         self._tmp_seq = 0
+        self._ret_rdx_map = {}
+        self._ret_xmm0_map = {}
+        self._ret_xmm1_map = {}
+        self._ret_xmm0_written = {}
+        self._ret_rax_map = {}
         self.cdq_form = None
         self.rsp_rel = 0
         self.frame_size = 0
@@ -1274,6 +1600,7 @@ class Lifter:
         rsp_in = self._rsp_block_states(cfg)
         self.params_used = set()
         self.float_params: Dict[int, int] = {}
+        self.vector_params: Dict[int, int] = {}
         self._stack_access = {}
         self._stack_arg_offsets = set()
         self._stack_arg_slots: Dict[int, int] = {}
@@ -1323,7 +1650,7 @@ class Lifter:
             if reg not in incoming and self._first_xmm_read_pos(reg) is None:
                 continue
             w = self._xmm_scalar_width(reg)
-            if w in (32, 64):
+            if w in (32, 64, 128):
                 self._fp_known[reg] = w
         for reg, w in self._fp_known.items():
             if reg.startswith("XMM"):
@@ -1335,7 +1662,13 @@ class Lifter:
             idx = self._xmm_arg_index(reg) if reg.startswith("XMM") else None
             if idx is not None and reg in self._fp_known:
                 width = self._fp_known[reg]
-                param = self._float_param(idx, width)
+                if width == 128:
+                    self.params_used.add(idx)
+                    param = Var(key=f"argf:{idx}", name=f"a{idx + 1}",
+                                width=128, is_param=True)
+                    self.vector_params[idx] = 128
+                else:
+                    param = self._float_param(idx, width)
                 self.xmm_params[reg] = param
                 self.regs[reg] = param
                 if reg in self.materialize:
@@ -1358,6 +1691,9 @@ class Lifter:
             for reg, slot in self._arg_slot.items():
                 if reg.startswith("XMM"):
                     width = self._fp_known.get(reg, 64)
+                    if width == 128:
+                        self.vector_params[slot] = 128
+                        continue
                     self.float_params.setdefault(
                         slot, width if width in (32, 64) else 64)
         self._xmm_arg_active = set(self.xmm_params)
@@ -2116,6 +2452,90 @@ class Lifter:
                 return 64
         return 32
 
+    def _xmm_call_clobbered(self) -> Set[int]:
+        """Instruction addresses whose XMM operands are call results.
+
+        A call clobbers every XMM register along the paths that take it.  A
+        later scalar use is only evidence for the incoming argument when some
+        path can reach it without crossing a call; uses in the same block
+        after a call or in blocks dominated by a call block are return-value
+        uses, not parameter-width evidence.
+        """
+        cfg = getattr(self, "_cfg", None)
+        fn = getattr(self, "fn", None)
+        if cfg is None or fn is None:
+            return set()
+        cache = getattr(self, "_xmm_clobber_cache", None)
+        key = (id(cfg), id(fn))
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        blocks = list(cfg.blocks.values())
+        by_id = {b.id: b for b in blocks}
+        has_call = {
+            b.id: any((ins.mnem or "").lower().startswith("call")
+                      for ins in b.insns)
+            for b in blocks}
+        dom: Dict[int, Set[int]] = {
+            b.id: ({b.id} if not b.pred else
+                   {b.id} | set(by_id.keys()))
+            for b in blocks}
+        entry = cfg.entry_block
+        if entry in dom:
+            dom[entry] = {entry}
+        for _ in range(len(blocks) + 2):
+            changed = False
+            for b in blocks:
+                if b.id == entry or not b.pred:
+                    continue
+                preds = [p for p in b.pred if p in by_id]
+                if not preds:
+                    new = {b.id}
+                else:
+                    inter = set(dom[preds[0]])
+                    for p in preds[1:]:
+                        inter &= dom[p]
+                    new = inter | {b.id}
+                if new != dom[b.id]:
+                    dom[b.id] = new
+                    changed = True
+            if not changed:
+                break
+        clobbered: Set[int] = set()
+        for b in blocks:
+            strict = [d for d in dom.get(b.id, ())
+                      if d != b.id and has_call.get(d, False)]
+            seen_call = bool(strict)
+            for ins in b.insns:
+                if seen_call:
+                    clobbered.add(ins.addr)
+                if (ins.mnem or "").lower().startswith("call"):
+                    seen_call = True
+        self._xmm_clobber_cache = (key, clobbered)
+        return clobbered
+
+    def _xmm_written_before(self, addr: int, reg: str) -> bool:
+        """Whether an earlier instruction explicitly overwrote reg.
+
+        A packed instruction on a reused XMM register says nothing about the
+        incoming argument's width once an earlier instruction has replaced
+        that register.  Compilers routinely reuse XMM1/XMM3 for arithmetic
+        after copying the incoming scalar into another register.
+        """
+        compare_ops = {"comiss", "comisd", "ucomiss", "ucomisd",
+                       "ptest", "cmpss", "cmpsd"}
+        for ins in self.fn.insns:
+            if ins.addr >= addr:
+                break
+            if not ins.ops or ins.ops[0].kind != "reg":
+                continue
+            if canon_reg(ins.ops[0].reg) != reg:
+                continue
+            m = (ins.mnem or "").lower()
+            if m in compare_ops or m.startswith("j"):
+                continue
+            return True
+        return False
+
     def _xmm_scalar_width(self, reg: str, seen: Optional[Set[str]] = None) -> int:
         """Infer the scalar lane width (32/64) of an incoming XMM argument."""
         if seen is None:
@@ -2124,9 +2544,57 @@ class Lifter:
             return 0
         seen.add(reg)
         soft_width = 0
+        move_hint = False
+        clobbered = self._xmm_call_clobbered()
         for insn in self.fn.insns:
             m = (insn.mnem or "").lower()
             ops = insn.ops
+            if insn.addr in clobbered:
+                continue
+            if m.startswith("call"):
+                continue
+            # Packed SSE instructions consume the full 128-bit XMM argument.
+            # A pure movmskps/movmskpd probe is bit-exact as a vector too, so
+            # integer sign-bit wrappers keep the unmodified XMM register.
+            if m in ("movmskps", "movmskpd", "pmovmskb", "pxor", "pand",
+                     "por", "pandn"):
+                for op in ops:
+                    if op.kind == "reg" and canon_reg(op.reg) == reg \
+                            and not self._xmm_written_before(insn.addr, reg):
+                        return 128
+                continue
+            if m in ("cmpunordss", "cmpnless", "cmpnlesd"):
+                w = 32 if m.endswith("ss") else 64
+                for op in ops:
+                    if op.kind == "reg" and canon_reg(op.reg) == reg:
+                        return w
+                continue
+            if (m in self.PACKED_UNARY or m in self.PACKED_SHIFT
+                    or (m in self.PACKED_BIN
+                        and m not in ("andnps", "andnpd",
+                                      "cmpunordss", "cmpnless", "cmpnlesd"))
+                    or m in self.PACKED_IMM_BIN
+                    or m in self.PACKED_UNARY_IMM or m in self.PACKED_EXTRACT
+                    or m in self.PACKED_INSERT):
+                if self._xmm_written_before(insn.addr, reg):
+                    continue
+                for op in ops:
+                    if op.kind == "reg" and canon_reg(op.reg) == reg:
+                        return 128
+                continue
+            if m in ("movaps", "movups", "movapd", "movupd", "movdqa",
+                     "movdqu"):
+                touches = any(op.kind == "reg" and canon_reg(op.reg) == reg
+                              for op in ops)
+                if not touches:
+                    continue
+                has_mem = any(op.kind == "mem" for op in ops)
+                if has_mem and not self._xmm_written_before(insn.addr, reg):
+                    return 128
+                if m in ("movdqa", "movdqu") \
+                        and not self._xmm_written_before(insn.addr, reg):
+                    move_hint = True
+                continue
             if m in ("cvtsd2ss", "cvtss2sd"):
                 src_w = 64 if m == "cvtsd2ss" else 32
                 if len(ops) > 1 and ops[1].kind == "reg" and canon_reg(ops[1].reg) == reg:
@@ -2167,6 +2635,11 @@ class Lifter:
                 if ops and ops[0].kind == "reg" and canon_reg(ops[0].reg) == reg:
                     return 64 if m == "cvtsi2sd" else 32
                 continue
+            if m in ("movmskpd", "movmskps"):
+                for op in ops:
+                    if op.kind == "reg" and canon_reg(op.reg) == reg:
+                        return 64 if m == "movmskpd" else 32
+                continue
             if m.endswith("sd") or m.endswith("ss") or m in ("movq", "movd"):
                 w = 32 if m.endswith("ss") or m == "movd" else 64
                 for op in ops:
@@ -2175,6 +2648,10 @@ class Lifter:
         for insn in self.fn.insns:
             m = (insn.mnem or "").lower()
             ops = insn.ops
+            if insn.addr in clobbered:
+                continue
+            if m.startswith("call"):
+                continue
             if m not in ("movapd", "movaps", "movupd", "movups", "movdqa",
                          "movdqu"):
                 continue
@@ -2183,7 +2660,7 @@ class Lifter:
             dst, src = canon_reg(ops[0].reg), canon_reg(ops[1].reg)
             if src == reg and dst.startswith("XMM") and dst != reg:
                 w = self._xmm_scalar_width(dst, seen)
-                if w in (32, 64):
+                if w in (32, 64, 128):
                     return w
                 if m in ("movapd", "movupd"):
                     return 64
@@ -2191,12 +2668,14 @@ class Lifter:
                     return 32
             if dst == reg and src.startswith("XMM") and src != reg:
                 w = self._xmm_scalar_width(src, seen)
-                if w in (32, 64):
+                if w in (32, 64, 128):
                     return w
                 if m in ("movapd", "movupd"):
                     return 64
                 if m in ("movaps", "movups"):
                     return 32
+        if move_hint:
+            return 128
         return soft_width
 
     def _assign_arg_slots(self) -> Dict[str, int]:
@@ -2306,9 +2785,12 @@ class Lifter:
         blocks = list(cfg.blocks.values())
         use: Dict[int, Set[str]] = {}
         defs: Dict[int, Set[str]] = {}
+        i128_any = any(getattr(self, "_i128_raw_evidence", (False, False)))
         for blk in blocks:
             lb = lifted.get(blk.id)
             use[blk.id] = self._reads_first(blk)
+            if i128_any and blk.term in ("ret", "retf", "iret", "iretq"):
+                use[blk.id].update(("RAX", "RDX"))
             defs[blk.id] = {canon_reg(r) for r in lb.writes} if lb else set()
         live_in = {blk.id: set(use[blk.id]) for blk in blocks}
         changed = True
@@ -2441,12 +2923,18 @@ class Lifter:
             param = self.xmm_params.get(reg)
             if param is not None and reg not in self._xmm_seeded:
                 width = self._fp_known.get(reg, 64)
-                if width not in (32, 64):
-                    width = 64
                 self._xmm_seeded.add(reg)
-                self._seed_assigns.append(Assign(
-                    dst=Load(addr=AddrOf(target=var), width=width, fp=True),
-                    src=param))
+                if width == 128:
+                    self._seed_assigns.append(Assign(
+                        dst=var,
+                        src=Call(target="br_v16_to_bits", args=[param],
+                                 width=128)))
+                else:
+                    if width not in (32, 64):
+                        width = 64
+                    self._seed_assigns.append(Assign(
+                        dst=Load(addr=AddrOf(target=var), width=width, fp=True),
+                        src=param))
         self.regs[reg] = var
         return var
 
@@ -2508,12 +2996,18 @@ class Lifter:
                     elif m.endswith("ss"):
                         w = 32
                     elif m in copy_m and len(ops) >= 2:
-                        if ops[1].kind == "reg":
+                        if ops[1].kind == "reg" \
+                                and ops[1].reg \
+                                and canon_reg(ops[1].reg).startswith("XMM"):
                             w = widths.get(canon_reg(ops[1].reg), 0)
                             if w == 0 and m in ("movapd", "movupd"):
                                 w = 64
                             elif w == 0 and m in ("movaps", "movups"):
                                 w = 32
+                        elif m == "movq":
+                            w = 64
+                        elif m == "movd":
+                            w = 32
                     elif m in Lifter.FP_BITWISE:
                         if len(ops) >= 2 and ops[1].kind == "reg" \
                                 and canon_reg(ops[1].reg) == dst:
@@ -2908,6 +3402,8 @@ class Lifter:
         (add eax, 1; cmp; jcc back) is not a return candidate: the loop can
         leave the real result in XMM0 while RAX still holds the counter.
         """
+        if self.fp_ret_width == 128:
+            return
         loop_comps = self._loop_components(lifted)
         xmm_widths = self._xmm_width_map(lifted)
         writes_xmm0: Dict[int, bool] = {}
@@ -3593,6 +4089,631 @@ class Lifter:
                             width=rewrote_width, fp=True))
 
     @staticmethod
+    def _expr_walk(e: Optional[Expr]):
+        """Yield an expression and all of its sub-expressions."""
+        if e is None:
+            return
+        stack = [e]
+        while stack:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            yield cur
+            if isinstance(cur, Binary):
+                stack.extend((cur.left, cur.right))
+            elif isinstance(cur, Unary):
+                stack.append(cur.arg)
+            elif isinstance(cur, Cast):
+                stack.append(cur.arg)
+            elif isinstance(cur, Load):
+                stack.append(cur.addr)
+            elif isinstance(cur, AddrOf):
+                stack.append(cur.target)
+            elif isinstance(cur, Select):
+                stack.extend((cur.cond, cur.a, cur.b))
+            elif isinstance(cur, Call):
+                stack.extend(cur.args)
+                if cur.target_expr is not None:
+                    stack.append(cur.target_expr)
+                stack.extend(cur.refs)
+
+    @classmethod
+    def _expr_contains(cls, root: Optional[Expr], needle: Optional[Expr]) -> bool:
+        if root is None or needle is None:
+            return False
+        for node in cls._expr_walk(root):
+            if node == needle:
+                return True
+        return False
+
+    @classmethod
+    def _expr_has_binop(cls, e: Optional[Expr], ops) -> bool:
+        for node in cls._expr_walk(e):
+            if isinstance(node, Binary) and node.op in ops:
+                return True
+        return False
+
+    @classmethod
+    def _expr_has_call(cls, e: Optional[Expr], prefix: str) -> bool:
+        for node in cls._expr_walk(e):
+            if isinstance(node, Call) and node.target.startswith(prefix):
+                return True
+        return False
+
+    @staticmethod
+    def _strip_casts(e: Optional[Expr]) -> Optional[Expr]:
+        while isinstance(e, Cast) and not getattr(e, "fp", False):
+            e = e.arg
+        return e
+
+    @classmethod
+    def _is_simple_i128_half(cls, e: Optional[Expr]) -> bool:
+        e = cls._strip_casts(e)
+        if isinstance(e, (Var, Const, Load, Global, AddrOf)):
+            return True
+        if isinstance(e, Binary) and e.op in ("+", "-") \
+                and (isinstance(e.right, Const)
+                     and cls._is_simple_i128_half(e.left)):
+            return True
+        return False
+
+    @classmethod
+    def _is_divmod_pair(cls, lo: Optional[Expr], hi: Optional[Expr]) -> bool:
+        lo = cls._strip_casts(lo)
+        hi = cls._strip_casts(hi)
+        if not (isinstance(lo, Binary) and isinstance(hi, Binary)):
+            return False
+        if {lo.op, hi.op} != {"/", "%"}:
+            return False
+        a = cls._strip_casts(lo.left)
+        b = cls._strip_casts(lo.right)
+        c = cls._strip_casts(hi.left)
+        d = cls._strip_casts(hi.right)
+        return (a == c and b == d) or (a == d and b == c)
+
+    def _is_i128_pair(self, lo: Optional[Expr], hi: Optional[Expr],
+                      raw_strong: bool, raw_ret_pair: bool) -> bool:
+        """Whether RAX=lo and RDX=hi look like one returned 128-bit integer."""
+        if lo is None or hi is None:
+            return False
+        if not (raw_strong or raw_ret_pair):
+            return False
+        if isinstance(hi, Var) and hi.key.startswith("reg:"):
+            return False
+        same_simple = (hi == lo and self._is_simple_i128_half(hi))
+        if hi == lo and not same_simple:
+            return False
+        if not same_simple and self._expr_contains(lo, hi):
+            return False
+        if self._is_divmod_pair(lo, hi):
+            return False
+        if self._expr_has_call(hi, "__mulhi_"):
+            return True
+        # 128-bit add/sub/neg carry chains put an unsigned comparison in RDX.
+        if self._expr_has_binop(hi, ("+", "-")):
+            for node in self._expr_walk(hi):
+                if isinstance(node, Binary) and node.op in ("<", ">", "<=", ">="):
+                    if not getattr(node, "fp", False):
+                        return True
+        # Bitwise 128-bit operations mirror the same operation on both halves.
+        lo_t = self._strip_casts(lo)
+        hi_t = self._strip_casts(hi)
+        if isinstance(lo_t, Binary) and isinstance(hi_t, Binary) \
+                and lo_t.op == hi_t.op and lo_t.op in ("|", "&", "^"):
+            return True
+        if isinstance(lo_t, Unary) and isinstance(hi_t, Unary) \
+                and lo_t.op == hi_t.op and lo_t.op in ("~", "-"):
+            return True
+        if isinstance(lo_t, Select) and isinstance(hi_t, Select):
+            return True
+        if raw_strong and (self._expr_has_binop(lo, ("<<", ">>"))
+                           or self._expr_has_binop(hi, ("<<", ">>"))):
+            return True
+        if self._is_simple_i128_half(lo) and self._is_simple_i128_half(hi):
+            return True
+        if raw_ret_pair:
+            # Two independent computed halves loaded into RAX:RDX without a
+            # call between them (for example returning a 16-byte integer
+            # aggregate).  Reject unresolved physical-register placeholders
+            # and calls, whose caller-saved outputs are not one value.
+            bad = False
+            for node in list(self._expr_walk(lo)) + list(self._expr_walk(hi)):
+                if isinstance(node, Call):
+                    bad = True
+                    break
+                if isinstance(node, Var) and node.key.startswith("reg:"):
+                    bad = True
+                    break
+            if not bad:
+                return True
+        return False
+
+    def _i128_raw_scan(self, cfg: CFG) -> Tuple[bool, bool]:
+        """Cheap instruction-level evidence for a 128-bit return pair."""
+        strong = False
+        ret_pair = False
+        wr: Dict[int, Tuple[bool, bool]] = {}
+        for blk in cfg.blocks.values():
+            wr_rax = wr_rdx = False
+            for ins in blk.insns:
+                m = self._mnem(ins)
+                ops = ins.ops
+                if m == "call":
+                    # Caller-saved RAX/RDX writes before a call do not survive
+                    # into the return value unless the call itself is 128-bit.
+                    wr_rax = wr_rdx = False
+                    if ops and ops[0].kind == "imm":
+                        tgt = ops[0].imm
+                        nm = self.image.name_at(tgt) or ""
+                        if not nm:
+                            nm = self._import_raw_name(tgt) or ""
+                        base = nm[:-4] if nm.endswith("@plt") else nm
+                        if base in HELPER_RET128:
+                            strong = True
+                        else:
+                            pa = self._probe_local_target(tgt)
+                            if pa is None and base:
+                                pa = self._local_defined_symbol_addr(base)
+                            if pa is not None \
+                                    and self._probe_target_ret_128(pa):
+                                strong = True
+                    continue
+                if m in ("adc", "sbb") and ops and ops[0].kind == "reg":
+                    if canon_reg(ops[0].reg) in ("RAX", "RDX"):
+                        strong = True
+                elif m in ("shld", "shrd"):
+                    strong = True
+                elif m == "mul":
+                    strong = True
+                elif m == "imul" and len(ops) == 1:
+                    strong = True
+                elif m == "jmp" and ops and ops[0].kind == "imm":
+                    tgt = ops[0].imm
+                    nm = self.image.name_at(tgt) or ""
+                    if not nm:
+                        nm = self._import_raw_name(tgt) or ""
+                    base = nm[:-4] if nm.endswith("@plt") else nm
+                    if base in HELPER_RET128:
+                        strong = True
+                    else:
+                        pa = self._probe_local_target(tgt)
+                        if pa is None and base:
+                            pa = self._local_defined_symbol_addr(base)
+                        if pa is not None \
+                                and self._probe_target_ret_128(pa):
+                            strong = True
+                if self._writes_reg_direct(ins, "RAX"):
+                    wr_rax = True
+                if self._writes_reg_direct(ins, "RDX"):
+                    wr_rdx = True
+            wr[blk.id] = (wr_rax, wr_rdx)
+        for blk in cfg.blocks.values():
+            if blk.term in ("ret", "retf", "iret", "iretq"):
+                if all(wr.get(blk.id, (False, False))):
+                    ret_pair = True
+                elif blk.pred:
+                    # O0 emits small branch arms that both load RAX:RDX and
+                    # jump to an epilogue block containing only ret/pop.
+                    if any(all(wr.get(p, (False, False))) for p in blk.pred):
+                        ret_pair = True
+        return strong, ret_pair
+
+    def _call_uses_rdx_after(self, insn: Insn) -> bool:
+        """Whether code after a call consumes RDX before overwriting it."""
+        blk = getattr(self, "_cur_block", None)
+        if blk is None:
+            return False
+        start = -1
+        for i, cur in enumerate(blk.insns):
+            if cur.addr == insn.addr:
+                start = i
+                break
+        if start < 0:
+            return False
+        rmw = {"add", "sub", "adc", "sbb", "and", "or", "xor", "shl", "shr",
+               "sar", "sal", "rol", "ror", "rcl", "rcr", "inc", "dec",
+               "neg", "not", "imul", "xadd"}
+        for cur in blk.insns[start + 1:]:
+            m = self._mnem(cur)
+            ops = cur.ops
+            if m in ("ret", "retf", "iret", "iretq", "jmp", "ljmp"):
+                return False
+            if m.startswith("j"):
+                return False
+            if m == "call":
+                return False
+            if m in ("cmp", "test", "bt", "push"):
+                if any(canon_reg(r) == "RDX"
+                       for r in self._operand_read_regs(ops)):
+                    return True
+                continue
+            if ops and ops[0].kind == "reg":
+                dst = canon_reg(ops[0].reg)
+                if dst == "RDX":
+                    if m in rmw:
+                        return True
+                    return False
+                if any(canon_reg(r) == "RDX"
+                       for r in self._operand_read_regs(ops[1:])):
+                    return True
+            elif any(canon_reg(r) == "RDX"
+                     for r in self._operand_read_regs(ops)):
+                return True
+        return False
+
+    def _local_defined_symbol_addr(self, name: str) -> Optional[int]:
+        """Executable VA of a symbol defined in this image (not an import)."""
+        if not name:
+            return None
+        base = name[:-4] if name.endswith("@plt") else name
+        for table in (self.image.symbols, self.image.exports):
+            for va, nm in table.items():
+                if nm == base and self.image.is_executable(va):
+                    return va
+        return None
+
+    def _probe_target_ret_128(self, addr: Optional[int]) -> bool:
+        """Lightweight 128-bit return probe for a local direct call target."""
+        if addr is None:
+            return False
+        cache = getattr(self, "_ret128_cache", None)
+        if cache is not None and addr in cache:
+            return cache[addr]
+        active = getattr(self, "_ret128_probe_active", None)
+        if active is None:
+            active = set()
+            self._ret128_probe_active = active
+        if addr in active:
+            return False
+        active.add(addr)
+        try:
+            return self._probe_target_ret_128_inner(addr)
+        finally:
+            active.discard(addr)
+
+    def _probe_target_ret_128_inner(self, addr: int) -> bool:
+        cache = getattr(self, "_ret128_cache", None)
+        size = self.image.symbol_sizes.get(addr, 0)
+        had_size = 0 < size <= 8192
+        if not had_size:
+            size = 512
+        end = addr + size
+        va = addr
+        saw_rax = saw_rdx = False
+        strong = False
+        steps = 0
+        while va < end and steps < 1024:
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                break
+            steps += 1
+            m = self._mnem(ins)
+            ops = ins.ops
+            if m in ("adc", "sbb") and ops and ops[0].kind == "reg" \
+                    and canon_reg(ops[0].reg) in ("RAX", "RDX"):
+                strong = True
+            elif m in ("shld", "shrd", "mul"):
+                strong = True
+            elif m == "imul" and len(ops) == 1:
+                strong = True
+            elif m in ("call", "jmp") and ops and ops[0].kind == "imm":
+                tgt = ops[0].imm
+                nm = self.image.name_at(tgt) or ""
+                if not nm:
+                    nm = self._import_raw_name(tgt) or ""
+                base = nm[:-4] if nm.endswith("@plt") else nm
+                if base in HELPER_RET128:
+                    strong = True
+                else:
+                    pa = self._probe_local_target(tgt)
+                    if pa is None and base:
+                        pa = self._local_defined_symbol_addr(base)
+                    if pa is not None and pa != addr \
+                            and self._probe_target_ret_128(pa):
+                        strong = True
+            if self._writes_reg_direct(ins, "RAX"):
+                saw_rax = True
+            if self._writes_reg_direct(ins, "RDX"):
+                saw_rdx = True
+            va = ins.end
+            if not had_size and m in ("ret", "retf", "iret", "iretq"):
+                break
+        out = bool(strong or (saw_rax and saw_rdx))
+        if cache is not None:
+            cache[addr] = out
+        return out
+
+    @staticmethod
+    def _expr_has_unresolved_rdx(e: Optional[Expr]) -> bool:
+        if e is None:
+            return False
+        for node in Lifter._expr_walk(e):
+            if isinstance(node, Var) and node.key == "reg:RDX":
+                return True
+        return False
+
+    @classmethod
+    def _replace_expr_var(cls, e: Optional[Expr], old: Var,
+                          new: Expr) -> Optional[Expr]:
+        if e is None:
+            return None
+        if isinstance(e, Var):
+            return new if e.key == old.key else e
+        if not is_dataclass(e):
+            return e
+        updates = {}
+        for f in fields(e):
+            value = getattr(e, f.name)
+            if isinstance(value, Expr) or value is None:
+                nv = cls._replace_expr_var(value, old, new)
+            elif isinstance(value, list):
+                nv = [cls._replace_expr_var(x, old, new)
+                      if isinstance(x, (Expr, type(None))) else x
+                      for x in value]
+            else:
+                nv = value
+            if nv is not value:
+                updates[f.name] = nv
+        return replace(e, **updates) if updates else e
+
+    def _incoming_rdx_param(self) -> Optional[Expr]:
+        """Argument variable that holds the incoming SysV RDX value."""
+        if self.abi.name != "sysv" or "RDX" not in self.abi.int_args:
+            return None
+        incoming = self._incoming_arg_info()
+        if "RDX" not in incoming and "RDX" not in self._arg_slot:
+            return None
+        slot = self._arg_slot.get("RDX")
+        if slot is None:
+            slot = self.abi.int_args.index("RDX")
+            if slot >= self.abi.capacity:
+                return None
+            self._arg_slot["RDX"] = slot
+        if slot >= self.abi.capacity:
+            return None
+        self.params_used.add(slot)
+        return self._param(slot)
+
+    def _fix_int128_returns(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Rewrite SysV RAX:RDX return pairs as unsigned __int128."""
+        if self.abi.name != "sysv":
+            return
+        if self.fp_ret_width is not None or self._x87_return:
+            return
+        raw_strong, raw_ret_pair = getattr(self, "_i128_raw_evidence",
+                                           (False, False))
+        rets = []
+        any_wide = False
+        for bid, lb in lifted.items():
+            for st in lb.stmts:
+                if isinstance(st, Return) and st.value is not None:
+                    if isinstance(st.value, Call) \
+                            and getattr(st.value, "abi_struct", ""):
+                        return
+                    if isinstance(st.value, StructMake):
+                        return
+                    rets.append((bid, st))
+                    if (getattr(st.value, "width", 0) or 0) >= 128:
+                        any_wide = True
+        if not rets:
+            return
+        rdx_param = self._incoming_rdx_param()
+        pairs = []
+        for bid, st in rets:
+            hi = self._ret_rdx_map.get(bid)
+            if hi is not None and rdx_param is not None \
+                    and self._expr_has_unresolved_rdx(hi):
+                old = Var(key="reg:RDX", name="rdx", width=64)
+                hi = self._replace_expr_var(hi, old, rdx_param)
+            if hi is None and not any_wide and rdx_param is not None:
+                hi = rdx_param
+            pairs.append((bid, st, hi))
+        if not any_wide:
+            strong_found = False
+            for bid, st, hi in pairs:
+                if hi is not None and self._is_i128_pair(
+                        st.value, hi, raw_strong, raw_ret_pair):
+                    strong_found = True
+                    break
+            for bid, st, hi in pairs:
+                if hi is None:
+                    return
+                ok = self._is_i128_pair(st.value, hi, raw_strong,
+                                        raw_ret_pair)
+                if not ok and strong_found \
+                        and self._is_simple_i128_half(hi):
+                    # Another return edge proved the 128-bit type; this arm
+                    # leaves the high half untouched (e.g. xor low, keep high).
+                    ok = True
+                if not ok:
+                    return
+            for bid, st, hi in pairs:
+                st.value = self._simplify(self._concat128(hi, st.value))
+            return
+        for bid, st, hi in pairs:
+            if (getattr(st.value, "width", 0) or 0) >= 128:
+                continue
+            if hi is None and isinstance(st.value, Const) \
+                    and st.value.value == 0:
+                hi = Const(0, 64)
+            if hi is None:
+                continue
+            st.value = self._simplify(self._concat128(hi, st.value))
+
+    def _fix_vector_returns(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Recognise a 128-bit vector result returned in XMM0.
+
+        A return path is accepted only when its last value write is a full
+        width vector write to XMM0 (or it passes the incoming XMM0 vector
+        argument through untouched).  Every path to every ret block must
+        agree, so scalar/pointer returns are left to the scalar pass.
+        """
+        if self.fp_ret_width is not None or self._x87_return:
+            return
+        width_map = self._xmm_width_map(lifted)
+
+        def eff_width(reg: str) -> int:
+            return width_map.get(reg) or self._fp_known.get(reg) or 0
+
+        once = {"movlps", "movlpd", "movhps", "movhpd", "pinsrw",
+                "cmpunordss", "cmpnless", "cmpnlesd"}
+        scalar_like = {"andnps", "andnpd", "cmpunordss", "cmpnless",
+                       "cmpnlesd"}
+        vec_ops = ((set(self.PACKED_BIN) | set(self.PACKED_UNARY)
+                    | set(self.PACKED_SHIFT) | set(self.PACKED_IMM_BIN)
+                    | set(self.PACKED_UNARY_IMM)
+                    | {"movaps", "movups", "movapd", "movupd",
+                       "movdqa", "movdqu"}) - once - scalar_like)
+        block_kind: Dict[int, str] = {}
+        ret_blocks: List[int] = []
+        for bid, lb in lifted.items():
+            insns = lb.block.insns
+            vec_i = scalar_i = rax_i = call_i = -1
+            vec_strong = False
+            has_ret = False
+            for i, ins in enumerate(insns):
+                m = self._mnem(ins)
+                if m in ("ret", "retf", "iret", "iretq"):
+                    has_ret = True
+                    continue
+                if m == "call":
+                    call_i = i
+                    continue
+                if not ins.ops or ins.ops[0].kind != "reg":
+                    continue
+                dst = canon_reg(ins.ops[0].reg)
+                if dst == "XMM0":
+                    full_vec = m in vec_ops
+                    if full_vec and m in ("movaps", "movups", "movapd",
+                                          "movupd", "movdqa", "movdqu"):
+                        dst_w = eff_width("XMM0")
+                        src_w = 0
+                        if len(ins.ops) > 1 and ins.ops[1].kind == "reg" \
+                                and ins.ops[1].reg.startswith("XMM"):
+                            src_w = eff_width(canon_reg(ins.ops[1].reg))
+                        if dst_w in (32, 64) or src_w in (32, 64):
+                            full_vec = False
+                    if full_vec:
+                        zero_same = (
+                            m in ("xorps", "xorpd", "pxor")
+                            and len(ins.ops) >= 2
+                            and ins.ops[1].kind == "reg"
+                            and canon_reg(ins.ops[1].reg) == "XMM0")
+                        vec_i, scalar_i = i, -1
+                        vec_strong = not zero_same
+                    else:
+                        scalar_i, vec_i = i, -1
+                        vec_strong = False
+                elif dst in ("RAX", "EAX", "AX", "AL") \
+                        and m not in ("cmp", "test", "jmp"):
+                    rax_i = i
+            if has_ret:
+                ret_blocks.append(bid)
+            last = max(vec_i, scalar_i, rax_i, call_i)
+            if last < 0:
+                block_kind[bid] = "none"
+            elif last == vec_i:
+                block_kind[bid] = "vector" if vec_strong else "zero"
+            elif last == scalar_i:
+                block_kind[bid] = "scalar"
+            elif last == call_i:
+                block_kind[bid] = "unknown"
+            else:
+                block_kind[bid] = "rax"
+        if not ret_blocks:
+            return
+        memo: Dict[int, Tuple[bool, bool, bool]] = {}
+
+        def prove(bid: int, visiting: Set[int]) -> Tuple[bool, bool, bool]:
+            if bid in memo:
+                return memo[bid]
+            if bid in visiting:
+                return (False, False, False)
+            visiting.add(bid)
+            kind = block_kind.get(bid, "none")
+            if kind == "vector":
+                res = (True, False, True)
+            elif kind == "zero":
+                res = (True, False, False)
+            elif kind in ("scalar", "rax", "unknown"):
+                res = (False, False, False)
+            else:
+                blk = lifted[bid].block
+                if not blk.pred:
+                    res = (True, True, False)
+                else:
+                    ok_all = True
+                    incoming = False
+                    wrote = False
+                    for pid in blk.pred:
+                        if pid not in lifted:
+                            ok_all = False
+                            break
+                        ok, inc, wr = prove(pid, visiting)
+                        if not ok:
+                            ok_all = False
+                            break
+                        incoming = incoming or inc
+                        wrote = wrote or wr
+                    res = (ok_all, incoming, wrote) if ok_all \
+                        else (False, False, False)
+            visiting.discard(bid)
+            memo[bid] = res
+            return res
+
+        need_incoming = False
+        saw_vector = False
+        for bid in ret_blocks:
+            ok, inc, wr = prove(bid, set())
+            if not ok:
+                return
+            need_incoming = need_incoming or inc
+            saw_vector = saw_vector or wr
+        existing_vec = (self._fp_known.get("XMM0") == 128
+                        and "XMM0" in self.xmm_params)
+        if not saw_vector and not existing_vec:
+            return
+        if need_incoming:
+            slot = self._arg_slot.get("XMM0")
+            if slot is None or slot >= self.abi.capacity:
+                return
+            old = self.xmm_params.get("XMM0")
+            if old is None or getattr(old, "width", 0) != 128:
+                self.float_params.pop(slot, None)
+                param = Var(key=f"argf:{slot}", name=f"a{slot + 1}",
+                            width=128, is_param=True)
+                self.params_used.add(slot)
+                self.vector_params[slot] = 128
+                self.xmm_params["XMM0"] = param
+                self._fp_known["XMM0"] = 128
+                self._xmm_reg_widths["XMM0"] = 128
+                xmm_var_seed = self._xmm_var("XMM0")
+                entry = lifted.get(self.fn.start)
+                if entry is None:
+                    entry = next((lb for lb in lifted.values()
+                                  if lb.block.start == self.fn.start), None)
+                if entry is None:
+                    return
+                entry.stmts.insert(0, Assign(
+                    dst=xmm_var_seed,
+                    src=Call(target="br_v16_to_bits", args=[param],
+                             width=128)))
+                self._xmm_seeded.add("XMM0")
+            elif "XMM0" not in self._xmm_seeded:
+                pass
+        xmm_var = self._xmm_var("XMM0")
+        value: Expr = Call(target="br_v16_from_bits", args=[xmm_var],
+                           width=128)
+        for bid in ret_blocks:
+            lb = lifted.get(bid)
+            if lb is None:
+                continue
+            for i, st in enumerate(lb.stmts):
+                if isinstance(st, Return):
+                    lb.stmts[i] = Return(value)
+        self.fp_ret_width = 128
+
+    @staticmethod
     def _is_rax_value(e: Expr) -> bool:
         """True when e is the integer return register rather than a value."""
         if isinstance(e, Var):
@@ -3815,6 +4936,16 @@ class Lifter:
                 else:
                     expr = self._return_value()
                     if not self._ends_noreturn(lb.stmts):
+                        rdx_v = self.regs.get("RDX")
+                        self._ret_rdx_map[lb.block.id] = (
+                            self._simplify(rdx_v) if rdx_v is not None else None)
+                        self._ret_xmm0_map[lb.block.id] = self._capture_xmm_ret("XMM0")
+                        self._ret_xmm1_map[lb.block.id] = self._capture_xmm_ret("XMM1")
+                        self._ret_xmm0_written[lb.block.id] = (
+                            self._write_at.get("XMM0", -1) > 0)
+                        rax_v = self.regs.get("RAX")
+                        self._ret_rax_map[lb.block.id] = (
+                            self._simplify(rax_v) if rax_v is not None else None)
                         lb.stmts.append(Return(self._simplify(expr) if expr else None))
                 continue
 
@@ -4909,7 +6040,8 @@ class Lifter:
                             seq += 1
                         elif used_f[idx] == 0 and w:
                             used_f[idx] = w if w in (32, 64) else 64
-                if m in ("ret", "retf", "iret", "iretq"):
+                if m in ("ret", "retf", "iret", "iretq") \
+                        or self._call_is_noreturn(ins):
                     out_def = defined
                     succ: List[int] = []
                 else:
@@ -5370,12 +6502,17 @@ class Lifter:
         return None
 
     def _sysv_varargs_call_args(self, insn: Insn, n_fixed: int,
-                                tail: bool) -> List[Expr]:
+                                tail: bool, name: str = "") -> List[Expr]:
         """Arguments for a known variadic libc import."""
         ints = list(self.abi.int_args)
         floats = list(self.abi.float_args)
         args: List[Expr] = []
         fixed_n = min(n_fixed, len(ints))
+        fixed_pass = all(
+            r not in self.regs and r not in self._arg_written
+            and not self._reg_mentioned_before(r, insn)
+            for r in ints[:fixed_n]
+        )
         for i in range(fixed_n):
             r = ints[i]
             v = self.regs.get(r)
@@ -5388,6 +6525,15 @@ class Lifter:
             explicit = (r in self.regs or r in self._arg_written
                         or self._reg_mentioned_before(r, insn))
             if explicit:
+                last_extra = j
+        optional_n = LIBC_VARARGS_OPTIONAL_INT.get(name, fixed_n)
+        if fixed_pass and last_extra < fixed_n and optional_n > fixed_n:
+            for j in range(fixed_n, min(optional_n, len(ints))):
+                r = ints[j]
+                if (r in self.regs or r in self._arg_written
+                        or self._reg_mentioned_before(r, insn)):
+                    continue
+                self._sysv_seed_param(r, 64, "I")
                 last_extra = j
         for j in range(fixed_n, last_extra + 1):
             r = ints[j]
@@ -5454,9 +6600,10 @@ class Lifter:
             target_addr in self.image.imports
             or target_addr in self.image.plt_imports))
         if sig is None and external_target:
-            var_n = LIBC_VARARGS_SIGS.get(self._import_raw_name(target_addr))
+            raw_name = self._import_raw_name(target_addr)
+            var_n = LIBC_VARARGS_SIGS.get(raw_name)
             if var_n is not None:
-                return self._sysv_varargs_call_args(insn, var_n, tail)
+                return self._sysv_varargs_call_args(insn, var_n, tail, raw_name)
             ext_ld = self._external_ld_sig(target_addr)
             if ext_ld is not None:
                 stack_ld: List[Tuple[str, int]] = []
@@ -5465,10 +6612,22 @@ class Lifter:
                     stack_ld.append(("L2", 0))
                 sig = (0, [], stack_ld, [])
             else:
-                ext_spec = self._external_fp_sig(target_addr)
-                if ext_spec is not None:
-                    sig = (ext_spec[0], list(ext_spec[1]), [],
-                           list(ext_spec[2]))
+                fp_name = self._fp_lookup_name(raw_name)
+                mixed_ld = LIBC_LD_MIXED_SIGS.get(fp_name)
+                ld_in = LIBC_LD_IN_SIGS.get(fp_name)
+                ld_int = LIBC_LD_INT_SIGS.get(fp_name)
+                if mixed_ld is not None:
+                    sig = self._ld_category_sig(mixed_ld[0])
+                elif ld_in is not None:
+                    sig = self._ld_category_sig(ld_in)
+                elif ld_int is not None:
+                    sig = (ld_int[0], list(ld_int[1]), [],
+                           list(ld_int[2]))
+                else:
+                    ext_spec = self._external_fp_sig(target_addr)
+                    if ext_spec is not None:
+                        sig = (ext_spec[0], list(ext_spec[1]), [],
+                               list(ext_spec[2]))
         if sig is None and not external_target:
             for r in ints:
                 if r == target_reg:
@@ -5499,6 +6658,10 @@ class Lifter:
             int_keep = 0
             for i in range(n_int):
                 if i >= len(ints):
+                    if tail and self.abi.name == "sysv":
+                        int_vals[i] = self._thunk_param(i, "I", 64)
+                        int_keep = i + 1
+                        continue
                     break
                 r = ints[i]
                 v = self.regs.get(r)
@@ -5545,7 +6708,12 @@ class Lifter:
                     base_off = self.abi.stack_arg_start_rsp
             elif tail:
                 base_off = self.abi.stack_arg_start_rsp
-            if self.rsp_rel is not None:
+            extra_int = max(0, n_int - len(ints))
+            if extra_int and not tail and not stack_sig and base_off is not None:
+                for j in range(extra_int):
+                    while len(stack_eff) <= j:
+                        stack_eff.append(("I", 0))
+            if self.rsp_rel is not None and stack_sig:
                 for key, var in self.stackvars.items():
                     if var.width != X87_WIDTH or var.is_param:
                         continue
@@ -5638,6 +6806,9 @@ class Lifter:
                             if tail:
                                 var = self._sysv_incoming_stack_param(
                                     off, cat, w)
+                            elif j < extra_int:
+                                slot = len(ints) + j
+                                var = self._thunk_param(slot, "I", 64)
                             else:
                                 args.append(Const(0, 64))
                                 continue
@@ -5695,17 +6866,48 @@ class Lifter:
                 args.append(self._simplify(fv))
             args.extend(stack_args)
             return args
-        for r in ints:
+        last_int = -1
+        for i, r in enumerate(ints):
             if r == target_reg:
                 continue
-            v = self.regs.get(r)
-            if v is not None:
+            if (self.regs.get(r) is not None
+                    or r in self._arg_written
+                    or self._reg_mentioned_before(r, insn)):
+                last_int = i
+        if last_int >= 0:
+            for r in ints[:last_int + 1]:
+                if r == target_reg:
+                    continue
+                v = self.regs.get(r)
+                if v is None:
+                    if r not in self._arg_written \
+                            and not self._reg_mentioned_before(r, insn):
+                        v = self._sysv_seed_param(r, 64, "I")
+                    else:
+                        v = Const(0, 64)
                 args.append(self._simplify(v))
-        for r in floats:
+        last_float = -1
+        for i, r in enumerate(floats):
             if r == target_reg:
                 continue
-            fv = self._xmm_arg_value(r)
-            if fv is not None:
+            if (self._xmm_arg_value(r) is not None
+                    or r in self._xmm_arg_active
+                    or r in self._arg_written
+                    or self._reg_mentioned_before(r, insn)):
+                last_float = i
+        if last_float >= 0:
+            for r in floats[:last_float + 1]:
+                if r == target_reg:
+                    continue
+                fv = self._xmm_arg_value(r)
+                if fv is None:
+                    if r not in self._arg_written \
+                            and not self._reg_mentioned_before(r, insn):
+                        w = self._xmm_reg_widths.get(r, 64)
+                        fv = self._sysv_seed_param(
+                            r, w if w in (32, 64) else 64, "F")
+                    else:
+                        fv = Cast(arg=Const(0, 64), width=64, fp=True)
                 args.append(self._simplify(fv))
         if self._push_slots:
             for off in sorted(self._push_slots):
@@ -6146,15 +7348,79 @@ class Lifter:
             return ""
         return self.image.imports[slot].name
 
+    def _call_is_noreturn(self, ins: Insn) -> bool:
+        """True for a call to a noreturn import such as __stack_chk_fail."""
+        if (ins.mnem or "").lower() != "call" or not ins.ops \
+                or ins.ops[0].kind != "imm":
+            return False
+        addr = ins.ops[0].imm
+        raw = self._import_raw_name(addr)
+        if raw in NORETURN_CALLS or raw in (
+                "__stack_chk_fail", "__stack_chk_fail_local"):
+            return True
+        pt = self.image.plt_targets.get(addr, addr)
+        for a in (addr, pt):
+            nm = self.image.symbols.get(a, "")
+            if nm in NORETURN_CALLS or nm in (
+                    "__stack_chk_fail", "__stack_chk_fail_local"):
+                return True
+        return False
+
+    def _fp_lookup_name(self, name: str) -> str:
+        """Map glibc internal __foo aliases to their public math entry."""
+        if name.startswith("__") and name not in LIBC_FP_SIGS and \
+                name not in LIBC_LD_SIGS and name not in LIBC_LD_INT_SIGS and \
+                name not in LIBC_LD_MIXED_SIGS and name not in LIBC_LD_IN_SIGS:
+            base = name[2:]
+            if base in LIBC_FP_SIGS or base in LIBC_LD_SIGS or \
+                    base in LIBC_LD_INT_SIGS or base in LIBC_LD_MIXED_SIGS or \
+                    base in LIBC_LD_IN_SIGS:
+                return base
+        return name
+
+    def _ld_category_sig(self, cats):
+        """Build a SysV signature tuple from L/I/F32/F64 ABI categories."""
+        n_int = 0
+        widths: List[int] = []
+        stack_sig: List[Tuple[str, int]] = []
+        order: List[Tuple[str, int]] = []
+        for cat in cats:
+            if cat == "L":
+                stack_sig.append(("L", X87_WIDTH))
+                stack_sig.append(("L2", 0))
+            elif cat == "F64":
+                widths.append(64)
+                order.append(("F", len(widths) - 1))
+            elif cat == "F32":
+                widths.append(32)
+                order.append(("F", len(widths) - 1))
+            else:
+                order.append(("I", n_int))
+                n_int += 1
+        return n_int, widths, stack_sig, order
+
     def _external_fp_sig(self, addr: Optional[int]):
         """Known libc math signature for an import, or None."""
-        name = self._import_raw_name(addr)
-        return LIBC_FP_SIGS.get(name)
+        name = self._fp_lookup_name(self._import_raw_name(addr))
+        sig = LIBC_FP_SIGS.get(name)
+        if sig is None:
+            mixed = LIBC_LD_MIXED_SIGS.get(name)
+            if mixed is not None and mixed[1] in (32, 64):
+                return (0, (), (), mixed[1])
+        return sig
 
     def _external_ld_sig(self, addr: Optional[int]):
-        """Known long-double import signature (stack args, ST0 return)."""
-        name = self._import_raw_name(addr)
+        """Known all-long-double import signature (stack args, ST0 return)."""
+        name = self._fp_lookup_name(self._import_raw_name(addr))
         return LIBC_LD_SIGS.get(name)
+
+    def _external_ld_returns(self, addr: Optional[int]) -> bool:
+        """Whether an import returns long double in x87 ST0."""
+        name = self._fp_lookup_name(self._import_raw_name(addr))
+        if name in LIBC_LD_SIGS or name in LIBC_LD_INT_SIGS:
+            return True
+        mixed = LIBC_LD_MIXED_SIGS.get(name)
+        return mixed is not None and mixed[1] == "L"
 
     def _handle_call(self, insn: Insn, stmts: List[Stmt]) -> None:
         """Emit a call statement and clobber the state a call destroys."""
@@ -6265,7 +7531,7 @@ class Lifter:
             if probe_addr is not None:
                 ret_ld = self._probe_target_ret_ld(probe_addr)
         if not ret_ld and self.x87_enabled \
-                and self._external_ld_sig(target_addr) is not None:
+                and self._external_ld_returns(target_addr):
             ret_ld = True
         if not ret_ld and self.x87_enabled \
                 and self._call_returns_x87_at(insn.end):
@@ -6279,6 +7545,34 @@ class Lifter:
         ext_spec = self._external_fp_sig(target_addr)
         if ext_spec is not None:
             ret_fp = ext_spec[3]
+        call_struct = ""
+        if self.abi.name == "sysv" and not ret_ld:
+            probe_addr = self._probe_local_target(target_addr) \
+                if target_addr is not None else None
+            if probe_addr is None:
+                probe_addr = self._local_defined_symbol_addr(name)
+            if probe_addr is not None:
+                cs = self._probe_target_ret_struct(probe_addr)
+                if cs in ("sse2", "sse_int"):
+                    call_struct = cs
+        if call_struct:
+            ret_fp = 64
+        ret_128 = bool(not ret_ld and not ret_fp
+                       and name in HELPER_RET128)
+        if not ret_ld and not ret_fp and not ret_128 \
+                and self.abi.name == "sysv":
+            if target_addr is not None:
+                probe_addr = self._probe_local_target(target_addr)
+                if probe_addr is not None \
+                        and self._probe_target_ret_128(probe_addr):
+                    ret_128 = True
+            if not ret_128:
+                local_sym = self._local_defined_symbol_addr(name)
+                if local_sym is not None \
+                        and self._probe_target_ret_128(local_sym):
+                    ret_128 = True
+            if not ret_128 and self._call_uses_rdx_after(insn):
+                ret_128 = True
         if ret_ld:
             self._call_ret_kind[insn.addr] = ("L", X87_WIDTH)
         elif ret_fp:
@@ -6286,6 +7580,8 @@ class Lifter:
         else:
             self._call_ret_kind[insn.addr] = ("I", 0)
         if not ret_fp and not ret_ld:
+            self._note_write("RAX", 64)
+        if call_struct == "sse_int":
             self._note_write("RAX", 64)
 
         args: List[Expr] = []
@@ -6352,15 +7648,52 @@ class Lifter:
                         args=[Cast(arg=arg, width=64, signed=False)],
                         width=64)
         call_width = (X87_WIDTH if ret_ld
-                      else 128 if name in HELPER_RET128 else 64)
+                      else 128 if ret_128 else 64)
         call = Call(target=name, args=args, width=call_width, addr=target_addr or 0,
                     site=insn.addr, indirect=indirect, target_expr=target_expr,
-                    fp_width=X87_WIDTH if ret_ld else ret_fp)
+                    fp_width=(0 if call_struct else
+                              (X87_WIDTH if ret_ld else ret_fp)))
+        if call_struct:
+            call.abi_struct = call_struct
         if ret_ld:
             tmp = self._new_temp_var(X87_WIDTH)
             stmts.append(Assign(dst=tmp, src=call))
             self.x87 = [tmp]
             self._x87_write_at = insn.addr
+        elif call_struct:
+            tmp = self._new_struct_var(call_struct)
+            stmts.append(Assign(dst=tmp, src=call))
+            var0 = self._xmm_var("XMM0")
+            pre0 = self._snapshot_dependents(var0, "XMM0")
+            stmts.extend(pre0)
+            stmts.append(Assign(
+                dst=Load(addr=AddrOf(target=var0), width=64, fp=True),
+                src=StructField(base=tmp, field_name="x", width=64, fp=True)))
+            self.regs["XMM0"] = var0
+            self._note_write("XMM0", 64)
+            self._xmm_arg_active.add("XMM0")
+            if call_struct == "sse2":
+                var1 = self._xmm_var("XMM1")
+                pre1 = self._snapshot_dependents(var1, "XMM1")
+                stmts.extend(pre1)
+                stmts.append(Assign(
+                    dst=Load(addr=AddrOf(target=var1), width=64, fp=True),
+                    src=StructField(base=tmp, field_name="y", width=64, fp=True)))
+                self.regs["XMM1"] = var1
+                self._note_write("XMM1", 64)
+                self._xmm_arg_active.add("XMM1")
+                self.regs.pop("RAX", None)
+            else:
+                yexpr = StructField(base=tmp, field_name="y", width=64)
+                if "RAX" in self.materialize:
+                    rv = self._reg_var("RAX")
+                    pre = self._snapshot_dependents(rv, "RAX")
+                    stmts.extend(pre)
+                    stmts.append(Assign(dst=rv, src=yexpr))
+                    self.regs["RAX"] = rv
+                else:
+                    self.regs["RAX"] = yexpr
+            self.regs.pop("RDX", None)
         elif ret_fp:
             var = self._xmm_var("XMM0")
             pre = self._snapshot_dependents(var, "XMM0")
@@ -6376,10 +7709,19 @@ class Lifter:
         elif call_width == 128:
             tmp = self._new_temp_var(128)
             stmts.append(Assign(dst=tmp, src=call))
-            self.regs["RAX"] = Cast(arg=tmp, width=64, signed=False)
-            self.regs["RDX"] = Cast(
-                arg=Binary(">>", tmp, Const(64, 128), 128),
-                width=64, signed=False)
+            lo_e = Cast(arg=tmp, width=64, signed=False)
+            hi_e = Cast(arg=Binary(">>", tmp, Const(64, 128), 128),
+                        width=64, signed=False)
+            for reg, val in (("RAX", lo_e), ("RDX", hi_e)):
+                val = self._simplify(val)
+                if reg in self.materialize:
+                    var = self._reg_var(reg)
+                    pre = self._snapshot_dependents(var, reg)
+                    stmts.extend(pre)
+                    stmts.append(Assign(dst=var, src=val))
+                    self.regs[reg] = var
+                else:
+                    self.regs[reg] = val
             self._ret128_tmp = tmp
         elif "RAX" in self.materialize:
             var = self._reg_var("RAX")
@@ -6404,8 +7746,9 @@ class Lifter:
             for r in self.abi.float_args:
                 self._xmm_arg_active.discard(r)
         else:
+            keep = ("XMM0", "XMM1") if call_struct == "sse2" else ("XMM0",)
             for r in self.abi.float_args:
-                if r != "XMM0":
+                if r not in keep:
                     self._xmm_arg_active.discard(r)
         for r in self._arg_regs:
             if r not in ("RAX", "RDX"):
@@ -6599,6 +7942,8 @@ class Lifter:
                         va = ins.end
                         continue
                     if m == "call":
+                        if self._call_is_noreturn(ins):
+                            break
                         tgt = None
                         if ops and ops[0].kind == "imm":
                             tgt = self._probe_local_target(ops[0].imm)
@@ -6829,6 +8174,8 @@ class Lifter:
                         results.add(depth >= 1)
                         break
                     if m == "call":
+                        if self._call_is_noreturn(ins):
+                            break
                         next_depth = 0
                         if ops and ops[0].kind == "imm":
                             tgt = self._probe_local_target(ops[0].imm)
@@ -7092,6 +8439,18 @@ class Lifter:
             if empty_tgt is not None and self._is_empty_target(empty_tgt):
                 expr = self._return_value()
                 if not self._ends_noreturn(stmts):
+                    cur = getattr(self, "_cur_block", None)
+                    if cur is not None:
+                        rdx_v = self.regs.get("RDX")
+                        self._ret_rdx_map[cur.id] = (
+                            self._simplify(rdx_v) if rdx_v is not None else None)
+                        self._ret_xmm0_map[cur.id] = self._capture_xmm_ret("XMM0")
+                        self._ret_xmm1_map[cur.id] = self._capture_xmm_ret("XMM1")
+                        self._ret_xmm0_written[cur.id] = (
+                            self._write_at.get("XMM0", -1) > 0)
+                        rax_v = self.regs.get("RAX")
+                        self._ret_rax_map[cur.id] = (
+                            self._simplify(rax_v) if rax_v is not None else None)
                     stmts.append(Return(
                         self._simplify(expr) if expr is not None else None))
                 return True
@@ -7233,8 +8592,7 @@ class Lifter:
                             args.append(self._param(i))
                         else:
                             args.append(self._thunk_param(i, "I", 64))
-        ext_ld = self._external_ld_sig(target_addr)
-        if ext_ld is not None:
+        if self._external_ld_returns(target_addr):
             ret_ld = True
             if not self.fp_ret_width:
                 self.fp_ret_width = X87_WIDTH
@@ -7268,11 +8626,36 @@ class Lifter:
                     ret_fp = hint
                     if not self.fp_ret_width:
                         self.fp_ret_width = ret_fp
+        ret_128 = False
+        if self.abi.name == "sysv" and not ret_ld and not ret_fp:
+            if target_addr is not None:
+                probe_addr = self._probe_local_target(target_addr)
+                if probe_addr is not None \
+                        and self._probe_target_ret_128(probe_addr):
+                    ret_128 = True
+            if not ret_128 and name:
+                local_sym = self._local_defined_symbol_addr(name)
+                if local_sym is not None \
+                        and self._probe_target_ret_128(local_sym):
+                    ret_128 = True
+        call_struct = ""
+        if self.abi.name == "sysv" and not ret_ld:
+            probe_addr = None
+            if target_addr is not None:
+                probe_addr = self._probe_local_target(target_addr)
+            if probe_addr is None and name:
+                probe_addr = self._local_defined_symbol_addr(name)
+            if probe_addr is not None:
+                call_struct = self._probe_target_ret_struct(probe_addr)
+            if call_struct:
+                ret_128 = False
+                ret_fp = 0
         stmts.append(Return(Call(
             target=name, args=args,
-            width=X87_WIDTH if ret_ld else 64, addr=0,
+            width=X87_WIDTH if ret_ld else 128 if ret_128 else 64, addr=0,
             site=insn.addr, indirect=indirect,
-            target_expr=target_expr, fp_width=X87_WIDTH if ret_ld else ret_fp)))
+            target_expr=target_expr, fp_width=X87_WIDTH if ret_ld else ret_fp,
+            abi_struct=call_struct)))
         return True
 
     @staticmethod
@@ -7639,6 +9022,21 @@ class Lifter:
         if m in self.BIN_MAP and len(ops) == 2:
             if self._has_xmm(ops) and m not in self.FP_BITWISE:
                 return self._asm(insn)
+            if self._has_xmm(ops) and m in self.FP_BITWISE:
+                raw_dst = self._read_operand(ops[0], insn)
+                raw_src = self._read_operand(ops[1], insn)
+                if any(isinstance(e, Var) and e.width == 128 and e.is_param
+                       for e in (raw_dst, raw_src)):
+                    if (ops[0].kind == "reg" and ops[1].kind == "reg"
+                            and canon_reg(ops[0].reg) == canon_reg(ops[1].reg)
+                            and m in ("pxor", "xorps", "xorpd")):
+                        return self._write_operand(ops[0], Const(0, 128), insn)
+                    vdst = self._vec_operand(ops[0], insn)
+                    vsrc = self._vec_operand(ops[1], insn)
+                    if vdst is not None and vsrc is not None:
+                        nv = self._simplify(Binary(
+                            self.BIN_MAP[m], vdst, vsrc, 128))
+                        return self._write_operand(ops[0], nv, insn)
             if (m in ("xor", "sub") and ops[0].kind == "reg"
                     and ops[1].kind == "reg"
                     and canon_reg(ops[0].reg) == canon_reg(ops[1].reg)
@@ -7869,7 +9267,13 @@ class Lifter:
                         if sw in (32, 64):
                             xw = sw
                 self._note_write(ops[0].reg, xw)
-                val = self._read_operand(ops[1], insn)
+                if (xw == 128 and ops[1].kind == "reg"
+                        and ops[1].reg.startswith("XMM")):
+                    val = self._vec_operand(ops[1], insn)
+                    if val is None:
+                        val = self._read_operand(ops[1], insn)
+                else:
+                    val = self._read_operand(ops[1], insn)
                 pair = self._pair_exprs.pop(id(val), None)
                 stmts = self._xmm_write(var, ops[0].reg, val)
                 if pair is not None:
@@ -8153,6 +9557,8 @@ class Lifter:
             is_fp_param = (isinstance(expr, Var) and expr.is_param
                            and (expr.key.startswith("argf:")
                                 or self.xmm_params.get(canon) is expr))
+            if is_fp_param and getattr(expr, "width", 0) == 128:
+                return Call(target="br_v16_to_bits", args=[expr], width=128)
             if self._expr_is_fp(expr) or is_fp_param:
                 width = getattr(expr, "width", 64)
                 if width not in (32, 64):
@@ -8363,7 +9769,7 @@ class Lifter:
                 ret_x87 = self._call_returns_x87_at(insn.end)
                 ops = insn.ops
                 if not ret_x87 and ops and ops[0].kind == "imm":
-                    if self._external_ld_sig(ops[0].imm) is not None:
+                    if self._external_ld_returns(ops[0].imm):
                         ret_x87 = True
                     else:
                         tgt = self._probe_local_target(ops[0].imm)
@@ -8901,6 +10307,10 @@ class Lifter:
         top = self._x87_top(0)
         if top is None:
             return None
+        if m == "fxam":
+            self.x87_sw = Call(target="br_fxam_status", args=[top],
+                               width=64)
+            return []
         if m == "fchs":
             self.x87[0] = self._simplify(Unary("-", top, X87_WIDTH))
             self._x87_write_at = self._cur_addr
@@ -10065,6 +11475,584 @@ class Lifter:
         if canon == "XMM0":
             self._xmm0_width = width
 
+    def _capture_xmm_ret(self, reg: str) -> Optional[Expr]:
+        """Scalar double currently held in an XMM return register."""
+        if self._xmm_reg_widths.get(reg) != 64:
+            return None
+        var = self.regs.get(reg)
+        if not isinstance(var, Var) or var.is_param or var.key.startswith("reg:"):
+            var = self._xmm_var(reg)
+        return Load(addr=AddrOf(target=var), width=64, fp=True)
+
+    def _new_struct_var(self, kind: str) -> Var:
+        self._tmp_seq += 1
+        return Var(key=f"t:{self._tmp_seq}", name=f"t{self._tmp_seq}",
+                   width=64, struct_kind=kind)
+
+    _SSE64_DEST = {
+        "movsd", "addsd", "subsd", "mulsd", "divsd", "sqrtsd", "movq",
+        "cvtsi2sd", "cvtss2sd", "minsd", "maxsd", "roundsd",
+    }
+    _SSE32_DEST = {
+        "movss", "addss", "subss", "mulss", "divss", "sqrtss", "movd",
+        "cvtsi2ss", "cvtsd2ss", "minss", "maxss",
+    }
+    _SSE_COPY_DEST = {
+        "movapd", "movaps", "movups", "movupd", "movdqa", "movdqu",
+    }
+
+    def _struct_ret_writes_return_reg(self, ins: Insn) -> bool:
+        """True when an instruction overwrites a return register."""
+        m = (ins.mnem or "").lower()
+        if m in ("call", "jmp", "ret", "retf", "iret", "iretq",
+                 "cmp", "test", "comisd", "comiss", "ucomisd", "ucomiss",
+                 "push", "pop", "nop", "endbr64"):
+            return False
+        ops = ins.ops
+        if not ops or ops[0].kind != "reg" or not ops[0].reg:
+            return False
+        dst = canon_reg(ops[0].reg)
+        if dst in ("RAX", "RDX"):
+            return self._writes_reg_direct(ins, dst)
+        if dst in ("XMM0", "XMM1"):
+            return (m in self._SSE64_DEST or m in self._SSE32_DEST
+                    or m in self._SSE_COPY_DEST
+                    or m.startswith(("p", "v", "cvt", "movdq", "movap",
+                                     "movup", "xorps", "xorpd", "andps",
+                                     "andpd", "orps", "orpd")))
+        return False
+
+    def _classify_struct_ret_chunk_state(self, insns: List[Insn]) -> dict:
+        """Analyze one straight-line return path ending at a ret."""
+        xmm0_64 = False
+        xmm1_64 = False
+        wrote_xmm0 = False
+        wrote_xmm1 = False
+        read_xmm0 = False
+        read_xmm1 = False
+        has_ret = False
+        last_xmm0 = -1
+        last_xmm1 = -1
+        last_xmm0_mnem = ""
+        used_xmm0 = False
+        used_xmm1 = False
+        last_rax = -1
+        rax_int = False
+        rax_from_xmm = False
+        used_rax = False
+        wrote_rax = False
+        keep_derived_ops = {
+            "add", "sub", "and", "or", "xor", "not", "neg", "inc", "dec",
+            "shl", "shr", "sar", "sal", "rol", "ror", "btc", "btr", "bts",
+            "imul", "lea", "adc", "sbb",
+        }
+        sse_write_prefixes = (
+            "p", "v", "cvt", "movdq", "movap", "movup", "xorps", "xorpd",
+            "andps", "andpd", "orps", "orpd", "unpck", "shuf", "blend",
+            "insert", "extract", "round",
+        )
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if m in ("ret", "retf", "iret", "iretq"):
+                has_ret = True
+                continue
+            if ins.addr in getattr(self, "_canary_addrs", set()):
+                if self._writes_reg_direct(ins, "RAX"):
+                    rax_int = False
+                    rax_from_xmm = False
+                    last_rax = -1
+                    used_rax = False
+                continue
+            if m == "call":
+                cname = ""
+                if ops and ops[0].kind == "imm":
+                    cname = self._import_raw_name(ops[0].imm)
+                if cname in ("__stack_chk_fail",
+                             "__stack_chk_fail_local"):
+                    continue
+                xmm0_64 = xmm1_64 = False
+                wrote_xmm0 = wrote_xmm1 = False
+                read_xmm0 = read_xmm1 = False
+                last_xmm0 = last_xmm1 = last_rax = -1
+                used_xmm0 = used_xmm1 = used_rax = False
+                rax_int = False
+                rax_from_xmm = False
+                wrote_rax = False
+                continue
+            wrote_xmm = None
+            if ops and ops[0].kind == "reg" and ops[0].reg:
+                dst = canon_reg(ops[0].reg)
+                if dst in ("XMM0", "XMM1"):
+                    if m in self._SSE64_DEST or m in self._SSE_COPY_DEST:
+                        wrote_xmm = dst
+                    elif m in self._SSE32_DEST or m.startswith(sse_write_prefixes):
+                        wrote_xmm = dst
+            # Reads of an XMM return register after its last write mean that
+            # value was a temporary, not a second live return register.
+            for pos, op in enumerate(ops):
+                if op.kind != "reg" or not op.reg:
+                    continue
+                r = canon_reg(op.reg)
+                if r == wrote_xmm:
+                    continue
+                if r == "XMM0":
+                    read_xmm0 = True
+                    if last_xmm0 >= 0:
+                        used_xmm0 = True
+                elif r == "XMM1":
+                    read_xmm1 = True
+                    if last_xmm1 >= 0:
+                        used_xmm1 = True
+            wrote_rax = self._writes_reg_direct(ins, "RAX")
+            if wrote_rax:
+                used_rax = False
+            else:
+                for op in ops:
+                    if op.kind == "reg" and op.reg \
+                            and canon_reg(op.reg) in ("RAX", "EAX", "AX", "AL") \
+                            and last_rax >= 0:
+                        used_rax = True
+                    elif op.kind == "mem" and op.mem is not None \
+                            and last_rax >= 0:
+                        if (op.mem.base
+                                and canon_reg(op.mem.base) in ("RAX", "EAX")) \
+                                or (op.mem.index and canon_reg(op.mem.index)
+                                    in ("RAX", "EAX")):
+                            used_rax = True
+            if wrote_xmm == "XMM0":
+                wrote_xmm0 = True
+                if m in self._SSE64_DEST or m in self._SSE_COPY_DEST:
+                    xmm0_64 = True
+                    last_xmm0 = ins.addr
+                    last_xmm0_mnem = m
+                else:
+                    xmm0_64 = False
+                    last_xmm0 = -1
+                    last_xmm0_mnem = ""
+                used_xmm0 = False
+            elif wrote_xmm == "XMM1":
+                wrote_xmm1 = True
+                if m in self._SSE64_DEST or m in self._SSE_COPY_DEST:
+                    xmm1_64 = True
+                    last_xmm1 = ins.addr
+                else:
+                    xmm1_64 = False
+                    last_xmm1 = -1
+                used_xmm1 = False
+            if wrote_rax:
+                reads_xmm = any(
+                    op.kind == "reg" and op.reg
+                    and canon_reg(op.reg).startswith("XMM")
+                    for op in ops)
+                if m in ("movmskpd", "movmskps"):
+                    reads_xmm = True
+                if reads_xmm:
+                    rax_from_xmm = True
+                    rax_int = False
+                    last_rax = ins.addr
+                elif rax_from_xmm and m in keep_derived_ops:
+                    rax_int = False
+                    last_rax = ins.addr
+                else:
+                    rax_from_xmm = False
+                    rax_int = True
+                    last_rax = ins.addr
+        kind = ""
+        if xmm0_64 and xmm1_64 and not used_xmm0 and not used_xmm1:
+            kind = "sse2"
+        elif (xmm0_64 and (rax_int or rax_from_xmm)
+                and not used_xmm0 and not used_rax):
+            kind = "sse_int"
+        return {
+            "kind": kind, "xmm0_64": xmm0_64, "xmm1_64": xmm1_64,
+            "wrote_xmm0": wrote_xmm0, "wrote_xmm1": wrote_xmm1,
+            "read_xmm0": read_xmm0, "read_xmm1": read_xmm1,
+            "used_xmm0": used_xmm0, "used_xmm1": used_xmm1,
+            "rax_int": rax_int, "rax_from_xmm": rax_from_xmm,
+            "used_rax": used_rax, "wrote_rax": wrote_rax,
+            "last_rax": last_rax, "last_xmm0": last_xmm0,
+            "last_xmm0_mnem": last_xmm0_mnem, "has_ret": has_ret,
+        }
+
+    def _classify_struct_ret_chunk(self, insns: List[Insn]) -> str:
+        return self._classify_struct_ret_chunk_state(insns)["kind"]
+
+    def _jmp_tail_reaches_ret(self, start: int, by_addr: Dict[int, Insn],
+                              ret_addrs: set) -> bool:
+        """True when a branch tail reaches ret without clobbering return lanes."""
+        work = [start]
+        seen: set = set()
+        canary = getattr(self, "_canary_addrs", set())
+        while work and len(seen) < 64:
+            va = work.pop()
+            if va in seen:
+                continue
+            seen.add(va)
+            ins = by_addr.get(va)
+            if ins is None:
+                ins = self.dis.decode_one(va)
+                if ins is None:
+                    continue
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if m in ("ret", "retf", "iret", "iretq"):
+                return True
+            if m == "call":
+                if self._call_is_noreturn(ins):
+                    continue
+                continue
+            if ins.addr not in canary and ins.end not in canary:
+                if self._struct_ret_writes_return_reg(ins) \
+                        or self._writes_reg_direct(ins, "RAX"):
+                    continue
+            if m == "jmp":
+                if ops and ops[0].kind == "imm":
+                    work.append(ops[0].imm)
+                continue
+            if m.startswith("j"):
+                if ops and ops[0].kind == "imm":
+                    work.append(ops[0].imm)
+                work.append(ins.end)
+                continue
+            work.append(ins.end)
+        return False
+
+    def _classify_struct_ret_insns(self, insns: List[Insn]) -> str:
+        """Classify a small SysV aggregate return over all return paths."""
+        chunks: List[List[Insn]] = []
+        cur: List[Insn] = []
+        for ins in insns:
+            cur.append(ins)
+            if (ins.mnem or "").lower() in (
+                    "ret", "retf", "iret", "iretq"):
+                chunks.append(cur)
+                cur = []
+        if cur:
+            chunks.append(cur)
+        ret_addrs = {
+            ins.addr for ins in insns
+            if (ins.mnem or "").lower() in ("ret", "retf", "iret", "iretq")
+        }
+        by_addr = {ins.addr: ins for ins in insns}
+        states = []
+        for ch in chunks:
+            st = self._classify_struct_ret_chunk_state(ch)
+            if not st["has_ret"]:
+                for term in reversed(ch):
+                    if (term.mnem or "").lower() != "jmp" \
+                            or not term.ops or term.ops[0].kind != "imm":
+                        continue
+                    tgt = term.ops[0].imm
+                    if tgt in ret_addrs or self._jmp_tail_reaches_ret(
+                            tgt, by_addr, ret_addrs):
+                        st["has_ret"] = True
+                    break
+            states.append(st)
+        kinds = {st["kind"] for st in states
+                 if st["kind"] and st["has_ret"]}
+        if "sse2" in kinds:
+            return "sse2"
+        if "sse_int" in kinds:
+            return "sse_int"
+        # Conditional D2 functions can return an untouched incoming XMM lane
+        # on one branch and an updated other lane on another branch: neither
+        # flat chunk writes both registers, but together they cover both.
+        rets = [st for st in states if st["has_ret"]]
+        active = [st for st in rets
+                  if st["wrote_xmm0"] or st["wrote_xmm1"]
+                  or st["wrote_rax"] or st["read_xmm0"] or st["read_xmm1"]]
+        if len(active) >= 2 and len(active) == len(rets) \
+                and any(st["xmm0_64"] for st in active) \
+                and any(st["xmm1_64"] for st in active):
+            ok = True
+            for st in active:
+                if st["used_xmm0"] or st["used_xmm1"]:
+                    ok = False
+                    break
+                if st["wrote_xmm0"] and not st["xmm0_64"]:
+                    ok = False
+                    break
+                if st["wrote_xmm1"] and not st["xmm1_64"]:
+                    ok = False
+                    break
+                if not st["xmm0_64"] and st["read_xmm0"]:
+                    ok = False
+                    break
+                if not st["xmm1_64"] and st["read_xmm1"]:
+                    ok = False
+                    break
+                if not st["xmm0_64"] and not st["xmm1_64"]:
+                    ok = False
+                    break
+            if ok:
+                return "sse2"
+        return ""
+
+    def _last_xmm0_write_mnem(self, insns: List[Insn]) -> str:
+        last = ""
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if not ops or ops[0].kind != "reg" or not ops[0].reg:
+                continue
+            if canon_reg(ops[0].reg) != "XMM0":
+                continue
+            if (m in self._SSE64_DEST or m in self._SSE_COPY_DEST
+                    or m in self._SSE32_DEST or m.startswith((
+                        "p", "v", "cvt", "movdq", "movap", "movup",
+                        "xorps", "xorpd", "andps", "andpd", "orps", "orpd"))):
+                last = m
+        return last
+
+    def _probe_target_ret_struct(self, addr: Optional[int]) -> str:
+        """Probe a local direct target for a 2-register struct return."""
+        if addr is None:
+            return ""
+        cache = getattr(self, "_ret_struct_cache", None)
+        if cache is not None and addr in cache:
+            return cache[addr]
+        active = getattr(self, "_ret_struct_active", None)
+        if active is None:
+            active = set()
+            self._ret_struct_active = active
+        if addr in active:
+            return ""
+        active.add(addr)
+        try:
+            out = self._probe_target_ret_struct_inner(addr)
+        finally:
+            active.discard(addr)
+        if cache is not None:
+            cache[addr] = out
+        return out
+
+    def _struct_ret_has_fp_compare(self, insns: List[Insn]) -> bool:
+        """True when an FP compare reads XMM0/XMM1 (loop condition evidence)."""
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            if m not in self.FP_COMPARE:
+                continue
+            for op in ins.ops:
+                if op.kind == "reg" and op.reg \
+                        and canon_reg(op.reg) in ("XMM0", "XMM1"):
+                    return True
+        return False
+
+    def _struct_call_suffix_preserves(self, kind: str,
+                                      suffix: List[Insn]) -> bool:
+        """Check whether post-call code keeps both aggregate result lanes."""
+        used_x0 = False
+        used_second = False
+        x0_ok = True
+        second_ok = True
+        for ins in suffix:
+            m = (ins.mnem or "").lower()
+            if m in ("ret", "retf", "iret", "iretq"):
+                break
+            canary_addrs = getattr(self, "_canary_addrs", set())
+            if ins.addr in canary_addrs or ins.end in canary_addrs:
+                continue
+            if m == "call":
+                if self._call_is_noreturn(ins):
+                    continue
+                return False
+            ops = ins.ops
+            wrote_x0 = False
+            wrote_x1 = False
+            if ops and ops[0].kind == "reg" and ops[0].reg:
+                dst = canon_reg(ops[0].reg)
+                if dst == "XMM0" and (m in self._SSE64_DEST
+                                      or m in self._SSE_COPY_DEST):
+                    wrote_x0 = True
+                if dst == "XMM1" and (m in self._SSE64_DEST
+                                      or m in self._SSE_COPY_DEST):
+                    wrote_x1 = True
+            wrote_second = (self._writes_reg_direct(ins, "RAX")
+                            if kind == "sse_int" else wrote_x1)
+            second_reg = "RAX" if kind == "sse_int" else "XMM1"
+
+            def reads(r: str, own_write: bool) -> bool:
+                for pos, op in enumerate(ops):
+                    if op.kind == "reg" and op.reg \
+                            and canon_reg(op.reg) == r:
+                        if own_write and pos == 0:
+                            continue
+                        return True
+                    if r == "RAX" and op.kind == "mem" and op.mem is not None:
+                        if op.mem.base and canon_reg(op.mem.base) == "RAX":
+                            return True
+                        if op.mem.index and canon_reg(op.mem.index) == "RAX":
+                            return True
+                return False
+
+            reads_x0 = reads("XMM0", wrote_x0)
+            reads_second = reads(second_reg, wrote_second)
+            if wrote_x0:
+                if reads_second:
+                    return False
+                used_x0 = False
+                x0_ok = True
+            elif reads_x0:
+                used_x0 = True
+            if wrote_second:
+                if reads_x0:
+                    return False
+                if kind == "sse_int":
+                    for op in ops:
+                        if op.kind == "reg" and op.reg \
+                                and canon_reg(op.reg).startswith("XMM"):
+                            return False
+                used_second = False
+                second_ok = True
+            elif reads_second:
+                used_second = True
+        return x0_ok and second_ok and not used_x0 and not used_second
+
+    def _probe_target_ret_struct_inner(self, addr: int) -> str:
+        size = self.image.symbol_sizes.get(addr, 0)
+        had_size = 0 < size <= 8192
+        if not had_size:
+            size = 512
+        end = addr + size
+        va = addr
+        insns: List[Insn] = []
+        steps = 0
+        while va < end and steps < 1024:
+            ins = self.dis.decode_one(va)
+            if ins is None:
+                break
+            steps += 1
+            insns.append(ins)
+            va = ins.end
+            if not had_size and (ins.mnem or "").lower() in (
+                    "ret", "retf", "iret", "iretq"):
+                break
+        kind = self._classify_struct_ret_insns(insns)
+        if kind:
+            fpw = self._probe_target_ret_fp(addr)
+            if kind == "sse_int":
+                if fpw in (32, 80, 128):
+                    return ""
+            elif fpw in (32, 80, 128):
+                return ""
+            return kind
+        symbols = getattr(self.image, "symbols", {})
+        # A tail jump to a known function inherits that function's aggregate
+        # return ABI (compilers emit this for trivial forwarding wrappers).
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            if m == "jmp" and ins.ops and ins.ops[0].kind == "imm":
+                tgt = self._probe_local_target(ins.ops[0].imm)
+                if tgt is None or tgt == addr:
+                    continue
+                if tgt not in symbols and tgt not in self.image.symbol_sizes:
+                    continue
+                k = self._probe_target_ret_struct(tgt)
+                if k:
+                    return k
+        # A direct call to a struct-returning function followed only by
+        # epilogue instructions (no writes to a return register) forwards it.
+        for idx, ins in enumerate(insns):
+            m = (ins.mnem or "").lower()
+            if m == "call" and ins.ops and ins.ops[0].kind == "imm":
+                tgt = self._probe_local_target(ins.ops[0].imm)
+                if tgt is None or tgt == addr:
+                    continue
+                if tgt not in symbols and tgt not in self.image.symbol_sizes:
+                    continue
+                k = self._probe_target_ret_struct(tgt)
+                if not k:
+                    continue
+                if self._struct_call_suffix_preserves(k, insns[idx + 1:]):
+                    return k
+        return ""
+
+    def _has_struct_call_target(self, insns: List[Insn], kind: str) -> bool:
+        """True when a direct local call/jmp targets a function of this kind."""
+        symbols = getattr(self.image, "symbols", {})
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            if m not in ("call", "jmp") or not ins.ops \
+                    or ins.ops[0].kind != "imm":
+                continue
+            tgt = self._probe_local_target(ins.ops[0].imm)
+            if tgt is None:
+                continue
+            if tgt not in symbols and tgt not in self.image.symbol_sizes:
+                continue
+            if self._probe_target_ret_struct(tgt) == kind:
+                return True
+        return False
+
+    def _fix_struct_returns(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Rewrite SysV D2/DX aggregate returns once scalar fixes have run."""
+        self.struct_ret = ""
+        if self.abi.name != "sysv":
+            return
+        if self.fp_ret_width in (32, 128) or self._x87_return:
+            return
+        kind = self._classify_struct_ret_insns(self.fn.insns)
+        if kind not in ("sse2", "sse_int"):
+            start = getattr(self.fn, "start", None)
+            if start is not None:
+                pstart = self._probe_local_target(start) or start
+                kind = self._probe_target_ret_struct(pstart)
+        if kind not in ("sse2", "sse_int"):
+            return
+        fpw = self.fp_ret_width
+        if fpw in (32, 80):
+            return
+        rets = []
+        for bid, lb in lifted.items():
+            for s in lb.stmts:
+                if isinstance(s, Return):
+                    rets.append((bid, s))
+        if not rets:
+            return
+        rewrites = []
+        if kind == "sse2":
+            for bid, s in rets:
+                if isinstance(s.value, Call) and s.value.abi_struct == "sse2":
+                    continue
+                if isinstance(s.value, StructMake) and s.value.kind == "sse2":
+                    continue
+                x0 = self._ret_xmm0_map.get(bid)
+                x1 = self._ret_xmm1_map.get(bid)
+                if x0 is None and s.value is not None:
+                    x0 = s.value
+                if x0 is None or x1 is None:
+                    if isinstance(s.value, Call) and s.value.abi_struct:
+                        return
+                    return
+                rewrites.append((s, x0, x1))
+            for s, x0, x1 in rewrites:
+                s.value = StructMake(kind="sse2", fields=[x0, x1], width=128)
+        else:
+            for bid, s in rets:
+                if isinstance(s.value, Call) and s.value.abi_struct == "sse_int":
+                    continue
+                if isinstance(s.value, StructMake) and s.value.kind == "sse_int":
+                    continue
+                if not self._ret_xmm0_written.get(bid) \
+                        and self._struct_ret_has_fp_compare(self.fn.insns):
+                    return
+                x0 = self._ret_xmm0_map.get(bid)
+                rax = self._ret_rax_map.get(bid)
+                if x0 is None and s.value is not None:
+                    x0 = s.value
+                if x0 is None or rax is None:
+                    if isinstance(s.value, Call) and s.value.abi_struct:
+                        return
+                    return
+                rewrites.append((s, x0, rax))
+            for s, x0, rax in rewrites:
+                s.value = StructMake(kind="sse_int", fields=[x0, rax], width=128)
+        self.struct_ret = kind
+        # The aggregate now defines the ABI; it is not a scalar double return.
+        if self.fp_ret_width in (32, 64):
+            self.fp_ret_width = None
+
     def _return_value(self) -> Optional[Expr]:
         """Expression the current ret really hands back."""
         if self.x87_enabled:
@@ -10596,6 +12584,71 @@ class Lifter:
         except Exception:
             pass
         return e
+
+    def _trim_unused_trailing_params(
+            self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Drop trailing register parameters no emitted statement reads.
+
+        GCC can push a dead caller-saved register at -Os purely to align the
+        stack before a call and pop it into a scratch register afterwards.
+        Reading the pushed register used to seed a phantom trailing argument
+        even though nothing in the lifted body ever referenced it.
+        """
+        if self._stack_arg_offsets:
+            return
+        referenced: Set[int] = set()
+
+        def note(e: Optional[Expr]) -> None:
+            for node in walk_expr(e):
+                if not isinstance(node, Var) or not node.is_param:
+                    continue
+                for prefix in ("arg:", "argf:", "stk:"):
+                    if node.key.startswith(prefix):
+                        try:
+                            referenced.add(int(node.key[len(prefix):]))
+                        except ValueError:
+                            pass
+                        break
+
+        def visit(stmts: List[Stmt]) -> None:
+            for s in stmts:
+                if isinstance(s, Assign):
+                    note(s.dst)
+                    note(s.src)
+                elif isinstance(s, CallStmt):
+                    note(s.call)
+                    note(getattr(s, "result", None))
+                elif isinstance(s, Return):
+                    note(s.value)
+                elif isinstance(s, If):
+                    note(s.cond)
+                    visit(s.then_body)
+                    visit(s.else_body)
+                elif isinstance(s, While):
+                    note(s.cond)
+                    visit(s.body)
+                elif isinstance(s, For):
+                    if s.init is not None:
+                        visit([s.init])
+                    note(s.cond)
+                    if s.step is not None:
+                        visit([s.step])
+                    visit(s.body)
+                elif isinstance(s, Switch):
+                    note(s.value)
+                    for _vals, body in s.cases or []:
+                        visit(body)
+                    visit(s.default)
+
+        for lb in lifted.values():
+            note(getattr(lb, "cond", None))
+            visit(lb.stmts)
+        keep = set(referenced) | set(self.float_params) \
+            | set(self._stack_param_fp) | set(self._stack_param_widths)
+        params = sorted(self.params_used)
+        while params and params[-1] not in keep:
+            params.pop()
+        self.params_used = set(params)
 
     def _prune_dead_temps(self, lifted: Dict[int, LiftedBlock]) -> None:
         """Drop temporary assignments whose value no branch or return reads.

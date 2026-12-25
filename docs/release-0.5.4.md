@@ -341,4 +341,95 @@ v0.5.4. Push to origin and publication as a GitHub pre-release named
 binrestore 0.5.4 Pro Preview are pending GitHub authentication from this
 cloud host.
 
+Post-release working tree fixes (2026-12-26)
+
+The following changes are present in the uncommitted working tree on top of
+the published v0.5.4 tag; they have not been committed, tagged, pushed or
+published.
+
+- libc signature corrections: difftime is registered as a double return in
+  XMM0, and open/fcntl/ioctl wrappers keep their explicit third mode
+  argument instead of dropping it from the recovered prototype and call.
+- Long double math and mixed math wrapper entries, vector argument/return
+  128-bit paths, and SysV __int128 / two-register integer returns were
+  tightened so generated code compiles and matches the original ABI.
+- SysV two-eightbyte aggregate returns are recovered as br_sse2
+  ({double,double} in XMM0/XMM1) and br_sse_int ({double,uint64_t} in
+  XMM0/RAX). This covers direct producers and consumers, call+ret forwarding
+  wrappers, tail-jump wrappers, conditional returns and loop-carried
+  aggregates at -O0/-O1/-O2/-O3/-Os. The pass classifies return paths per
+  ret chunk, follows direct tail jumps and forwarding calls to known local
+  targets, and keeps scalar double/integer loop returns from being
+  misclassified as aggregates.
+- The same aggregate lifting path preserves 16-byte integer structs
+  (U2/I4), I2/U1/F2/U3 aggregates on the already supported paths, and
+  aggregate arguments flowing through XMM/RAX state. A loop-body return
+  capture now reads the materialized loop-carried XMM0/XMM1 variables even
+  when the straight-line write_at map is stale at an exit block; scalar
+  integer returns additionally require an explicit XMM0 write on the return
+  path (or a proven aggregate call return) to avoid turning ordinary
+  float-temporary loops such as w_mix/for_mix/int_count_fp into aggregates.
+- Known limit: an identity aggregate function compiled to only ret or to a
+  register copy (for example idD2/idDX at -O1 and above, where the incoming
+  argument registers are already the return registers) remains
+  indistinguishable from a scalar or void function in the binary; runtime
+  register preservation makes calls through the original ABI work, but the
+  recovered C prototype does not describe its source parameter count.
+- Follow-up aggregate loops: loopDX, sumcall, condLoopDX and loopCondD2
+  were added as regression cases after finding that -Os loopDX dropped the
+  XMM0 lane and -O1 sumcall treated the aggregate as a scalar double. Loop
+  sse_int acceptance now allows a stale write_at exit only when the function
+  has no floating comparison reading XMM0/XMM1 (keeping scalar FP-temp loops
+  such as w_mix/for_mix/int_count_fp as integer returns), and a direct call
+  to a struct-returning callee followed by independent updates of both return
+  lanes keeps the aggregate return type. One remaining machine-twin boundary
+  is noted: a loop-carried DX return whose loop also uses a floating compare
+  on XMM0 can still fall back to the scalar policy when write_at is stale.
+- Verification for this working tree: verify_round14_fixes.py 544 checks /
+  0 failed across -O0/-O1/-O2/-O3/-Os with strict -Werror compilation and
+  runtime differential checks; verify_round14_stack_protector.py, the same
+  fixture compiled with -fstack-protector-all, also passes 544 checks /
+  0 failed across all five levels; strict aggregate probes for probeC2 and
+  probeF all pass; all 68 verify scripts exit 0, verify_loop_int_return 537/0,
+  verify_round7 52/0, verify_round4 100/0, verify_round8 1107/0,
+  verify_round9 610/0, verify_round10 280/0, verify_round11 935/0,
+  verify_round12 820/0, verify_round13 134/0, verify_stack 48/48,
+  verify_abi 10/10, verify_recovery 13/13, verify_div128 8/0 and selftest
+  38/0.
+
+Stack-protector and DX-lane follow-up (2026-12-26)
+
+- Target argument and return probing now treats __stack_chk_fail and
+  __stack_chk_fail_local calls as noreturn, so a wrapper that ends in a
+  canary failure path no longer produces fourteen false parameters or walks
+  past a return. The return-lane classifier invalidates the RAX return slot
+  when the canary sequence writes RAX, counts RAX-based memory operands as
+  RAX reads, and recognizes branch paths that jump to the canary epilogue
+  before reaching ret. Struct-call suffix forwarding skips canary
+  instructions and noreturn calls.
+- For SysV DX ({double,uint64_t}) and D2 returns whose second lane is built
+  by cvttsd2si or movq from XMM0, the return classifier accepts the
+  floating-to-integer lane and no longer rejects every sse_int shape that
+  also contains a floating comparison. Chunk classification only considers
+  chunks that actually reach ret. _fix_int128_returns leaves an existing
+  struct call or StructMake return untouched, avoiding an unsigned __int128
+  type on canary-protected conditional aggregate returns such as
+  condLoopDX.
+- The XMM width map now records movq from GPR or memory into XMM as 64 bits
+  and movd as 32 bits, so a stack-protected packed float pair function such
+  as mkF2 keeps its 64-bit return container instead of being reduced to
+  float; its caller useF2 then matches at runtime.
+- Known limits confirmed by probes after this round: an aggregate producer
+  that leaves one return lane untouched (D2 {x + 1, y}, DX {x, y + 3}, a
+  branch that changes only one lane, or a wrapper forwarding such a callee)
+  is machine-identical to a scalar double or uint64_t function at -O1 and
+  above and is not recovered as an aggregate. Mixed floating-point aggregate
+  members such as {float,uint64_t}, {float,float,float}, {float,double} and
+  {float,uint32} are outside the current br_sse2/br_sse_int coverage; int
+  plus double aggregates ({int,double}) are recovered. A loop-carried DX
+  return whose loop also compares XMM0 can still fall back to scalar policy
+  when the write_at state is stale.
+- All 69 verify scripts exit 0 after adding the stack-protector variant,
+  selftest is 38 passed / 0 failed, and smoke is ALL OK (10/10).
+
 [End of file.]

@@ -378,8 +378,11 @@ class BaseEmitter:
         return []
 
     def _arg_type(self, index: int, float_params: Dict[int, int],
-                  param_widths: Dict[int, int], param_fp: Dict[int, int]) -> str:
+                  param_widths: Dict[int, int], param_fp: Dict[int, int],
+                  vector_params: Optional[Dict[int, int]] = None) -> str:
         """Type of one argument, reusing the stack-parameter width decisions."""
+        if vector_params and index in vector_params:
+            return self.type_name(128)
         if index in param_fp:
             return self.type_name(param_fp[index], fp=True)
         if index in float_params:
@@ -389,7 +392,8 @@ class BaseEmitter:
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
-                  param_fp: Optional[Dict[int, int]] = None) -> str:
+                  param_fp: Optional[Dict[int, int]] = None,
+                  vector_params: Optional[Dict[int, int]] = None) -> str:
         """Function declaration line; subclasses replace the syntax."""
         return f"{self.safe_name()}()"
 
@@ -398,7 +402,8 @@ class BaseEmitter:
                       ret_fp: bool = False,
                       float_params: Optional[Dict[int, int]] = None,
                       param_widths: Optional[Dict[int, int]] = None,
-                      param_fp: Optional[Dict[int, int]] = None) -> str:
+                      param_fp: Optional[Dict[int, int]] = None,
+                      vector_params: Optional[Dict[int, int]] = None) -> str:
         """Assemble signature, declarations, body and the closing token."""
         self.ret_void = not has_ret
         self.params_count = max(params, 0)
@@ -408,12 +413,13 @@ class BaseEmitter:
                         if isinstance(s, Return) and s.value is not None), default=0)
             if not ret_fp:
                 ret_width = max(ret_width, wide)
+        ret_fp_scalar = ret_fp and ret_width != 128
         if not has_ret:
             self.ret_type = "void"
-        elif ret_fp:
+        elif ret_fp_scalar:
             self.ret_type = "float" if ret_width == 32 else "double"
         else:
-            self.ret_type = type_of(ret_width)
+            self.ret_type = self.type_name(ret_width)
         self._ret_width = ret_width
         self._has_ret = has_ret
         self._ret_fp = ret_fp
@@ -423,7 +429,8 @@ class BaseEmitter:
             lines.extend(externs)
             lines.append("")
         lines.append(self.signature(params, ret_width, has_ret, ret_fp,
-                                    float_params, param_widths, param_fp) + self.open_suffix())
+                                    float_params, param_widths, param_fp,
+                                    vector_params) + self.open_suffix())
         decls = self.declare_locals(body)
         if decls:
             lines.extend(decls)
@@ -485,20 +492,22 @@ class RustEmitter(BaseEmitter):
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
-                  param_fp: Optional[Dict[int, int]] = None) -> str:
+                  param_fp: Optional[Dict[int, int]] = None,
+                  vector_params: Optional[Dict[int, int]] = None) -> str:
         """Rust fn declaration with typed arguments and return type."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
         widths = param_widths or {}
         stack_fp = param_fp or {}
+        vectors = vector_params or {}
         args = []
         for i in range(max(params, 0)):
             name = names[i] if i < len(names) else f"a{i + 1}"
-            args.append(f"{name}: {self._arg_type(i, floats, widths, stack_fp)}")
+            args.append(f"{name}: {self._arg_type(i, floats, widths, stack_fp, vectors)}")
         if not has_ret:
             ret = "()"
         else:
-            ret = self._rust_type(ret_width, fp=ret_fp)
+            ret = self._rust_type(ret_width, fp=(ret_fp and ret_width != 128))
         return f"fn {self.safe_name()}({', '.join(args)}) -> {ret}"
 
     def declare_locals(self, stmts: List[Stmt]) -> List[str]:
@@ -620,17 +629,19 @@ class PythonEmitter(BaseEmitter):
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
-                  param_fp: Optional[Dict[int, int]] = None) -> str:
+                  param_fp: Optional[Dict[int, int]] = None,
+                  vector_params: Optional[Dict[int, int]] = None) -> str:
         """Python def line with type annotations."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
         widths = param_widths or {}
         stack_fp = param_fp or {}
+        vectors = vector_params or {}
         args = []
         for i in range(max(params, 0)):
             name = names[i] if i < len(names) else f"a{i + 1}"
-            args.append(f"{name}: {self._arg_type(i, floats, widths, stack_fp)}")
-        ret = "None" if not has_ret else ("float" if ret_fp else "int")
+            args.append(f"{name}: {self._arg_type(i, floats, widths, stack_fp, vectors)}")
+        ret = "None" if not has_ret else ("float" if ret_fp and ret_width != 128 else "int")
         return f"def {self.safe_name()}({', '.join(args)}) -> {ret}"
 
     def open_suffix(self) -> str:
@@ -779,4 +790,5 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
     return em.function_text(body, params, ret_width, has_ret,
                             ret_fp=ret_fp, float_params=lf.float_params,
                             param_widths=lf.stack_param_widths,
-                            param_fp=lf.stack_param_fp)
+                            param_fp=lf.stack_param_fp,
+                            vector_params=getattr(lf, "vector_params", None))

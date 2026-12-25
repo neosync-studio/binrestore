@@ -17,8 +17,8 @@ from typing import Dict, List, Mapping, Optional
 from .ir import (
     AddrOf, Assign, AsmHint, Binary, Break, Call, CallStmt, Cast, Comment, Const,
     Continue,
-    Expr, For, Global, Goto, If, Label, Load, Reg, Return, Select, Stmt, Switch,
-    Unary, Var, While, walk_expr,
+    Expr, For, Global, Goto, If, Label, Load, Reg, Return, Select, Stmt,
+    StructField, StructMake, Switch, Unary, Var, While, walk_expr,
 )
 from .prelude import HELPER_NAMES
 from .lift import HELPER_RET128, LiftedFunction
@@ -158,6 +158,8 @@ def type_of(width: int, signed: bool = False, fp: bool = False) -> str:
     if width == 80:
         return "long double"
     if fp:
+        if width == 128:
+            return "br_v16"
         return "float" if width <= 32 else "double"
     if width > 64:
         return "__int128" if signed else "unsigned __int128"
@@ -224,6 +226,9 @@ class Emitter:
         self.float_param_names: Dict[str, int] = {}
         self.var_fp: Dict[str, int] = {}
         self.fp_funcs: Dict[str, int] = {}
+        self.ret128_funcs: set = set()
+        self.struct_funcs: Dict[str, str] = {}
+        self.struct_ret = getattr(lf, "struct_ret", "") or ""
         self.func_sigs: Dict[str, set] = {}
         self.flex_funcs: set = set()
 
@@ -345,6 +350,8 @@ class Emitter:
                                  "br_f80_set_lo_ptr", "br_f80_set_hi_ptr")
                     or (e.target in FP_MINMAX_WIDTH
                         and getattr(e, "width", None) in (32, 64)))
+        if isinstance(e, StructField):
+            return e.fp
         if isinstance(e, Binary):
             if e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
                 return False
@@ -398,6 +405,8 @@ class Emitter:
             if e.target in FP_MINMAX_WIDTH:
                 return FP_MINMAX_WIDTH[e.target]
             return 0
+        if isinstance(e, StructField):
+            return e.width if e.fp else 0
         if isinstance(e, Binary):
             return max(self._fp_width(e.left), self._fp_width(e.right))
         if isinstance(e, Select):
@@ -465,6 +474,10 @@ class Emitter:
             if e.op in ("-", "+", "~"):
                 return self._static_width(e.arg)
             return 64
+        if isinstance(e, StructField):
+            return e.width
+        if isinstance(e, StructMake):
+            return 128
         if isinstance(e, Binary):
             if e.op in ("<<", ">>"):
                 return self._static_width(e.left)
@@ -586,6 +599,16 @@ class Emitter:
             if off:
                 return f"(uint64_t)((uintptr_t)&{obj} + 0x{off:x})"
             return f"(uint64_t)(uintptr_t)&{obj}"
+
+        if isinstance(e, StructField):
+            return f"{self.expr(e.base, 1)}.{e.field_name}"
+
+        if isinstance(e, StructMake):
+            t = "br_sse2" if e.kind == "sse2" else "br_sse_int"
+            vals = [self.expr(f, 1) for f in e.fields]
+            while len(vals) < 2:
+                vals.append("0")
+            return "(" + t + "){" + ", ".join(vals[:2]) + "}"
 
         if isinstance(e, Load):
             inner = e.addr
@@ -821,7 +844,10 @@ class Emitter:
                 cast_call = False
             if cast_call:
                 ptypes = [self._c_arg_type(a) for a in e.args]
-                if fpw == 32:
+                abi_struct = getattr(e, "abi_struct", "")
+                if abi_struct:
+                    rtype = "br_sse2" if abi_struct == "sse2" else "br_sse_int"
+                elif fpw == 32:
                     rtype = "float"
                 elif fpw == 64:
                     rtype = "double"
@@ -962,8 +988,13 @@ class Emitter:
                     lines.append(f"{pad}{self.expr(s.value)};")
                 lines.append(f"{pad}return;")
             else:
-                lines.append(f"{pad}return "
-                             f"{'0' if s.value is None else self._return_value(s.value)};")
+                if s.value is None and self.struct_ret:
+                    zero = ("(br_sse2){0}" if self.struct_ret == "sse2"
+                            else "(br_sse_int){0}")
+                    lines.append(f"{pad}return {zero};")
+                else:
+                    lines.append(f"{pad}return "
+                                 f"{'0' if s.value is None else self._return_value(s.value)};")
 
         elif isinstance(s, If):
             lines.append(f"{pad}if ({self.expr(s.cond)}) {{")
@@ -1035,15 +1066,20 @@ class Emitter:
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
-                  param_fp: Optional[Dict[int, int]] = None) -> str:
+                  param_fp: Optional[Dict[int, int]] = None,
+                  vector_params: Optional[Dict[int, int]] = None) -> str:
         """Prototype line: return type, name and the guessed argument list."""
         names = ["a1", "a2", "a3", "a4", "a5", "a6"]
         floats = float_params or {}
         widths = param_widths or {}
         stack_fp = param_fp or {}
+        vectors = vector_params or {}
         args = []
         for i in range(max(params, 0)):
             name = names[i] if i < len(names) else f"a{i + 1}"
+            if vectors.get(i) == 128:
+                args.append(f"br_v16 {name}")
+                continue
             fp_width = stack_fp.get(i)
             if fp_width:
                 kind = type_of(fp_width, fp=True)
@@ -1053,6 +1089,9 @@ class Emitter:
             args.append(f"{kind} {name}")
         if not has_ret:
             ret = "void"
+        elif self.struct_ret:
+            ret = ("br_sse2" if self.struct_ret == "sse2"
+                   else "br_sse_int")
         elif ret_fp:
             ret = type_of(ret_width, fp=True)
         else:
@@ -1116,11 +1155,18 @@ class Emitter:
                         prev = self.var_width.get(node.key, 0)
                         if node.width > prev:
                             self.var_width[node.key] = node.width
+                        if getattr(node, "struct_kind", ""):
+                            self.used_vars[node.key].struct_kind = node.struct_kind
                 elif isinstance(node, Call):
                     if not getattr(node, "indirect", "") and not is_library(node.target):
                         self.used_funcs.add(node.target)
+                        abi_struct = getattr(node, "abi_struct", "")
+                        if abi_struct:
+                            self.struct_funcs[node.target] = abi_struct
                         if getattr(node, "fp_width", 0) in (32, 64, 80):
                             self.fp_funcs[node.target] = node.fp_width
+                        if getattr(node, "width", 64) == 128:
+                            self.ret128_funcs.add(node.target)
                         types = tuple(self._c_arg_type(a) for a in node.args)
                         sigs = self.func_sigs.setdefault(node.target, set())
                         sigs.add(types)
@@ -1217,6 +1263,11 @@ class Emitter:
             if name in params:
                 continue
             storage = "volatile " if volatile else ""
+            sk = getattr(v, "struct_kind", "")
+            if sk:
+                st = "br_sse2" if sk == "sse2" else "br_sse_int"
+                decls.append(f"    {storage}{st} {name} = {{0}};")
+                continue
             fpw = self.var_fp.get(key)
             w = fpw or self.var_width.get(key, v.width)
             decls.append(f"    {storage}{type_of(w, fp=bool(fpw))} "
@@ -1244,7 +1295,9 @@ class Emitter:
         for n in names:
             if n == own:
                 ret = self.ret_type
-            elif n in HELPER_RET128:
+            elif n in self.struct_funcs:
+                ret = "br_sse2" if self.struct_funcs[n] == "sse2" else "br_sse_int"
+            elif n in HELPER_RET128 or n in self.ret128_funcs:
                 ret = "unsigned __int128"
             elif n in self.fp_funcs:
                 ret = type_of(self.fp_funcs[n], fp=True)
@@ -1277,7 +1330,8 @@ class Emitter:
                       ret_fp: bool = False,
                       float_params: Optional[Dict[int, int]] = None,
                       param_widths: Optional[Dict[int, int]] = None,
-                      param_fp: Optional[Dict[int, int]] = None) -> str:
+                      param_fp: Optional[Dict[int, int]] = None,
+                      vector_params: Optional[Dict[int, int]] = None) -> str:
         """Full function text: signature, declarations, body, epilogue."""
         self.ret_void = not has_ret
         self.params_count = max(params, 0)
@@ -1294,6 +1348,9 @@ class Emitter:
                 ret_width = max(ret_width, wide)
         if not has_ret:
             self.ret_type = "void"
+        elif self.struct_ret:
+            self.ret_type = ("br_sse2" if self.struct_ret == "sse2"
+                             else "br_sse_int")
         elif ret_fp:
             self.ret_type = type_of(ret_width, fp=True)
         else:
@@ -1304,7 +1361,7 @@ class Emitter:
         if externs:
             lines.extend(externs)
             lines.append("")
-        lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params, param_widths, param_fp)} {{")
+        lines.append(f"{self.signature(params, ret_width, has_ret, ret_fp, float_params, param_widths, param_fp, vector_params)} {{")
         decls = self.declare_locals(body, volatile=_calls_setjmp(stmt_lines))
         if self.frame_mode and any(
                 re.search(r"\b" + re.escape(self.frame_name) + r"\b", line)
@@ -1315,7 +1372,13 @@ class Emitter:
             lines.extend(decls)
             lines.append("")
         lines.extend(stmt_lines)
-        tail = "    return;" if self.ret_void else "    return 0;"
+        if self.ret_void:
+            tail = "    return;"
+        elif self.struct_ret:
+            tail = ("    return (br_sse2){0};" if self.struct_ret == "sse2"
+                    else "    return (br_sse_int){0};")
+        else:
+            tail = "    return 0;"
         ends_in_return = bool(body) and isinstance(body[-1], Return)
         if ends_in_return or (stmt_lines and stmt_lines[-1].strip() == tail.strip()):
             lines.append("}")
@@ -1350,7 +1413,8 @@ def render(lf: LiftedFunction, body: List[Stmt], params: int = 0,
     return em.function_text(body, params, ret_width, has_ret,
                             ret_fp=ret_fp, float_params=lf.float_params,
                             param_widths=lf.stack_param_widths,
-                            param_fp=lf.stack_param_fp)
+                            param_fp=lf.stack_param_fp,
+                            vector_params=getattr(lf, "vector_params", None))
 
 
 def _flat(sts: List[Stmt]):
