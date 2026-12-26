@@ -60,6 +60,7 @@ class Import:
     addr: int
     name: str
     dll: str = ""
+    weak: bool = False
 
 
 @dataclass
@@ -85,7 +86,9 @@ class Image:
     plt_names: Dict[int, str] = field(default_factory=dict)
     plt_imports: Dict[int, int] = field(default_factory=dict)
     init_array: List[int] = field(default_factory=list)
+    unwind_ranges: List[Tuple[int, int]] = field(default_factory=list)
     symbol_sizes: Dict[int, int] = field(default_factory=dict)
+    thunk_targets: Dict[int, int] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
     truncated: bool = False
     loader: str = ""
@@ -436,6 +439,51 @@ def _pe_relocations(blob: bytes, sections: List[Section], base: int, dirs,
             break
 
 
+def _pe_unwind_ranges(blob: bytes, image: Image, info: dict) -> List[Tuple[int, int]]:
+    """Function ranges from the PE x64 exception directory (.pdata)."""
+    if image.bits != 64:
+        return []
+    dirs = info.get("dirs") or []
+    if len(dirs) < 4 or not dirs[3][0] or dirs[3][1] < 12:
+        return []
+    base = image.image_base
+    rva, size = dirs[3][0], dirs[3][1]
+
+    def rva_to_file(r: int) -> Optional[int]:
+        for sec in image.sections:
+            s_rva = sec.va - base
+            span = max(sec.vsize, sec.raw_size, len(sec.data))
+            if s_rva <= r < s_rva + span:
+                delta = r - s_rva
+                if 0 <= delta < sec.raw_size and sec.raw_off + delta < len(blob):
+                    return sec.raw_off + delta
+                return None
+        return None
+
+    off = rva_to_file(rva)
+    if off is None:
+        return []
+    count = min(size // 12, MAX_TABLE_ROWS)
+    out: List[Tuple[int, int]] = []
+    seen = set()
+    for i in range(count):
+        pos = off + i * 12
+        if pos + 12 > len(blob):
+            break
+        begin = int.from_bytes(blob[pos:pos + 4], "little")
+        end = int.from_bytes(blob[pos + 4:pos + 8], "little")
+        if end <= begin:
+            continue
+        va = base + begin
+        if not image.is_executable(va):
+            continue
+        item = (va, end - begin)
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return sorted(out)
+
+
 def _finish_pe(path: str, blob: bytes, info: dict, sections: List[Section],
                warnings: List[str], loader: str,
                damaged: Optional[List[str]] = None) -> Image:
@@ -466,12 +514,14 @@ def _finish_pe(path: str, blob: bytes, info: dict, sections: List[Section],
         _u16(blob, info["opt"] + 68), "")
     is_dll = bool(_u16(blob, info["coff"] + 18) & 0x2000)
     bits = info["bits"]
-    return Image(
+    image = Image(
         path=path, fmt="PE", bits=bits, arch="x64" if bits == 64 else "x86",
         image_base=base, entry=entry, sections=sections,
         is_dll=is_dll, subsystem=subsystem, warnings=warnings, loader=loader,
         truncated=bool(damaged),
     )
+    image.unwind_ranges = _pe_unwind_ranges(blob, image, info)
+    return image
 
 
 def _load_pe_manual(path: str, blob: bytes, info: dict,
@@ -749,7 +799,10 @@ def _elf_relocations(blob: bytes, raw: List[tuple],
             defined = (0 <= r_sym < len(rows) and rows[r_sym][4] != 0
                        and rows[r_sym][1])
             if r_type in (6, 7) and name and not defined:
-                imports[r_offset] = Import(addr=r_offset, name=name)
+                weak = (0 <= r_sym < len(rows)
+                        and ((rows[r_sym][3] >> 4) & 0xF) == 2)
+                imports[r_offset] = Import(addr=r_offset, name=name,
+                                           weak=weak)
                 continue
             relocs[r_offset] = r_type
             if defined and r_type in (1, 6, 7):
@@ -909,6 +962,7 @@ def _load_elf(path: str) -> Image:
                      image.relocs, image.reloc_addends, warnings)
     _elf_plt(image)
     image.init_array = _elf_init_array(image, bits, endian)
+    image.unwind_ranges = _elf_eh_frame(image, bits, endian)
     image.display_symbols = {
         va: demangle(name) for va, name in image.symbols.items()
     }
@@ -935,6 +989,181 @@ def _elf_init_array(image: Image, bits: int, endian: str) -> List[int]:
             if value and image.is_executable(value):
                 out.append(value)
     return sorted(set(out))
+
+
+def _elf_eh_frame(image: Image, bits: int, endian: str) -> List[Tuple[int, int]]:
+    """Function address ranges from ELF .eh_frame FDE records.
+
+    Stripped shared objects lose local helper symbols but normally keep
+    .eh_frame so stack unwinding still works.  Its FDEs name every function
+    that has unwind data, giving discovery authoritative entry points that a
+    recursive call scan cannot recover through tail jumps.
+    """
+    sec = next((s for s in image.sections if s.name == ".eh_frame"), None)
+    if sec is None or not sec.data:
+        return []
+    data = sec.data
+    base = sec.va
+    order = "little" if endian in ("<", "little") else "big"
+
+    def read_uint(pos: int, size: int) -> Optional[int]:
+        if pos < 0 or pos + size > len(data):
+            return None
+        return int.from_bytes(data[pos:pos + size], order, signed=False)
+
+    def read_sint(pos: int, size: int) -> Optional[int]:
+        if pos < 0 or pos + size > len(data):
+            return None
+        return int.from_bytes(data[pos:pos + size], order, signed=True)
+
+    def uleb(pos: int) -> Tuple[Optional[int], int]:
+        val = 0
+        shift = 0
+        while pos < len(data) and shift < 70:
+            b = data[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, pos
+            shift += 7
+        return None, pos
+
+    def sleb(pos: int) -> Tuple[Optional[int], int]:
+        val = 0
+        shift = 0
+        while pos < len(data) and shift < 70:
+            b = data[pos]
+            pos += 1
+            val |= (b & 0x7F) << shift
+            shift += 7
+            if not (b & 0x80):
+                if b & 0x40:
+                    val -= 1 << shift
+                return val, pos
+        return None, pos
+
+    def decode_ptr(enc: int, pos: int, apply_rel: bool) -> Tuple[Optional[int], int]:
+        fmt = enc & 0x0F
+        app = enc & 0x70
+        field_va = base + pos
+        if fmt == 0x00:
+            size = 8 if bits == 64 else 4
+            val = read_uint(pos, size)
+            if val is None:
+                return None, len(data)
+            return val, pos + size
+        if fmt == 0x01:
+            val, npos = uleb(pos)
+        elif fmt == 0x02:
+            val, npos = read_uint(pos, 2), pos + 2
+        elif fmt == 0x03:
+            val, npos = read_uint(pos, 4), pos + 4
+        elif fmt == 0x04:
+            val, npos = read_uint(pos, 8), pos + 8
+        elif fmt == 0x09:
+            val, npos = sleb(pos)
+        elif fmt == 0x0A:
+            val, npos = read_sint(pos, 2), pos + 2
+        elif fmt == 0x0B:
+            val, npos = read_sint(pos, 4), pos + 4
+        elif fmt == 0x0C:
+            val, npos = read_sint(pos, 8), pos + 8
+        else:
+            return None, pos
+        if val is None:
+            return None, npos
+        if apply_rel:
+            if app == 0x10:  # DW_EH_PE_pcrel
+                val += field_va
+            elif app == 0x30:  # DW_EH_PE_datarel
+                val += base
+        return val, npos
+
+    ranges: List[Tuple[int, int]] = []
+    cies: Dict[int, int] = {}
+    pos = 0
+    while pos + 4 <= len(data):
+        start = pos
+        length = read_uint(pos, 4)
+        if length is None or length == 0:
+            break
+        pos += 4
+        if length == 0xFFFFFFFF:
+            length = read_uint(pos, 8)
+            if length is None:
+                break
+            pos += 8
+        if length < 4 or pos + length > len(data):
+            break
+        end = pos + length
+        cie_id = read_uint(pos, 4)
+        if cie_id is None:
+            break
+        if cie_id == 0:
+            p = pos + 4
+            if p >= end:
+                pos = end
+                continue
+            ver = data[p]
+            p += 1
+            z = data.find(b"\x00", p, end)
+            aug = data[p:z].decode("latin1", "replace") if z != -1 else ""
+            p = z + 1 if z != -1 else end
+            _, p = uleb(p)
+            _, p = sleb(p)
+            if ver == 1:
+                p += 1
+            else:
+                _, p = uleb(p)
+            fde_enc = 0
+            if "z" in aug and p <= end:
+                aug_len, p = uleb(p)
+                aug_end = min(p + (aug_len or 0), end)
+                ai = aug.index("z") + 1
+                while p < aug_end and ai < len(aug):
+                    ch = aug[ai]
+                    ai += 1
+                    if ch == "L":
+                        p += 1
+                    elif ch == "P":
+                        if p >= aug_end:
+                            break
+                        enc = data[p]
+                        p += 1
+                        _, np = decode_ptr(enc, p, False)
+                        if np <= p or np > aug_end:
+                            p = aug_end
+                            break
+                        p = np
+                    elif ch == "R":
+                        if p < aug_end:
+                            fde_enc = data[p]
+                            p += 1
+                    elif ch == "S":
+                        pass
+                    else:
+                        break
+                p = aug_end
+            cies[start] = fde_enc
+        else:
+            cie_off = (pos - cie_id) & 0xFFFFFFFF
+            if cie_off in cies:
+                p = pos + 4
+                fde_enc = cies[cie_off]
+                initial, p = decode_ptr(fde_enc, p, True)
+                rng, _ = decode_ptr(fde_enc & 0x0F, p, False)
+                if initial is not None and rng and rng > 0 \
+                        and image.is_executable(initial):
+                    ranges.append((initial, rng & 0xFFFFFFFFFFFFFFFF))
+        pos = end
+    # Drop duplicates while preserving address order.
+    out: List[Tuple[int, int]] = []
+    seen = set()
+    for item in sorted(ranges):
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
 
 
 def _load_raw(path: str, base: int = 0x1000, bits: int = 64, arch: str = "x64") -> Image:

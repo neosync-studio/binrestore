@@ -224,6 +224,7 @@ class Emitter:
         self.ret_type = "uint64_t"
         self.params_count = 0
         self.float_param_names: Dict[str, int] = {}
+        self.vector_param_names: set = set()
         self.var_fp: Dict[str, int] = {}
         self.fp_funcs: Dict[str, int] = {}
         self.ret128_funcs: set = set()
@@ -344,7 +345,7 @@ class Emitter:
                     or e.key in self.var_fp
                     or (self.var_width.get(e.key, e.width) == 80))
         if isinstance(e, Call):
-            if getattr(e, "fp_width", 0) in (32, 64, 80):
+            if getattr(e, "fp_width", 0) in (32, 64, 80, 128):
                 return True
             return (e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits",
                                  "br_f80_set_lo_ptr", "br_f80_set_hi_ptr")
@@ -366,10 +367,14 @@ class Emitter:
 
     def _c_arg_type(self, e: Expr) -> str:
         """C parameter type for one call argument in an ABI cast."""
+        if isinstance(e, Call) and e.target == "br_v16_from_bits":
+            return "br_v16"
         if self._is_fp(e):
             aw = self._fp_width(e)
             if aw == 32:
                 return "float"
+            if aw == 128:
+                return "br_v16"
             if aw == 80:
                 return "long double"
             return "double"
@@ -393,7 +398,7 @@ class Emitter:
                 return self.var_width.get(e.key, e.width)
             return 0
         if isinstance(e, Call):
-            if getattr(e, "fp_width", 0) in (32, 64, 80):
+            if getattr(e, "fp_width", 0) in (32, 64, 80, 128):
                 return e.fp_width
             if e.target in ("br_f80_bits", "br_f80_set_lo_ptr",
                             "br_f80_set_hi_ptr"):
@@ -439,6 +444,13 @@ class Emitter:
         fail -Wreturn-stack-address, so the address goes through br_addr,
         which is the same value with no warning.
         """
+        if self.ret_type == "br_v16":
+            if isinstance(e, Call) and (
+                    e.target == "br_v16_from_bits"
+                    or getattr(e, "fp_width", 0) == 128
+                    or self.fp_funcs.get(e.target, 0) == 128):
+                return self.expr(e)
+            return f"br_v16_from_bits((br_u128)({self.expr(e)}))"
         inner = e
         while isinstance(inner, Cast):
             inner = inner.arg
@@ -507,22 +519,30 @@ class Emitter:
         text = self.expr(e, 1)
         return f"(uintptr_t)({text})" if self._static_width(e) != 64 else text
 
-    @staticmethod
-    def _is_unsigned(e: Expr) -> bool:
+    def _is_unsigned(self, e: Expr) -> bool:
         """True when C gives this expression an unsigned integer type."""
         if isinstance(e, Cast):
             return not e.signed and not e.fp
         if isinstance(e, Binary):
-            return Emitter._is_unsigned(e.left) if e.op in ("<<", ">>") else True
+            if e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||"):
+                return False
+            if e.op in ("<<", ">>"):
+                return self._is_unsigned(e.left)
+            lu = self._is_unsigned(e.left)
+            ru = self._is_unsigned(e.right)
+            if lu == ru:
+                return lu
+            lw = self._static_width(e.left)
+            rw = self._static_width(e.right)
+            return lw >= rw if lu else rw >= lw
         if isinstance(e, (Var, Global, Call)):
             return True
         if isinstance(e, Load):
             return not e.fp
         if isinstance(e, Unary):
-            return e.op == "~" or (e.op == "-" and Emitter._is_unsigned(e.arg))
+            return e.op == "~" or (e.op == "-" and self._is_unsigned(e.arg))
         if isinstance(e, Select):
-            return (Emitter._is_unsigned(e.a)
-                    and Emitter._is_unsigned(e.b))
+            return self._is_unsigned(e.a) and self._is_unsigned(e.b)
         return False
 
     @staticmethod
@@ -541,21 +561,47 @@ class Emitter:
         if not kind:
             return e.target
         fpw = getattr(e, "fp_width", 0)
-        fn_t = ("br_fn_ld" if fpw == 80 else "br_fn_f64" if fpw == 64
-                else "br_fn_f32" if fpw == 32 else "br_fn")
+        abi_struct = getattr(e, "abi_struct", "")
+        ret_u128 = (getattr(e, "width", 64) == 128 and fpw not in (80, 128)
+                    and not abi_struct)
+        if abi_struct:
+            fn_t = "br_fn_sse2" if abi_struct == "sse2" else "br_fn_sse_int"
+        elif ret_u128:
+            fn_t = "br_fn_u128"
+        else:
+            fn_t = ("br_fn_ld" if fpw == 80 else "br_fn_f64" if fpw == 64
+                    else "br_fn_f32" if fpw == 32
+                    else "br_fn_v16" if fpw == 128 else "br_fn")
         if kind == "global":
             te = getattr(e, "target_expr", None)
             if isinstance(te, Global):
                 obj, off = self._global_parts(te)
                 if off:
-                    return f"(*(%s*)((uintptr_t)&{obj} + 0x{off:x}))" % fn_t
-                return f"(*(%s*)&{obj})" % fn_t
-            return f"(*(%s*)&{c_name(e.target)})" % fn_t
+                    return f"(*({fn_t}*)((uintptr_t)&{obj} + 0x{off:x}))"
+                return f"(*({fn_t}*)&{obj})"
+            return f"(*({fn_t}*)&{c_name(e.target)})"
         te = getattr(e, "target_expr", None)
         inner = self.expr(te, 1) if te is not None else self._indirect_inner(e.target)
         if kind == "slot":
-            return f"(*(%s*)(uintptr_t)({inner}))" % fn_t
-        return f"((%s)(uintptr_t)({inner}))" % fn_t
+            return f"(*({fn_t}*)(uintptr_t)({inner}))"
+        return f"(({fn_t})(uintptr_t)({inner}))"
+
+    def _arg_for_ptype(self, e: Expr, ptype: str) -> str:
+        """Render a cast-call argument whose declared parameter type is known."""
+        if isinstance(e, Var):
+            name = self.var_name(e)
+            if name in self.vector_param_names:
+                if ptype == "br_v16":
+                    return name
+                bits = f"(uint64_t)br_v16_to_bits({name})"
+                if ptype == "double":
+                    return f"br_f64_bits({bits})"
+                if ptype == "float":
+                    return f"br_f32_bits((uint32_t){bits})"
+                return bits
+        if ptype == "br_v16":
+            return f"br_v16_from_bits((br_u128)({self.expr(e, 1)}))"
+        return self.expr(e, 1)
 
     def expr(self, e: Optional[Expr], parent_prec: int = 0) -> str:
         """Render an expression, parenthesising by its parent's precedence."""
@@ -614,6 +660,8 @@ class Emitter:
             inner = e.addr
             t = type_of(e.width, fp=e.fp)
             if isinstance(inner, Global):
+                if inner.is_code:
+                    return self.expr(inner)
                 obj, off = self._global_parts(inner)
                 if self.frame_mode:
                     ptr = (f"(uintptr_t)&{obj} + 0x{off:x}" if off
@@ -635,6 +683,9 @@ class Emitter:
                 return self._frame_load(self._frame_ptr(fidx), e.width, e.fp)
             if self._expr_uses_frame(inner) or self.frame_mode:
                 return self._frame_load(self._ptr_operand(inner), e.width, e.fp)
+            if e.width == 128 and not e.fp:
+                return (f"(br_u128)br_frame_load((const void*)(uintptr_t)"
+                        f"({self._ptr_operand(inner)}), 16)")
             return f"*({t}*)({self._ptr_operand(inner)})"
 
         if isinstance(e, AddrOf):
@@ -699,10 +750,10 @@ class Emitter:
                                             right=e.right, width=e.width), parent_prec)
             if (e.op in ("<", ">=") and self._is_unsigned(e.left)
                     and isinstance(e.right, Const) and e.right.value == 0):
-                w = min(max(self._static_width(e.left) or e.width or 64, 8), 64)
-                cast = Cast(arg=e.left, width=w, signed=True)
-                return self.expr(Binary(op=e.op, left=cast, right=e.right,
-                                        width=e.width), parent_prec)
+                # An unsigned value is never below zero; rendering the old
+                # signed cast tested the sign bit and inverted sub, cmp and
+                # adc/sbb borrow predicates after an unsigned compare with 0.
+                return self.expr(Const(0 if e.op == "<" else 1, 32), parent_prec)
             prec = PREC.get(e.op, 0)
             if e.op in ("<<", ">>"):
                 left_prec = right_prec = UNARY_PREC
@@ -827,13 +878,23 @@ class Emitter:
                 while len(args) < self.params_count:
                     args.append("0")
                 del args[self.params_count:]
+                args = [self._arg_for_ptype(a, pt)
+                        for a, pt in zip(e.args[:self.params_count],
+                                         self.self_param_types)]
+                while len(args) < self.params_count:
+                    args.append("0")
             # An empty parameter list in C promotes float arguments to double.
             # Give calls that pass a 32-bit float an explicit prototype cast so
             # the callee receives the value in the ABI slot it expects.
             fpw = getattr(e, "fp_width", 0)
             has_f32 = any(self._is_fp(a) and self._fp_width(a) == 32
                           for a in e.args)
-            needs_cast = fpw in (32, 64, 80) or has_f32
+            ret_u128 = (getattr(e, "indirect", "")
+                        and getattr(e, "width", 64) == 128
+                        and fpw not in (80, 128)
+                        and not getattr(e, "abi_struct", ""))
+            needs_cast = fpw in (32, 64, 80, 128) or has_f32 \
+                or bool(getattr(e, "abi_struct", "")) or ret_u128
             if getattr(e, "indirect", "") and needs_cast:
                 cast_call = True
             elif (not getattr(e, "indirect", "")
@@ -847,12 +908,16 @@ class Emitter:
                 abi_struct = getattr(e, "abi_struct", "")
                 if abi_struct:
                     rtype = "br_sse2" if abi_struct == "sse2" else "br_sse_int"
+                elif ret_u128:
+                    rtype = "unsigned __int128"
                 elif fpw == 32:
                     rtype = "float"
                 elif fpw == 64:
                     rtype = "double"
                 elif fpw == 80:
                     rtype = "long double"
+                elif fpw == 128:
+                    rtype = "br_v16"
                 elif not getattr(e, "indirect", ""):
                     rwidth = self.fp_funcs.get(e.target, 0)
                     if rwidth == 32:
@@ -861,10 +926,14 @@ class Emitter:
                         rtype = "double"
                     elif rwidth == 80:
                         rtype = "long double"
+                    elif rwidth == 128:
+                        rtype = "br_v16"
                     else:
                         rtype = "uint64_t"
                 else:
                     rtype = "uint64_t"
+                args = [self._arg_for_ptype(a, pt)
+                        for a, pt in zip(e.args, ptypes)]
                 if getattr(e, "indirect", ""):
                     call = f"(({rtype} (*)({', '.join(ptypes)})){target})({', '.join(args)})"
                 else:
@@ -975,6 +1044,13 @@ class Emitter:
                 else:
                     ptr = self._ptr_operand(addr)
                 lines.append(f"{pad}{self._frame_store(ptr, src, s.dst.width, s.dst.fp)}")
+                return lines
+            if isinstance(s.dst, Load) and s.dst.width == 128 \
+                    and not s.dst.fp:
+                ptr = self._ptr_operand(s.dst.addr)
+                lines.append(
+                    f"{pad}br_frame_store((void*)(uintptr_t)({ptr}), "
+                    f"(br_u128)({src}), 16);")
                 return lines
             dst = self.expr(s.dst)
             lines.append(f"{pad}{dst} = {src};")
@@ -1158,13 +1234,14 @@ class Emitter:
                         if getattr(node, "struct_kind", ""):
                             self.used_vars[node.key].struct_kind = node.struct_kind
                 elif isinstance(node, Call):
+                    abi_struct = getattr(node, "abi_struct", "")
+                    fp_width = getattr(node, "fp_width", 0)
                     if not getattr(node, "indirect", "") and not is_library(node.target):
                         self.used_funcs.add(node.target)
-                        abi_struct = getattr(node, "abi_struct", "")
                         if abi_struct:
                             self.struct_funcs[node.target] = abi_struct
-                        if getattr(node, "fp_width", 0) in (32, 64, 80):
-                            self.fp_funcs[node.target] = node.fp_width
+                        if fp_width in (32, 64, 80, 128):
+                            self.fp_funcs[node.target] = fp_width
                         if getattr(node, "width", 64) == 128:
                             self.ret128_funcs.add(node.target)
                         types = tuple(self._c_arg_type(a) for a in node.args)
@@ -1172,6 +1249,19 @@ class Emitter:
                         sigs.add(types)
                         if len(sigs) > 1:
                             self.flex_funcs.add(node.target)
+                    else:
+                        target_expr = getattr(node, "target_expr", None)
+                        for sub in walk_expr(target_expr):
+                            if not isinstance(sub, Global) or not sub.is_code:
+                                continue
+                            gname = sub.name or f"g_{sub.addr:x}"
+                            self.used_funcs.add(gname)
+                            if abi_struct:
+                                self.struct_funcs.setdefault(gname, abi_struct)
+                            if fp_width in (32, 64, 80, 128):
+                                self.fp_funcs.setdefault(gname, fp_width)
+                            if getattr(node, "width", 64) == 128:
+                                self.ret128_funcs.add(gname)
 
     def _note_fp_vars(self, stmts: List[Stmt]) -> None:
         """Declare plain local temporaries that hold floating-point values.
@@ -1292,15 +1382,16 @@ class Emitter:
         out = ["/* referenced but not defined in this file */"]
         aliases = getattr(self.lf, "import_aliases", {}) or {}
         imported_raw = getattr(self.lf, "imported_raw", set()) or set()
+        weak_imports = getattr(self.lf, "weak_imports", set()) or set()
         for n in names:
             if n == own:
                 ret = self.ret_type
             elif n in self.struct_funcs:
                 ret = "br_sse2" if self.struct_funcs[n] == "sse2" else "br_sse_int"
-            elif n in HELPER_RET128 or n in self.ret128_funcs:
-                ret = "unsigned __int128"
             elif n in self.fp_funcs:
                 ret = type_of(self.fp_funcs[n], fp=True)
+            elif n in HELPER_RET128 or n in self.ret128_funcs:
+                ret = "unsigned __int128"
             else:
                 ret = "uint64_t"
             sigs = self.func_sigs.get(n, set())
@@ -1310,6 +1401,7 @@ class Emitter:
                 alias = n
             if alias is not None:
                 asm = ' __asm__("%s")' % alias.replace('"', '\\"')
+            weak = " __attribute__((weak))" if n in weak_imports else ""
             if n in self.flex_funcs:
                 out.append(f"extern char {c_name(n)}[];")
                 continue
@@ -1318,9 +1410,10 @@ class Emitter:
             else:
                 types = ()
             if types and "float" in types:
-                out.append(f"extern {ret} {c_name(n)}({', '.join(types)}){asm};")
+                out.append(f"extern {ret} {c_name(n)}({', '.join(types)})"
+                           f"{asm}{weak};")
             else:
-                out.append(f"extern {ret} {c_name(n)}(){asm};")
+                out.append(f"extern {ret} {c_name(n)}(){asm}{weak};")
         for g in globs:
             out.append(f"extern unsigned char {c_name(self.global_name(g))}[];")
         return out
@@ -1339,6 +1432,24 @@ class Emitter:
                                   for i, w in (float_params or {}).items()}
         self.float_param_names.update({f"a{i + 1}": w
                                        for i, w in (param_fp or {}).items()})
+        self.vector_param_names = {f"a{i + 1}"
+                                   for i, w in (vector_params or {}).items()
+                                   if w == 128}
+        for name in self.vector_param_names:
+            self.float_param_names.pop(name, None)
+        self.self_param_types = []
+        for i in range(params):
+            if i in (vector_params or {}):
+                self.self_param_types.append("br_v16")
+            elif i in (param_fp or {}):
+                self.self_param_types.append(
+                    type_of(param_fp[i], fp=True))
+            elif i in (float_params or {}):
+                self.self_param_types.append(
+                    type_of(float_params[i], fp=True))
+            else:
+                self.self_param_types.append(
+                    type_of((param_widths or {}).get(i, 64)))
         self._note_fp_vars(body)
         self.note_refs(body)
         if has_ret:
@@ -1377,6 +1488,8 @@ class Emitter:
         elif self.struct_ret:
             tail = ("    return (br_sse2){0};" if self.struct_ret == "sse2"
                     else "    return (br_sse_int){0};")
+        elif self.ret_type == "br_v16":
+            tail = "    return br_v16_from_bits(0);"
         else:
             tail = "    return 0;"
         ends_in_return = bool(body) and isinstance(body[-1], Return)

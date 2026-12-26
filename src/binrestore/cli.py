@@ -274,6 +274,19 @@ def _write_global_defs(f, d, names: List[str], results) -> None:
         if getattr(r, "error", ""):
             continue
         func_names.setdefault(r.fn.start, c_name(r.fn.name))
+    for start, target in getattr(image, "thunk_targets", {}).items():
+        if start in func_names:
+            continue
+        target_name = func_names.get(getattr(image, "plt_targets", {}).get(target, target))
+        if target_name is None:
+            slot = target if target in image.imports \
+                else image.plt_imports.get(target)
+            raw = image.imports[slot].name if slot in image.imports \
+                else image.name_at(target)
+            if raw:
+                target_name = c_name(c_ident(raw, "", "g_"))
+        if target_name is not None:
+            func_names[start] = target_name
 
     def name_for_data(addr: int):
         """Consistent C name and raw key for a data address, or None."""

@@ -96,9 +96,10 @@ class FunctionFinder:
         self._stage_name = "scan"
         self._sym_span_entries: List[Tuple[int, int, int]] = []
         self._sym_span_starts: List[int] = []
+        self._eh_starts: Set[int] = set()
 
     def _prepare_symbol_spans(self) -> None:
-        """Build authoritative ELF symbol ranges for cross-function jump checks."""
+        """Build authoritative symbol and unwind ranges for cross-function jumps."""
         entries: List[Tuple[int, int, int]] = []
         if self.image.fmt == "ELF":
             for addr, size in self.image.symbol_sizes.items():
@@ -106,6 +107,12 @@ class FunctionFinder:
                         or self.image.is_plt(addr):
                     continue
                 entries.append((addr, addr + size, addr))
+        for addr, size in getattr(self.image, "unwind_ranges", []):
+            if size <= 0 or not self.image.is_executable(addr) \
+                    or self.image.is_plt(addr):
+                continue
+            self._eh_starts.add(addr)
+            entries.append((addr, addr + size, addr))
         entries.sort()
         self._sym_span_entries = entries
         self._sym_span_starts = [e[0] for e in entries]
@@ -300,7 +307,37 @@ class FunctionFinder:
                     self.prologue_tried += 1
                     self._descend(start, "", "func", guess=True, source="prologue")
 
+        for fn in self.functions.values():
+            if fn.size > 0 and not fn.truncated \
+                    and fn.start not in self.image.symbol_sizes:
+                self.image.symbol_sizes[fn.start] = fn.size
+        self._resolve_thunk_targets()
         return sorted(self.functions.values(), key=lambda f: f.start)
+
+    def _resolve_thunk_targets(self) -> None:
+        """Map each tail-jump thunk to the final address its jump reaches."""
+        thunks = {fn.start: fn for fn in self.functions.values()
+                  if fn.kind == "thunk"}
+        out: Dict[int, int] = {}
+        for start, fn in thunks.items():
+            cur = start
+            seen: Set[int] = {start}
+            while cur in thunks:
+                last = thunks[cur].insns[-1] if thunks[cur].insns else None
+                if last is None:
+                    break
+                target = self.dis.branch_target(last)
+                if target is None and last.ops and last.ops[0].kind == "mem":
+                    mem = last.ops[0].mem
+                    if mem is not None and getattr(mem, "rip_relative", False):
+                        target = last.end + mem.disp
+                if target is None or target in seen:
+                    break
+                cur = target
+                seen.add(cur)
+            if cur != start:
+                out[start] = cur
+        self.image.thunk_targets = out
 
     def _prescan_calls(self) -> None:
         """Collect direct call targets before any walk starts.
@@ -348,6 +385,14 @@ class FunctionFinder:
             if self.image.is_executable(addr) and not self.image.is_plt(addr):
                 seeds[addr] = (addr, name, "func")
 
+        for addr in sorted(self._eh_starts):
+            if not self.image.is_executable(addr) or self.image.is_plt(addr):
+                continue
+            fname = self.image.name_at(addr) or ""
+            if ".cold" in fname and fname.split(".cold", 1)[0] in symbol_names:
+                continue
+            seeds.setdefault(addr, (addr, fname, "func"))
+
         entry = self.image.entry
         if entry and self.image.is_executable(entry):
             name = self.image.symbols.get(entry) or self.image.exports.get(entry)
@@ -388,7 +433,8 @@ class FunctionFinder:
         while worklist:
             addr = worklist.pop()
             while True:
-                if addr != start and addr in self._symbol_starts:
+                if addr != start and (addr in self._symbol_starts
+                                      or addr in self._eh_starts):
                     break
                 if addr in self.claimed:
                     break
@@ -458,6 +504,18 @@ class FunctionFinder:
                             self.refs.add(target)
                         if self._inside_decoded(fn.insns, target):
                             self.overlaps.append((target, start, start))
+                        elif foreign is None and (target < start or (
+                                limit is not None and target >= limit)):
+                            # A direct jump before the function entry or past
+                            # the next known entry is a tail call to another
+                            # helper, not an intra-function edge.  Seed the
+                            # helper so stripped binaries do not leave a
+                            # dangling sub_<addr> reference or cut the block
+                            # short at the anchor boundary.
+                            if self.image.is_executable(target) \
+                                    and not self.image.is_plt(target) \
+                                    and target not in self.claimed:
+                                self._call_targets.add(target)
                         elif foreign is None \
                                 and abs(target - insn.addr) < 0x10000 \
                                 and self.image.is_executable(target) \

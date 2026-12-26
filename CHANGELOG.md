@@ -10,6 +10,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Pro Preview release. Research code, not a stable product.
 
 ### Fixed
+- Round forty-one SysV scalar/vector and vector-return ABI fixes uncovered
+  by a strict compile sweep of the full libc: incoming XMM slots now keep a
+  single consistent parameter representation when scalar double and 128-bit
+  vector views collide (keeping an existing scalar parameter or reading a
+  scalar lane from the vector bucket), instead of declaring the same slot
+  as both double and br_v16. Indirect cast calls and direct self-recursive
+  calls now convert arguments to the declared br_v16 or scalar parameter
+  type with bit-exact bridges. Vector-return inference now rewrites plain
+  ret blocks even when a tail call already probed a 128-bit return, abandons
+  vector-return rewriting when a Return path has no ret instruction, and
+  wraps non-vector tail expressions in br_v16_from_bits so noreturn abort
+  stubs compile. verify_round41_fixes.py covers scalar and vector mixing,
+  variadic calls, cast function pointers, vector returns with tail paths and
+  mixed-register recursion across -O0/-O1/-O2/-O3/-Os with strict -Werror
+  compilation and linking plus runtime differential checks for the scalar
+  path (90 checks, 65 generated C files, 0 failed). A full libc.so.6
+  decompilation produced 3304 C files (73 dynamic-stack comment stubs) with
+  0 strict -Werror compile failures, down from 24 before the fix.
+- Missing SSE4.1/SSE4.2 instructions now lower to shared helpers instead of
+  falling through as unmodeled instructions: packed integer lane min/max
+  (pminsb/pminsd/pminuw/pminud and pmaxsb/pmaxsd/pmaxuw/pmaxud), pmulld,
+  pmuldq, packusdw, pcmpeqq, pcmpgtq, phminposuw, all twelve pmovsx/pmovzx
+  extensions, blendps/blendpd, blendvps/blendvpd/pblendvb, insertps,
+  pinsrb/pinsrd/pinsrq (register and memory sources), roundps/roundpd and
+  scalar roundss/roundsd, dpps/dppd, mpsadbw, ptest, crc32 (8/16/32/64-bit
+  sources) and popcnt. dpps and dppd use the matching x86 instruction under a
+  constant immediate dispatch so NaN payload and rounding behavior stay
+  bit-exact; ptest feeds both ZF and CF into branch and setcc conditions.
+  verify_round26_fixes.py covers these paths with 5765 runtime checks per
+  variant across seven optimization and fast-math combinations (40355 total)
+  plus 59392 direct helper-oracle checks across all 256 immediates, 0 failed.
+- Missing packed floating-point, SSE3 and SSSE3 instructions now lower to
+  shared lane helpers instead of falling through as unmodeled instructions:
+  minps/minpd, maxps/maxpd, sqrtps/sqrtpd, addsubps/addsubpd, hsubps/hsubpd,
+  rcpps/rsqrtps, rcpss/rsqrtss,
+  movsldup/movshdup/movddup, pabsb/pabsw/pabsd, psignb/psignw/psignd,
+  phaddw/phaddd/phaddsw, phsubw/phsubd/phsubsw, pshufb, pmaddubsw, pmulhrsw
+  and lddqu. The approximate rcp and rsqrt helpers execute the same x86
+  instruction as the original, so -O3 -ffast-math vector loops that refine
+  the estimate with Newton steps stay bit-exact. verify_round25_fixes.py
+  covers these paths with 2906 runtime checks per variant across seven
+  optimization and fast-math combinations (20342 total), 0 failed.
+- Inherited XMM0 return paths now seed the missing incoming floating
+  parameter, so single-double conditional select wrappers keep their double
+  argument instead of dropping it. SysV long double stack argument gaps now
+  reserve sixteen-byte long double placeholders for unused middle long
+  doubles, keeping trailing long double arguments at the correct stack
+  offsets. Loop-carried floating accumulation and conditional absolute-value
+  loops stay double returns at every optimization level including
+  -fstack-protector-all; CFG-based argument discovery no longer invents XMM
+  scratch parameters and still records read-modify-write SSE instructions
+  such as andpd as incoming XMM reads. Scalar XMM0 arguments copied before
+  unrelated packed 128-bit reuse at -O3 remain scalar, and tail-call wrappers
+  do not gain phantom incoming floating parameters. verify_round24_fixes.py
+  covers these paths with 447 runtime checks per variant across ten
+  optimization and stack-protector combinations (4470 total), 0 failed.
+- Fourteen missing SSE2 packed integer instructions (packssdw, paddsb,
+  paddsw, paddusb, paddusw, psubsb, psubsw, psubusb, pmulhw, pmulhuw,
+  pmaddwd, psadbw, pmaxsw and pmaxub) are now modeled with shared packed-lane
+  helpers. SysV long double stack arguments now survive push/pop frame layout
+  scanning, sixteen-byte movdqa/movdqu copies and rep movs block copies, x87
+  read-only memory operands, loop-carried x87 returns (computed x87 results
+  stay distinct from leftover x87 compare operands across pinned merges), mov
+  rsp, rbp and leave epilogues, and rbp-frame tail jumps; overlapping long
+  double starts no
+  longer emit chained alias stores. verify_round23_fixes.py covers these paths
+  with 1458 runtime checks per variant across 22 stripped/unstripped,
+  stack-protector and -fno-omit-frame-pointer variants (32076 total), 0 failed.
+- Every scalar and packed SSE compare predicate emitted by GCC as its own
+  mnemonic (cmpeq, cmplt, cmple, cmpunord, cmpneq, cmpnlt, cmpnle and cmpord
+  for ss, sd, ps and pd) is now modeled instead of falling through as an
+  unmodeled instruction and leaving a zero mask; this fixes -Os conditional
+  floating code that uses cmpltsd. Scalar compares keep their 32/64-bit lane
+  width while packed compares update all lanes. Conditional double and float
+  returns under -fstack-protector-all now return the XMM0 result even when
+  the canary comparison leaves its difference in a stack temporary, instead
+  of returning the canary bookkeeping value. verify_round22_fixes.py covers
+  all 32 compare mnemonics and stack-protected floating returns with 1259
+  runtime checks per variant across ten optimization and stack-protector
+  combinations (12590 total), 0 failed.
+- Complex calls and wrappers no longer lose their real or imaginary lane at
+  -O0: freezing register aliases before overwriting a register and protecting
+  the old value in XMM writes keeps RDX/RAX snapshots alive across the
+  movq/movapd shuffle around complex results. Nested local tail-jump thunks,
+  PLT thunks and GOT-loaded external function pointers are resolved through
+  thunk targets for calls, data tables and conditional selects; code GOT slots
+  are treated as code globals instead of zero data, and indirect-call targets
+  inherit their complex, float-width or 128-bit return type. External SysV
+  signature probes read libc signatures from GOT/PLT imports, and signature
+  equality ignores integer-versus-SSE read-order differences so conditional
+  dispatch keeps the common prototype; merged candidates must also agree on
+  their return ABI, so tables mixing D2 and SD returns keep the correct cast.
+  Scalar bitwise XMM masks preserve the
+  incoming 32/64-bit width so stack-protector inline fabs returns XMM0 instead
+  of the canary difference; weak undefined ELF imports are emitted with
+  __attribute__((weak)) so stripped binaries link without a __gmon_start__
+  definition. verify_round21_fixes.py covers 192 runtime checks across 20
+  stripped/unstripped, stack-protector and -O0/-O1/-O2/-O3/-Os variants
+  (3840 total), 0 failed.
 - libc difftime now returns double in XMM0 instead of being declared as an
   integer return, and open/fcntl/ioctl calls keep their explicit third mode
   argument in recovered prototypes and calls.
@@ -21,15 +120,103 @@ Pro Preview release. Research code, not a stable product.
   aggregate paths are covered as well.
 - Verify script verify_round14_fixes.py covers aggregate wrappers, branches,
   loops, callers, 128-bit integer structs and strict -Werror compilation
-  with 544 checks / 0 failed across five optimization levels, covering
+  with 604 checks / 0 failed across five optimization levels, covering
   aggregate loops and direct-call suffix updates (loopDX/sumcall/
   condLoopDX/loopCondD2) plus call+ret/tail-jump wrappers. The same fixture
   passes with -fstack-protector-all for every optimization level through
-  verify_round14_stack_protector.py (544 checks / 0 failed). Canary epilogues
+  verify_round14_stack_protector.py (604 checks / 0 failed). Canary epilogues
   no longer confuse return-lane classification, __stack_chk_fail calls are
   treated as noreturn during target probing, DX lanes produced by
   cvttsd2si/movq are recovered, and movq/movd moves from GPR or memory into
   XMM registers keep their 64/32-bit return width.
+- Mixed SysV aggregate returns and arguments ({double,int}, {int,double},
+  {int,float}, {float,int}, {float,float,float}, {double,long,double},
+  {double,double,double}, {long,long,long}), 128-bit vector arguments and
+  returns through direct/tail/wrapper calls, complex float/double wrappers and
+  overlapping 128-bit stack slots are recovered at -O0 through -Os. The string
+  movsd mnemonic is lifted as a string operation (rep movsd uses memcpy),
+  tail-jump stack argument probes propagate integer and float stack categories,
+  and outgoing stack slots filled by memory writes are reloaded from the frame.
+  verify_round15_fixes.py covers these paths with 234 checks / 0 failed per
+  optimization level (1170 checks total) under strict -Werror compilation and
+  runtime differential checks.
+- Cross-function float-return probing skips stack-canary bookkeeping
+  instructions, so a stack-protected target returning double or float in
+  XMM0 is no longer declared as an integer-returning function by its callers.
+  This prevents dropped call results and wrong types in secondary wrappers
+  at -O1 through -Os. verify_round16_fixes.py covers the canary probes and
+  register-exhausted aggregate arguments: 45 checks per variant and level
+  (450 total), 0 failed with and without -fstack-protector-all.
+- Indirect calls that return 16-byte SysV aggregates now cast the callee
+  through the matching br_sse2/br_sse_int function-pointer type, and indirect
+  slot expressions use br_fn_sse2/br_fn_sse_int typedefs; this fixes strict
+  -Werror compilation at -O0 with local function pointers. GOT slots that
+  point to relocated global function-pointer variables are followed to the
+  executable target, recovering exact argument counts and aggregate return
+  lanes for calls through global pointers instead of generating fourteen
+  spurious parameters and dropping the RAX/INTEGER return lane.
+  verify_round17_fixes.py covers these paths with 56 checks per variant and
+  optimization level (560 total), 0 failed with and without
+  -fstack-protector-all.
+- Indirect calls through indexed global function-pointer arrays and struct
+  fields resolve their relocated target table, recovering aggregate return
+  lanes and exact argument signatures. Unknown indirect calls through
+  function-pointer parameters infer sse2/sse_int aggregate returns from
+  post-call XMM1 or RAX lane use, and tail-jump aggregate call wrappers keep
+  their br_sse2/br_sse_int return type at -O2/-O3/-Os. Table scans are bounded
+  by symbol_sizes when present. Constant field offsets
+  through loaded global struct pointers resolve the matching relocation slot,
+  and unknown indirect sse_int detection follows RAX reads into successor
+  blocks, and unknown indirect sse2 detection follows XMM1 reads into
+  successor blocks. Field-slot resolution replays materialized assignments
+  and nested relocation pointer chains. ABI cast arguments carrying
+  br_v16_from_bits now use the br_v16 parameter type, fixing strict
+  compilation for -O3 vector-packed local function-pointer slots.
+  verify_round18_fixes.py covers these paths with 96 checks per variant and
+  optimization level (960 total), 0 failed with and without
+  -fstack-protector-all.
+- Conditional function-pointer tables selected with ternary expressions no
+  longer drop their indirect tail jump at -Os: materialized register values
+  are resolved across predecessor blocks for jmp and call table targets.
+  Stripped ELF pointer tables with constant base offsets and multiple
+  relocation dereference levels keep their exact slot addresses, and scans
+  without symbol sizes stop when the probed call signature changes instead of
+  merging neighboring tables with different aggregate return types.
+  Stripped ELF tail-called static helpers are discovered from .eh_frame FDE
+  starts and ranges, backward direct tail jumps and forward direct tail jumps
+  past the next anchor seed missing function starts even when unwind tables
+  are absent, and PE x64 .pdata unwind ranges feed the same unwind range
+  table, so generated C files define their sub_<addr> and init_array targets
+  instead of emitting unresolved extern calls or truncating helpers at an
+  anchor boundary. verify_round19_fixes.py covers these paths with 225 checks
+  per variant and optimization level across stripped and unstripped libraries
+  plus 8 checks per level for stripped binaries built without unwind tables
+  (4540 total), 0 failed with and without -fstack-protector-all.
+- Complex libc entry points (cexp, cexpf and the C99 complex families)
+  now carry their SysV complex ABI: double complex calls pass and return
+  XMM0/XMM1 through br_sse2, while float complex calls preserve the packed
+  64-bit SSE slot as a raw FP value. Indirect calls returning unsigned
+  __int128 now cast through the new br_fn_u128 function-pointer typedef so
+  both RAX and RDX survive; two-operand imul reads are included in target
+  argument probes, fixing table and conditional u128 dispatch. Conditional
+  function pointer selects and stored table bases are resolved through
+  cmov/if-else merge variables and same-block assignments, stripped code
+  globals use discovered sub_<addr> names, and discovered function sizes feed
+  ABI probes so stripped complex helpers keep their sse2 return lanes. XMM
+  parameter width probing now ignores call instructions after the incoming
+  register was already overwritten, fixing complex float spill helpers at
+  -Os. 80-bit x87 stores into pending outgoing stack slots update both pushed
+  halves, fixing long double wrapper arguments at -Os with stack protector.
+  verify_round20_fixes.py covers 108 checks per variant across stripped and
+  unstripped libraries, with and without -fstack-protector-all, at
+  -O0/-O1/-O2/-O3/-Os (2160 total), 0 failed.
+- With -fstack-protector-all, canary setup and checks are tracked for all
+  argument registers, -Os stack-alignment epilogues preserve XMM0 returns,
+  cross-block XMM argument state survives cold canary blocks, rep movsd
+  copies from the incoming stack argument area become stack parameters, and
+  three-operand imul no longer marks its destination as an incoming argument.
+  verify_round15_fixes.py with BR_STACK_PROTECTOR=all passes 234 checks at
+  each of -O0/-O1/-O2/-O3/-Os (1170 total, 0 failed).
 - SysV target argument, x87 return and mixed float/integer probes are cached
   across passes and across functions of one image. Recursive probing now has
   a 64-level depth cap and active-target guards; the 300-function libc sample
@@ -112,6 +299,17 @@ Pro Preview release. Research code, not a stable product.
   verify_loop_int_return.py, and documents it in docs/release-0.5.4.md;
   -O1 pr12 remains on the older double pointer path and is also noted.
 
+- Integer flag and condition-code modeling is fixed for memory-destination
+  arithmetic: ADD/SUB/INC/DEC/NEG keep OF, logical memory operations clear
+  stale OF, CMP/SUB setcc SF uses the subtraction result sign bit, signed
+  l/g/le/ge conditions use SF^OF and ZF for setcc/cmov/jcc, narrow zero tests
+  truncate operands before comparison, 64-bit CMP+SBB no longer folds into a
+  128-bit compare, and constant boolean NOT plus (x | nonzero) == 0 folding
+  are corrected without tautological-compare or unsigned-less-than-zero
+  warnings. verify_round40_fixes.py covers all sixteen setcc conditions,
+  conditional branches after register/memory arithmetic, XADD/CMPXCHG values
+  and flags, and BT/BTS/BTR/BTC negative memory offsets: 81896 checks per
+  variant at -O0/-O1/-O2/-Os/-O3 (409480 total), 0 failed.
 ### Verification
 - Linux x86-64 GCC Python 3.12: all 60 scripts/verify_*.py exited 0,
   including zig cross-compiled verify_abi.py (10/10, 144s),
@@ -200,6 +398,13 @@ Pro Preview release. Research code, not a stable product.
   seconds with 2638/2638 strict compiles; 384MB limit passed 3/3 in
   16.8-17.2 seconds and 192MB exited rc=1 with MemoryError in 5.3-5.4
   seconds in 3/3 runs.
+
+- Round forty full-suite verification (2026-12-27):
+  verify_round40_fixes.py passed 409480 checks / 0 failures across
+  -O0/-O1/-O2/-Os/-O3; all 94 other scripts/verify_*.py exited 0 on the
+  final source state (95 verify scripts total); selftest 38/0; smoke
+  ALL OK (10/10); out/fuzz fuzz1-6 and fuzz8-13 all exited 0 with 0
+  mismatches and 0 -Werror failures.
 
 ## [0.5.3.5] - 2026-12-24
 

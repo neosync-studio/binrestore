@@ -26,6 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 FIXTURE = r"""#include <stdint.h>
+#include <math.h>
+#include <time.h>
 typedef struct { uint64_t a, b; } U2;
 typedef struct { uint32_t a, b, c, d; } I4;
 typedef struct { uint32_t a; uint32_t b; } I2;
@@ -39,6 +41,9 @@ __attribute__((noinline)) D2 mkD2(double x, double y) { return (D2){x + 1.25, y 
 __attribute__((noinline)) double sumD2(D2 s) { return s.x * 2.0 + s.y * 3.0; }
 __attribute__((noinline)) DX mkDX(double x, uint64_t y) { return (DX){x + 0.75, y ^ 0x1234}; }
 __attribute__((noinline)) double sumDX(DX s) { return s.x * 2.0 + (double)s.y; }
+__attribute__((noinline)) double wsin_cond(double x) { double d = sin(x); if (d < 0.0) return -d; return d; }
+__attribute__((noinline)) float wsinf_cond(float x) { float d = sinf(x); if (d < 0.0f) return -d; return d; }
+__attribute__((noinline)) double wdiff_cond(double a, double b) { double d = difftime((time_t)a, (time_t)b); if (d < 0.0) return -d; return d; }
 __attribute__((noinline)) D2 wrap_call(double x, double y) { return mkD2(x, y); }
 __attribute__((noinline)) D2 wrap_tail(double x, double y) { return mkD2(x + 1.0, y - 1.0); }
 __attribute__((noinline)) D2 condD2(int c, double x, double y) {
@@ -395,6 +400,27 @@ int main(int argc, char **argv) {
               (DX (*)(double, uint64_t))dlsym(r, "modCallDXT");
           total++; DX x = a(1.5, 100), y = b(1.5, 100);
           if (!eq(x.x, y.x) || x.y != y.y) { printf("bad modCallDXT\n"); fails++; } }
+        { double (*a)(double) = (double (*)(double))dlsym(o, "wsin_cond");
+          double (*b)(double) = (double (*)(double))dlsym(r, "wsin_cond");
+          double vals[3] = {-1.0, 0.5, -2.5};
+          for (int i = 0; i < 3; i++) {
+            total++; if (!eq(a(vals[i]), b(vals[i]))) { printf("bad wsin_cond %d\n", i); fails++; }
+          }
+        }
+        { float (*a)(float) = (float (*)(float))dlsym(o, "wsinf_cond");
+          float (*b)(float) = (float (*)(float))dlsym(r, "wsinf_cond");
+          float vals[3] = {-1.0f, 0.5f, -2.5f};
+          for (int i = 0; i < 3; i++) {
+            total++; if (!eq((double)a(vals[i]), (double)b(vals[i]))) { printf("bad wsinf_cond %d\n", i); fails++; }
+          }
+        }
+        { double (*a)(double, double) = (double (*)(double, double))dlsym(o, "wdiff_cond");
+          double (*b)(double, double) = (double (*)(double, double))dlsym(r, "wdiff_cond");
+          double pairs[3][2] = {{100.0, 40.0}, {40.0, 100.0}, {12.0, 12.0}};
+          for (int i = 0; i < 3; i++) {
+            total++; if (!eq(a(pairs[i][0], pairs[i][1]), b(pairs[i][0], pairs[i][1]))) { printf("bad wdiff_cond %d\n", i); fails++; }
+          }
+        }
         { D2 (*a)(D2) = (D2 (*)(D2))dlsym(o, "swapD2");
           D2 (*b)(D2) = (D2 (*)(D2))dlsym(r, "swapD2");
           D2 s = {1.5, 2.25}; total++; D2 x = a(s), y = b(s);
@@ -509,6 +535,9 @@ EXPECTED = {
     "dx_bits": (1, "br_sse_int"),
     "wrap_cvt": (1, "br_sse_int"),
     "tail_cvt": (1, "br_sse_int"),
+    "wsin_cond": (1, "double"),
+    "wsinf_cond": (1, "float"),
+    "wdiff_cond": (2, "double"),
 }
 
 
@@ -574,7 +603,7 @@ def main():
         for opt in ("O0", "O1", "O2", "O3", "Os"):
             lib = d / f"o{opt}.so"
             q = run(["gcc", f"-{opt}", "-fPIC", "-shared",
-                     "-fstack-protector-all", "-o", str(lib), str(src)])
+                     "-fstack-protector-all", "-o", str(lib), str(src), "-lm"])
             check(q.returncode == 0, f"{opt}: gcc fixture failed: {q.stderr[:400]}")
             if q.returncode:
                 continue
