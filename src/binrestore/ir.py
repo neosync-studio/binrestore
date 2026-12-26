@@ -172,6 +172,7 @@ class Call(Expr):
     target_expr: Optional[Expr] = None
     fp_width: int = 0
     abi_struct: str = ""
+    ldc: bool = False
 
     def __repr__(self):
         """Debug form, used by the tests and by traces, never by the emitter."""

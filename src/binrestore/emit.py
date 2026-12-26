@@ -229,7 +229,10 @@ class Emitter:
         self.fp_funcs: Dict[str, int] = {}
         self.ret128_funcs: set = set()
         self.struct_funcs: Dict[str, str] = {}
+        self.ldc_funcs: set = set()
         self.struct_ret = getattr(lf, "struct_ret", "") or ""
+        self.ret_ldc = bool(getattr(lf, "ret_ldc", False))
+        self.is_variadic = bool(getattr(lf, "is_variadic", False))
         self.func_sigs: Dict[str, set] = {}
         self.flex_funcs: set = set()
 
@@ -345,6 +348,8 @@ class Emitter:
                     or e.key in self.var_fp
                     or (self.var_width.get(e.key, e.width) == 80))
         if isinstance(e, Call):
+            if getattr(e, "ldc", False):
+                return False
             if getattr(e, "fp_width", 0) in (32, 64, 80, 128):
                 return True
             return (e.target in ("br_f32_bits", "br_f64_bits", "br_f80_bits",
@@ -398,6 +403,8 @@ class Emitter:
                 return self.var_width.get(e.key, e.width)
             return 0
         if isinstance(e, Call):
+            if getattr(e, "ldc", False):
+                return 0
             if getattr(e, "fp_width", 0) in (32, 64, 80, 128):
                 return e.fp_width
             if e.target in ("br_f80_bits", "br_f80_set_lo_ptr",
@@ -444,6 +451,8 @@ class Emitter:
         fail -Wreturn-stack-address, so the address goes through br_addr,
         which is the same value with no warning.
         """
+        if self.ret_type in ("br_ldc", "long double _Complex"):
+            return self.expr(e)
         if self.ret_type == "br_v16":
             if isinstance(e, Call) and (
                     e.target == "br_v16_from_bits"
@@ -566,6 +575,8 @@ class Emitter:
                     and not abi_struct)
         if abi_struct:
             fn_t = "br_fn_sse2" if abi_struct == "sse2" else "br_fn_sse_int"
+        elif getattr(e, "ldc", False):
+            fn_t = "br_fn_ldc"
         elif ret_u128:
             fn_t = "br_fn_u128"
         else:
@@ -893,8 +904,9 @@ class Emitter:
                         and getattr(e, "width", 64) == 128
                         and fpw not in (80, 128)
                         and not getattr(e, "abi_struct", ""))
+            is_ldc = bool(getattr(e, "ldc", False))
             needs_cast = fpw in (32, 64, 80, 128) or has_f32 \
-                or bool(getattr(e, "abi_struct", "")) or ret_u128
+                or bool(getattr(e, "abi_struct", "")) or ret_u128 or is_ldc
             if getattr(e, "indirect", "") and needs_cast:
                 cast_call = True
             elif (not getattr(e, "indirect", "")
@@ -908,6 +920,8 @@ class Emitter:
                 abi_struct = getattr(e, "abi_struct", "")
                 if abi_struct:
                     rtype = "br_sse2" if abi_struct == "sse2" else "br_sse_int"
+                elif is_ldc:
+                    rtype = "br_ldc"
                 elif ret_u128:
                     rtype = "unsigned __int128"
                 elif fpw == 32:
@@ -1165,6 +1179,8 @@ class Emitter:
             args.append(f"{kind} {name}")
         if not has_ret:
             ret = "void"
+        elif self.ret_ldc:
+            ret = "br_ldc"
         elif self.struct_ret:
             ret = ("br_sse2" if self.struct_ret == "sse2"
                    else "br_sse_int")
@@ -1172,7 +1188,46 @@ class Emitter:
             ret = type_of(ret_width, fp=True)
         else:
             ret = type_of(ret_width)
+        if self.is_variadic:
+            if args:
+                args.append("...")
+            else:
+                args = ["..."]
         return f"{ret} {c_name(self.lf.fn.name)}({', '.join(args)})"
+
+    def _named_stack_bytes(self, params: int,
+                           float_params: Dict[int, int],
+                           param_widths: Dict[int, int],
+                           param_fp: Dict[int, int],
+                           vector_params: Dict[int, int]) -> int:
+        """Bytes the generated named parameters occupy on the SysV stack."""
+        gp = 0
+        sse = 0
+        off = 0
+        for i in range(max(params, 0)):
+            if vector_params.get(i) == 128:
+                if sse < 8:
+                    sse += 1
+                else:
+                    off = (off + 15) & ~15
+                    off += 16
+                continue
+            fpw = param_fp.get(i) or float_params.get(i)
+            if fpw:
+                if fpw in (32, 64):
+                    if sse < 8:
+                        sse += 1
+                    else:
+                        off += 8
+                else:
+                    off = (off + 15) & ~15
+                    off += 16
+                continue
+            if gp < 6:
+                gp += 1
+            else:
+                off += 8
+        return off
 
     @staticmethod
     def _iter_exprs(sts: List[Stmt]):
@@ -1240,7 +1295,9 @@ class Emitter:
                         self.used_funcs.add(node.target)
                         if abi_struct:
                             self.struct_funcs[node.target] = abi_struct
-                        if fp_width in (32, 64, 80, 128):
+                        if getattr(node, "ldc", False):
+                            self.ldc_funcs.add(node.target)
+                        elif fp_width in (32, 64, 80, 128):
                             self.fp_funcs[node.target] = fp_width
                         if getattr(node, "width", 64) == 128:
                             self.ret128_funcs.add(node.target)
@@ -1258,7 +1315,9 @@ class Emitter:
                             self.used_funcs.add(gname)
                             if abi_struct:
                                 self.struct_funcs.setdefault(gname, abi_struct)
-                            if fp_width in (32, 64, 80, 128):
+                            if getattr(node, "ldc", False):
+                                self.ldc_funcs.add(gname)
+                            elif fp_width in (32, 64, 80, 128):
                                 self.fp_funcs.setdefault(gname, fp_width)
                             if getattr(node, "width", 64) == 128:
                                 self.ret128_funcs.add(gname)
@@ -1355,8 +1414,10 @@ class Emitter:
             storage = "volatile " if volatile else ""
             sk = getattr(v, "struct_kind", "")
             if sk:
-                st = "br_sse2" if sk == "sse2" else "br_sse_int"
-                decls.append(f"    {storage}{st} {name} = {{0}};")
+                st = ("br_ldc" if sk == "ldc" else
+                      "br_sse2" if sk == "sse2" else "br_sse_int")
+                init = "0" if sk == "ldc" else "{0}"
+                decls.append(f"    {storage}{st} {name} = {init};")
                 continue
             fpw = self.var_fp.get(key)
             w = fpw or self.var_width.get(key, v.width)
@@ -1388,6 +1449,8 @@ class Emitter:
                 ret = self.ret_type
             elif n in self.struct_funcs:
                 ret = "br_sse2" if self.struct_funcs[n] == "sse2" else "br_sse_int"
+            elif n in self.ldc_funcs:
+                ret = "br_ldc"
             elif n in self.fp_funcs:
                 ret = type_of(self.fp_funcs[n], fp=True)
             elif n in HELPER_RET128 or n in self.ret128_funcs:
@@ -1459,6 +1522,8 @@ class Emitter:
                 ret_width = max(ret_width, wide)
         if not has_ret:
             self.ret_type = "void"
+        elif self.ret_ldc:
+            self.ret_type = "br_ldc"
         elif self.struct_ret:
             self.ret_type = ("br_sse2" if self.struct_ret == "sse2"
                              else "br_sse_int")
@@ -1479,12 +1544,26 @@ class Emitter:
                 for line in stmt_lines):
             words = max(1, (int(getattr(self.lf, "frame_size", 0)) + 7) // 8)
             decls.append(f"    uint64_t {self.frame_name}[{words}] = {{0}};")
-        if decls:
+        va_pre: List[str] = []
+        if self.is_variadic and "va:overflow" in self.used_vars:
+            va_pre.append("    __builtin_va_list br_ap;")
+        if va_pre or decls:
+            lines.extend(va_pre)
             lines.extend(decls)
             lines.append("")
+        if self.is_variadic and "va:overflow" in self.used_vars:
+            nbytes = self._named_stack_bytes(
+                params, float_params or {}, param_widths or {},
+                param_fp or {}, vector_params or {})
+            lines.append(f"    __builtin_va_start(br_ap, a{max(params, 1)});")
+            lines.append("    br_va_overflow = (uint64_t)(uintptr_t)"
+                         "((uint8_t *)br_va_overflow_ptr(br_ap) - "
+                         f"{nbytes});")
         lines.extend(stmt_lines)
         if self.ret_void:
             tail = "    return;"
+        elif self.ret_ldc:
+            tail = "    return br_ldc_make(0, 0);"
         elif self.struct_ret:
             tail = ("    return (br_sse2){0};" if self.struct_ret == "sse2"
                     else "    return (br_sse_int){0};")

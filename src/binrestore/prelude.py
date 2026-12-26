@@ -113,6 +113,23 @@ typedef unsigned __int128 br_u128;
 typedef unsigned char br_v16 __attribute__((vector_size(16)));
 typedef struct { double x; double y; } br_sse2;
 typedef struct { double x; uint64_t y; } br_sse_int;
+typedef long double _Complex br_ldc;
+typedef br_ldc (*br_fn_ldc)();
+static inline br_ldc br_ldc_make(long double re, long double im)
+{
+    br_ldc z;
+    __real__ z = re;
+    __imag__ z = im;
+    return z;
+}
+static inline long double br_ldc_re(br_ldc z)
+{
+    return __real__ z;
+}
+static inline long double br_ldc_im(br_ldc z)
+{
+    return __imag__ z;
+}
 static inline br_u128 br_v16_to_bits(br_v16 v)
 {
     union { br_v16 v; br_u128 u; } x;
@@ -2591,6 +2608,11 @@ static inline uint64_t __v_pextrq(br_u128 a, int imm)
     return x.qw[imm & 1];
 }
 
+static inline uint64_t __v_extractps(br_u128 a, int imm)
+{
+    return __v_pextrd(a, imm);
+}
+
 static inline br_u128 __v_pshufd(br_u128 a, int imm)
 {
     br_vec x = {.q = a}, r;
@@ -2968,6 +2990,110 @@ static inline br_u128 __v_pclmulqdq(br_u128 a, br_u128 b, int imm)
     for (int i = 0; i < 64; ++i)
         if ((q >> i) & 1) res ^= (br_u128)p << i;
     return res;
+}
+
+
+/* libatomic 16-byte entry points under non-builtin C names so -Werror does
+   not reject a conflicting declaration against the compiler builtin. */
+extern unsigned __int128 br_atomic_load_16(uint64_t, int)
+    __asm__("__atomic_load_16");
+extern unsigned __int128 br_atomic_exchange_16(uint64_t, uint64_t, uint64_t, int)
+    __asm__("__atomic_exchange_16");
+extern uint64_t br_atomic_store_16(uint64_t, uint64_t, uint64_t, int)
+    __asm__("__atomic_store_16");
+extern uint64_t br_atomic_compare_exchange_16(uint64_t, uint64_t, uint64_t, uint64_t, int, int)
+    __asm__("__atomic_compare_exchange_16");
+#define __atomic_load_16 br_atomic_load_16
+#define __atomic_exchange_16 br_atomic_exchange_16
+#define __atomic_store_16 br_atomic_store_16
+#define __atomic_compare_exchange_16 br_atomic_compare_exchange_16
+
+static inline uint64_t br_bmi_andn_u64(uint64_t a, uint64_t b) { return ~a & b; }
+static inline uint32_t br_bmi_andn_u32(uint32_t a, uint32_t b) { return ~a & b; }
+static inline uint64_t br_bmi_blsi_u64(uint64_t a) { return a & (0ULL - a); }
+static inline uint32_t br_bmi_blsi_u32(uint32_t a) { return a & (0U - a); }
+static inline uint64_t br_bmi_blsmsk_u64(uint64_t a) { return a ^ (a - 1ULL); }
+static inline uint32_t br_bmi_blsmsk_u32(uint32_t a) { return a ^ (a - 1U); }
+static inline uint64_t br_bmi_blsr_u64(uint64_t a) { return a & (a - 1ULL); }
+static inline uint32_t br_bmi_blsr_u32(uint32_t a) { return a & (a - 1U); }
+static inline uint64_t br_bmi_bextr_u64(uint64_t src, uint64_t ctrl)
+{
+    unsigned start = (unsigned)(ctrl & 0xffU);
+    unsigned len = (unsigned)((ctrl >> 8) & 0xffU);
+    if (start >= 64U || len == 0U) return 0;
+    if (len > 64U - start) len = 64U - start;
+    return (src >> start) & (~0ULL >> (64U - len));
+}
+static inline uint32_t br_bmi_bextr_u32(uint32_t src, uint32_t ctrl)
+{
+    unsigned start = (unsigned)(ctrl & 0xffU);
+    unsigned len = (unsigned)((ctrl >> 8) & 0xffU);
+    if (start >= 32U || len == 0U) return 0;
+    if (len > 32U - start) len = 32U - start;
+    return (src >> start) & (~0U >> (32U - len));
+}
+static inline uint64_t br_bmi_bzhi_u64(uint64_t src, uint64_t idx)
+{
+    unsigned n = (unsigned)(idx & 0xffU);
+    if (n >= 64U) return src;
+    return src & ((n == 0U) ? 0ULL : ((1ULL << n) - 1ULL));
+}
+static inline uint32_t br_bmi_bzhi_u32(uint32_t src, uint32_t idx)
+{
+    unsigned n = (unsigned)(idx & 0xffU);
+    if (n >= 32U) return src;
+    return src & ((n == 0U) ? 0U : ((1U << n) - 1U));
+}
+static inline uint64_t br_bmi_pdep_u64(uint64_t src, uint64_t mask)
+{
+    uint64_t r = 0, bit = 1ULL;
+    for (unsigned i = 0; i < 64U; ++i) {
+        if (!(mask & (1ULL << i))) continue;
+        if (src & bit) r |= (1ULL << i);
+        bit <<= 1;
+    }
+    return r;
+}
+static inline uint32_t br_bmi_pdep_u32(uint32_t src, uint32_t mask)
+{
+    uint32_t r = 0, bit = 1U;
+    for (unsigned i = 0; i < 32U; ++i) {
+        if (!(mask & (1U << i))) continue;
+        if (src & bit) r |= (1U << i);
+        bit <<= 1;
+    }
+    return r;
+}
+static inline uint64_t br_bmi_pext_u64(uint64_t src, uint64_t mask)
+{
+    uint64_t r = 0, bit = 1ULL;
+    for (unsigned i = 0; i < 64U; ++i) {
+        if (!(mask & (1ULL << i))) continue;
+        if (src & (1ULL << i)) r |= bit;
+        bit <<= 1;
+    }
+    return r;
+}
+static inline uint32_t br_bmi_pext_u32(uint32_t src, uint32_t mask)
+{
+    uint32_t r = 0, bit = 1U;
+    for (unsigned i = 0; i < 32U; ++i) {
+        if (!(mask & (1U << i))) continue;
+        if (src & (1U << i)) r |= bit;
+        bit <<= 1;
+    }
+    return r;
+}
+
+typedef struct {
+    uint32_t gp_offset;
+    uint32_t fp_offset;
+    void *overflow_arg_area;
+    void *reg_save_area;
+} br_va_area;
+static inline uint8_t *br_va_overflow_ptr(void *ap)
+{
+    return (uint8_t *)((br_va_area *)ap)->overflow_arg_area;
 }
 
 #endif /* BINRESTORE_PRELUDE_H */
