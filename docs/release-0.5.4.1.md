@@ -80,5 +80,18 @@ Known limitations
 
 Release artifacts
 
-Built from the v0.5.4.1 release commit. Artifact names, sizes and SHA256
-checksums are recorded in the release commit addendum.
+Built from source commit dac4862, tagged v0.5.4.1, and published as a
+GitHub pre-release named binrestore 0.5.4.1 Pro Preview
+(https://github.com/neosync-studio/binrestore/releases/tag/v0.5.4.1).
+
+- binrestore-0.5.4.1-py3-none-any.whl, 327699 bytes, SHA256
+  6a332e7e5fe9ca6c6866abacced6def920664db10d1bf3f922b1b23449e5d7cd;
+  installed into an isolated virtual environment, reports binrestore
+  0.5.4.1 and selftest reports 38 passed / 0 failed.
+- binrestore-0.5.4.1.tar.gz, 760914 bytes, SHA256
+  144a976fe5253697044a3de59d28924e30fd1a65e978523519c13500fb18de3f;
+  installed from the sdist into an isolated virtual environment, reports
+  binrestore 0.5.4.1 and selftest reports 38 passed / 0 failed.
+
+Both artifacts were uploaded to the v0.5.4.1 GitHub pre-release together
+with this verification record.
