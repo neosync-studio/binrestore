@@ -95,7 +95,13 @@ def build_and_check(opt: str) -> None:
     cmd = cc_prefix() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
                          "-shared", "-nostdlib"]
     if os.name == "nt":
-        cmd += ["-Wl,--export-all-symbols", "-Wl,-e,DllMain"]
+        entry = work / "dll_entry.c"
+        entry.write_text(
+            "int DllMainCRTStartup("
+            "void *h, unsigned r, void *p) { (void)h; (void)r; (void)p; return 1; }\n",
+            encoding="utf-8")
+        cmd += ["-Wl,--export-all-symbols", "-Wl,-e,DllMainCRTStartup"]
+        sources.append(str(entry))
     else:
         cmd += ["-fPIC"]
     cmd += ["-I", str(rec), "-o", str(recovered)] + sources

@@ -251,7 +251,13 @@ class CFG:
             nxt_va = last.end
             nxt_blk = self.blocks.get(nxt_va)
 
-            if m in JCC_MNEMS:
+            # A noreturn call can be followed by alignment padding inside the
+            # same block when the next real instruction is a branch target.
+            # The block still never falls through to that padding.
+            if any((ins.mnem or "").lower() == "call"
+                   and self._call_is_noreturn(ins) for ins in blk.insns):
+                blk.term = "noreturn"
+            elif m in JCC_MNEMS:
                 blk.term = "jcc"
                 tgt = self.dis.branch_target(last)
                 if tgt is not None and tgt in self.blocks:
@@ -276,9 +282,6 @@ class CFG:
                         arm_blk = self.blocks.get(arm)
                         if arm_blk is not None and arm_blk.id not in blk.succ:
                             blk.succ.append(arm_blk.id)
-                elif tgt is None and nxt_blk is not None:
-                    blk.fall_va = nxt_va
-                    blk.succ.append(nxt_blk.id)
             elif m in ("ret", "retf", "iret", "hlt", "ud2"):
                 blk.term = "ret"
             elif m == "call" and self._call_is_noreturn(last):
@@ -302,8 +305,14 @@ class CFG:
         if tgt is None:
             return False
         name = (self.image.name_at(tgt) or "").lower()
-        return name in ("exit", "abort", "__stack_chk_fail", "terminate", "fastfail",
-                        "_exit", "__assert_fail", "raise_exception")
+        return name in ("exit", "abort", "_exit", "exit_group", "terminate",
+                        "fastfail", "raise_exception", "pthread_exit",
+                        "__stack_chk_fail", "__stack_chk_fail_local",
+                        "__assert_fail", "__assert_perror_fail", "__chk_fail",
+                        "__libc_fatal", "__fortify_fail", "_dl_fatal_printf",
+                        "_dl_signal_error", "x_error",
+                        "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk",
+                        "__cxa_throw", "__cxa_rethrow", "_unwind_resume")
 
     def dominators(self) -> Dict[int, Set[int]]:
         """Dominator sets in reverse postorder (Cooper's algorithm).

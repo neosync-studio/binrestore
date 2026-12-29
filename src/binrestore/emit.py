@@ -374,6 +374,8 @@ class Emitter:
         """C parameter type for one call argument in an ABI cast."""
         if isinstance(e, Call) and e.target == "br_v16_from_bits":
             return "br_v16"
+        if isinstance(e, Var) and self.var_name(e) in self.vector_param_names:
+            return "br_v16"
         if self._is_fp(e):
             aw = self._fp_width(e)
             if aw == 32:
@@ -438,9 +440,9 @@ class Emitter:
         if isinstance(e, Var) and not self._is_frame_base(e):
             width = self.float_param_names.get(self.var_name(e))
             if width == 32:
-                return f"*(uint32_t*)&{text}"
+                return f"br_f32_to_bits({text})"
             if width == 64:
-                return f"*(uint64_t*)&{text}"
+                return f"br_f64_to_bits({text})"
         return text
 
     def _return_value(self, e: Expr) -> str:
@@ -610,7 +612,18 @@ class Emitter:
                 if ptype == "float":
                     return f"br_f32_bits((uint32_t){bits})"
                 return bits
+        if ptype != "br_v16" and isinstance(e, Call) \
+                and e.target == "br_v16_from_bits":
+            bits = f"(uint64_t)br_v16_to_bits({self.expr(e, 1)})"
+            if ptype == "double":
+                return f"br_f64_bits({bits})"
+            if ptype == "float":
+                return f"br_f32_bits((uint32_t){bits})"
+            if ptype.startswith(("uint", "int")):
+                return bits
         if ptype == "br_v16":
+            if isinstance(e, Call) and e.target == "br_v16_from_bits":
+                return self.expr(e, 1)
             return f"br_v16_from_bits((br_u128)({self.expr(e, 1)}))"
         return self.expr(e, 1)
 
@@ -674,30 +687,19 @@ class Emitter:
                 if inner.is_code:
                     return self.expr(inner)
                 obj, off = self._global_parts(inner)
-                if self.frame_mode:
-                    ptr = (f"(uintptr_t)&{obj} + 0x{off:x}" if off
-                           else f"(uintptr_t)&{obj}")
-                    return self._frame_load(ptr, e.width, e.fp)
-                if off:
-                    return f"*({t}*)((uintptr_t)&{obj} + 0x{off:x})"
-                return f"*({t}*)&{obj}"
+                ptr = (f"(uintptr_t)&{obj} + 0x{off:x}" if off
+                       else f"(uintptr_t)&{obj}")
+                return self._frame_load(ptr, e.width, e.fp)
             if isinstance(inner, AddrOf) and isinstance(inner.target, Var):
                 fidx = self._frame_index(inner.target)
                 if fidx is not None:
                     return self._frame_load(self._frame_ptr(fidx), e.width, e.fp)
-                if self.frame_mode:
-                    return self._frame_load(
-                        f"&{self.var_name(inner.target)}", e.width, e.fp)
-                return f"*({t}*)&{self.var_name(inner.target)}"
+                return self._frame_load(
+                    f"&{self.var_name(inner.target)}", e.width, e.fp)
             if self._is_frame_var(inner):
                 fidx = self._frame_index(inner)
                 return self._frame_load(self._frame_ptr(fidx), e.width, e.fp)
-            if self._expr_uses_frame(inner) or self.frame_mode:
-                return self._frame_load(self._ptr_operand(inner), e.width, e.fp)
-            if e.width == 128 and not e.fp:
-                return (f"(br_u128)br_frame_load((const void*)(uintptr_t)"
-                        f"({self._ptr_operand(inner)}), 16)")
-            return f"*({t}*)({self._ptr_operand(inner)})"
+            return self._frame_load(self._ptr_operand(inner), e.width, e.fp)
 
         if isinstance(e, AddrOf):
             t = e.target
@@ -886,14 +888,13 @@ class Emitter:
                     self.expr(e.args[1], 1))
             args = [self.expr(a, 1) for a in e.args]
             if not getattr(e, "indirect", "") and target == c_name(self.lf.fn.name):
-                while len(args) < self.params_count:
-                    args.append("0")
-                del args[self.params_count:]
                 args = [self._arg_for_ptype(a, pt)
                         for a, pt in zip(e.args[:self.params_count],
                                          self.self_param_types)]
-                while len(args) < self.params_count:
-                    args.append("0")
+                for i in range(len(args), self.params_count):
+                    args.append("br_v16_from_bits((br_u128)0)"
+                                if self.self_param_types[i] == "br_v16"
+                                else "0")
             # An empty parameter list in C promotes float arguments to double.
             # Give calls that pass a 32-bit float an explicit prototype cast so
             # the callee receives the value in the ABI slot it expects.
@@ -1007,9 +1008,9 @@ class Emitter:
                          getattr(s.src, "width", 0) or 0) or 64
                 sw = 8 if sw <= 8 else 16 if sw <= 16 else 32 if sw <= 32 else 64
                 fp = self._is_fp(s.src)
-                t = type_of(sw, fp=fp)
                 name = self.var_name(s.dst)
-                lines.append(f"{pad}*({t}*)&{name} = {src};")
+                lines.append(f"{pad}{self._frame_store(
+                    f'(uintptr_t)&{name}', src, sw, fp=fp)}")
                 return lines
             if isinstance(s.dst, Var) and isinstance(s.src, Const):
                 width = self._static_width(s.dst)
@@ -1019,11 +1020,10 @@ class Emitter:
                     src = f"({type_of(width)})({src})"
             if isinstance(s.dst, Global):
                 obj, off = self._global_parts(s.dst)
-                if off:
-                    dst = f"*(uint64_t*)((uintptr_t)&{obj} + 0x{off:x})"
-                else:
-                    dst = f"*(uint64_t*)&{obj}"
-                lines.append(f"{pad}{dst} = {src};")
+                ptr = (f"(uintptr_t)&{obj} + 0x{off:x}" if off
+                       else f"(uintptr_t)&{obj}")
+                lines.append(f"{pad}{self._frame_store(
+                    ptr, src, 64, fp=self._is_fp(s.src))}")
                 return lines
             if isinstance(s.dst, Var):
                 fidx = self._frame_index(s.dst)
@@ -1038,11 +1038,11 @@ class Emitter:
                     declared = self.var_width.get(s.dst.key, s.dst.width or 64)
                     if sw < declared:
                         name = self.var_name(s.dst)
-                        t = type_of(sw)
-                        lines.append(f"{pad}*({t}*)&{name} = ({t})({src});")
+                        lines.append(f"{pad}{self._frame_store(
+                            f'(uintptr_t)&{name}', src, sw,
+                            fp=self._is_fp(s.src))}")
                         return lines
-            if isinstance(s.dst, Load) and (self._expr_uses_frame(s.dst.addr)
-                                            or self.frame_mode):
+            if isinstance(s.dst, Load):
                 addr = s.dst.addr
                 if isinstance(addr, AddrOf) and isinstance(addr.target, Var) \
                         and self._frame_index(addr.target) is not None:
@@ -1153,6 +1153,33 @@ class Emitter:
 
         return lines
 
+    def _stack128_slots(self, params: int,
+                        float_params: Optional[Dict[int, int]],
+                        param_widths: Optional[Dict[int, int]],
+                        param_fp: Optional[Dict[int, int]],
+                        vector_params: Optional[Dict[int, int]]) -> set:
+        """Stack parameter slots wider than 64 bits that need align-8 passing.
+
+        The SysV ABI aligns __int128 stack arguments to 16 bytes, which inserts
+        padding before a later 16-byte argument.  Original memory-class structs
+        only occupy 8-byte-aligned contiguous slots, so expose those parameters
+        as an align-8 two-word struct and materialise the numeric value locally.
+        """
+        widths = param_widths or {}
+        floats = float_params or {}
+        stack_fp = param_fp or {}
+        vectors = vector_params or {}
+        spw = getattr(self.lf, "stack_param_widths", {}) or {}
+        out = set()
+        for i in range(max(params, 0)):
+            w = spw.get(i) or widths.get(i) or 0
+            if w != 128:
+                continue
+            if (vectors.get(i) == 128 or i in floats or i in stack_fp):
+                continue
+            out.add(i)
+        return out
+
     def signature(self, params: int, ret_width: int = 64, has_ret: bool = True,
                   ret_fp: bool = False, float_params: Optional[Dict[int, int]] = None,
                   param_widths: Optional[Dict[int, int]] = None,
@@ -1164,11 +1191,16 @@ class Emitter:
         widths = param_widths or {}
         stack_fp = param_fp or {}
         vectors = vector_params or {}
+        stack128 = self._stack128_slots(params, float_params, param_widths,
+                                        param_fp, vector_params)
         args = []
         for i in range(max(params, 0)):
             name = names[i] if i < len(names) else f"a{i + 1}"
             if vectors.get(i) == 128:
                 args.append(f"br_v16 {name}")
+                continue
+            if i in stack128:
+                args.append(f"br_stk128 p_{name}")
                 continue
             fp_width = stack_fp.get(i)
             if fp_width:
@@ -1226,7 +1258,7 @@ class Emitter:
             if gp < 6:
                 gp += 1
             else:
-                off += 8
+                off += 16 if (param_widths.get(i) or 0) == 128 else 8
         return off
 
     @staticmethod
@@ -1547,8 +1579,17 @@ class Emitter:
         va_pre: List[str] = []
         if self.is_variadic and "va:overflow" in self.used_vars:
             va_pre.append("    __builtin_va_list br_ap;")
-        if va_pre or decls:
+        stack128_decls: List[str] = []
+        for i in sorted(self._stack128_slots(
+                params, float_params, param_widths, param_fp, vector_params)):
+            lname = f"a{i + 1}"
+            stack128_decls.append(
+                f"    unsigned __int128 {lname} = "
+                f"br_frame_load((const void*)(uintptr_t)&p_{lname}, 16);")
+            stack128_decls.append(f"    (void){lname};")
+        if va_pre or decls or stack128_decls:
             lines.extend(va_pre)
+            lines.extend(stack128_decls)
             lines.extend(decls)
             lines.append("")
         if self.is_variadic and "va:overflow" in self.used_vars:

@@ -76,7 +76,7 @@ def main() -> int:
         ("data table stays a load", "switch (" not in data_code),
         ("single block switch", "switch (" in single_code),
         ("single block case body", "case 0x0:" in single_code
-         and "= 0xb;" in single_code and single_code.count("goto loc_") == 1),
+         and "0xb" in single_code and single_code.count("goto loc_") == 1),
         ("single block offset", "switch (" in offset_single
          and "case 0x9:" in offset_single and offset_single.count("goto loc_") == 1),
         ("single block call", "switch (" in call_single

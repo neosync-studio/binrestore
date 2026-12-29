@@ -237,6 +237,7 @@ INT_FUNCS = ("mix_signed", "udiv_pow", "narrow8", "narrow16", "narrow32",
              "do_multi_exit", "multi_exit_loop")
 
 DOUBLE_FUNCS = ("dfold", "dtoi")
+DOUBLE_TO_U64_FUNCS = ("dtoi",)
 
 U64 = [
     0, 1, 2, 3, 7, 8, 0xFF, 0x100, 0x7FFFFFFF, 0x80000000,
@@ -378,6 +379,14 @@ def load_double(lib: Path, name: str):
     return lambda a, b: float(fn(ctypes.c_double(a), ctypes.c_double(b)))
 
 
+def load_double_to_u64(lib: Path, name: str):
+    """name as a (double) -> u64 callable."""
+    fn = getattr(ctypes.CDLL(str(lib)), name)
+    fn.restype = ctypes.c_uint64
+    fn.argtypes = [ctypes.c_double]
+    return lambda a: int(fn(ctypes.c_double(a)))
+
+
 def same_double(x: float, y: float) -> bool:
     """Bit-identical, with every NaN treated as equal to every other."""
     if math.isnan(x) and math.isnan(y):
@@ -428,9 +437,14 @@ def main() -> int:
     lifted = [n for n in names if n not in dropped]
     if lib is not None:
         for name in lifted:
-            is_double = name in DOUBLE_FUNCS
+            is_double_to_u64 = name in DOUBLE_TO_U64_FUNCS
+            is_double = name in DOUBLE_FUNCS and not is_double_to_u64
             try:
-                if is_double:
+                if is_double_to_u64:
+                    want, got = (load_double_to_u64(LIB, name),
+                                 load_double_to_u64(lib, name))
+                    inputs = [a for a, _ in DOUBLE_PAIRS]
+                elif is_double:
                     want, got = load_double(LIB, name), load_double(lib, name)
                     pairs = DOUBLE_PAIRS
                 else:
@@ -440,20 +454,31 @@ def main() -> int:
                 check("%s agrees with the original" % name, False, "symbol missing")
                 continue
             bad = []
-            for a, b in pairs:
-                left, right = want(a, b), got(a, b)
-                same = same_double(left, right) if is_double else left == right
-                if not same:
-                    bad.append((a, b, left, right))
+            if is_double_to_u64:
+                for a in inputs:
+                    left, right = want(a), got(a)
+                    if left != right:
+                        bad.append((a, left, right))
+            else:
+                for a, b in pairs:
+                    left, right = want(a, b), got(a, b)
+                    same = same_double(left, right) if is_double else left == right
+                    if not same:
+                        bad.append((a, b, left, right))
             detail = ""
             if bad:
-                a, b, left, right = bad[0]
-                if is_double:
-                    detail = "%d of %d inputs differ, first (%r, %r): ours %r vs %r" % (
-                        len(bad), len(pairs), a, b, right, left)
+                if is_double_to_u64:
+                    a, left, right = bad[0]
+                    detail = "%d of %d inputs differ, first (%r): ours %#x vs %#x" % (
+                        len(bad), len(inputs), a, right, left)
                 else:
-                    detail = "%d of %d inputs differ, first (%#x, %#x): ours %#x vs %#x" % (
-                        len(bad), len(pairs), a, b, right, left)
+                    a, b, left, right = bad[0]
+                    if is_double:
+                        detail = "%d of %d inputs differ, first (%r, %r): ours %r vs %r" % (
+                            len(bad), len(pairs), a, b, right, left)
+                    else:
+                        detail = "%d of %d inputs differ, first (%#x, %#x): ours %#x vs %#x" % (
+                            len(bad), len(pairs), a, b, right, left)
             check("%s agrees with the original" % name, not bad, detail)
             if not bad:
                 agree += 1

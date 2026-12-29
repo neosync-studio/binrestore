@@ -874,3 +874,50 @@ verify_round41_fixes.py (90 checks, 0 failed); selftest reports 38 passed
 and 0 failed; smoke reports ALL OK (10/10); all 12 out/fuzz/fuzz1-13
 scripts exit 0. This snapshot is still a preview and has not been
 committed, tagged, pushed or released.
+
+Round forty-two fixes a self-call argument conversion regression found by
+re-running the full libc strict compile sweep on top of the complex,
+variadic, atomic and aggregate return ABI update. Direct self calls now
+convert non-variable vector expressions (br_v16_from_bits calls) to the
+declared scalar or integer parameter type bit-exactly, and already vector
+expressions are passed directly instead of being wrapped twice. The sweep
+previously failed on sub_dd620.c and sub_fcbc0.c and now compiles all 3304
+generated C files with 0 strict -Werror failures; verify_round42_fixes.py
+reports 7 checks and 0 failures, verify_round41_fixes.py reports 90 checks
+and 0 failures, selftest reports 38 passed and 0 failed, and smoke reports
+ALL OK (10/10). This work is uncommitted in the cloud working tree and has
+not been pushed or released.
+
+Round forty-three closes the regressions and strict-compile failures found
+by re-running the complete libc sweep during the fix-test loop. Frame byte
+loads and stores in generated code now use br_frame_load and
+br_frame_store byte-wise helpers instead of type-punned pointer casts,
+avoiding strict-aliasing and alignment undefined behavior; the prelude also
+wraps br_frame_store in a local -Wstringop-overflow diagnostic suppression
+for unreachable null stores. CFG linking no longer adds a false fallthrough
+edge after indirect tail jumps, treats a noreturn call followed by
+alignment padding as noreturn, and recognizes __chk_fail, longjmp family,
+exit_group and C++ throw/unwind helpers as noreturn. Win64 lea-rbp frames
+without real rbp memory use are no longer mistaken for frame pointers;
+indirect struct-field call targets resolve predecessor raw mov [rip+slot]
+sources; aggregate passthrough returns rebuild br_sse_int values across
+split fast and canary-failure return blocks; and padded direct self calls
+fill missing br_v16 parameters with typed vector zeros (fixes sub_3dd00.c
+and sub_f95b0.c). Stack-clash probe functions are refused as comment-only
+stubs rather than emitted with invalid frame offsets. New
+verify_round43_fixes.py reports 27 checks and 0 failures, including
+unaligned byte-helper runtime checks, strict -Werror compilation of O1 and
+O2 -fstack-protector-all indirect dispatch fixtures with runtime
+differential results, __chk_fail CFG recovery and stack-probe refusal. The
+latest full libc --all --min-size 0 decompilation produced 3607 function
+files (96 dynamic-stack comment stubs) plus globals and prelude; all 3608
+generated C files compile with 0 failures under
+gcc -std=gnu11 -O1/-O2 -Wall -Wextra -Werror
+-Wno-builtin-declaration-mismatch. All 97 pre-existing verify scripts exit
+0, selftest reports 38 passed and 0 failed, smoke reports ALL OK (10/10),
+all 12 out/fuzz scripts exit 0, and the CFG and stack scripts
+(verify_round18/19/20/21_fixes.py, verify_stack.py,
+verify_round14_stack_protector.py, verify_round41/42/43_fixes.py) were
+re-run after the final noreturn-padding CFG fix and passed. This work
+remains uncommitted in the cloud working tree and has not been pushed,
+tagged or released.

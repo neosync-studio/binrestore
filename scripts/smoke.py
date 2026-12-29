@@ -63,16 +63,34 @@ def run(args, installed=False):
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def discover_function(target):
+    """Address and name of the first discovered function in a PE."""
+    rc, out, err = run(["funcs", target, "-n", "1"])
+    if rc != 0:
+        raise SystemExit("funcs failed: " + (err.strip().splitlines() or [""])[-1])
+    for line in out.splitlines():
+        cols = line.split()
+        if len(cols) >= 5 and cols[0].startswith("0x"):
+            return cols[0], cols[-1]
+    raise SystemExit("funcs returned no function rows")
+
+
 def windows_cases(target, batch):
-    """Commands that need a real PE with a known layout."""
+    """Commands that need a real PE with a known layout.
+
+    Addresses and names come from the host's own binary: notepad.exe differs
+    between Windows builds, so hardcoded RVAs only pass on the build the smoke
+    test was written against.
+    """
+    addr, func = discover_function(target)
     return [
         ("info", ["info", target]),
         ("funcs", ["funcs", target, "-n", "5"]),
-        ("dis", ["dis", target, "--addr", "0x140001000", "-c", "5"]),
-        ("dec func", ["dec", target, "--func", "sub_140001cb4"]),
+        ("dis", ["dis", target, "--addr", addr, "-c", "5"]),
+        ("dec func", ["dec", target, "--func", func]),
         ("strings", ["strings", target, "--min", "8"]),
-        ("xref", ["xref", target, "--addr", "0x1400270f0"]),
-        ("graph", ["graph", target, "--func", "sub_140001cb4"]),
+        ("xref", ["xref", target, "--addr", addr]),
+        ("graph", ["graph", target, "--func", func]),
         ("dec all", ["dec", target, "--all", "-n", "20", "--out", batch]),
     ]
 

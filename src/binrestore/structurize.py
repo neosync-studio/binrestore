@@ -248,18 +248,24 @@ class Structurer:
         also catches the exit block, which turned every while into a shape the
         structurer could not express.
         """
-        can_reach_tail: Set[int] = set()
+        if tail == head:
+            # A self-edge's natural loop is just the header.  Walking the
+            # predecessors past the header would pull in an enclosing loop's
+            # body whenever this header sits on an outer cycle.
+            return {head}
+        loop = {head}
         stack = [tail]
         while stack:
             b = stack.pop()
-            if b in can_reach_tail:
+            if b == head or b in loop:
                 continue
-            can_reach_tail.add(b)
+            if head not in self.dom.get(b, {head}):
+                continue
+            loop.add(b)
             for p in self.cfg.id_map[b].pred:
-                stack.append(p)
-        loop = {b for b in can_reach_tail
-                if b == head or head in self.dom.get(b, {head})}
-        loop.add(head)
+                if p == head or (p not in loop
+                                 and head in self.dom.get(p, {head})):
+                    stack.append(p)
         return loop
 
     def _chain(self, start: Optional[int], stops: Set[int],

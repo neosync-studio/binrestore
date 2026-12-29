@@ -285,7 +285,7 @@ CASES = [
     ("div_rem", SAMPLE_DIV_REM, ["% 3"]),
     ("movsxd", SAMPLE_MOVSXD, ["(int64_t)(int32_t)"]),
     ("fp_chain", SAMPLE_FP_CHAIN, ["sqrt(", "double"]),
-    ("keep_init", SAMPLE_KEEP_INIT, ["= a1", "rbp - 4"]),
+    ("keep_init", SAMPLE_KEEP_INIT, ["(a1)", "rbp - 4"]),
     ("parity", SAMPLE_PARITY, ["__builtin_parity"]),
     ("bswap", SAMPLE_BSWAP, ["__builtin_bswap32"]),
     ("packed", SAMPLE_PACKED, ["__v_cvtdq2pd", "__v_psrlq"]),

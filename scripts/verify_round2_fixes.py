@@ -135,6 +135,64 @@ EX u64 dyn_stack(u64 n, u64 seed) {
     for (u64 i = 0; i < n; i++) r = (r << 5) ^ p[i];
     return r;
 }
+#if defined(_WIN32)
+typedef union { __int128 v; struct { unsigned long long lo, hi; } w; } win_w128;
+static void win_neg128(unsigned long long *hi, unsigned long long *lo) {
+    unsigned long long nl = ~*lo + 1ULL;
+    *hi = ~*hi + (nl == 0);
+    *lo = nl;
+}
+static void win_udiv128(unsigned long long nh, unsigned long long nl,
+                        unsigned long long dh, unsigned long long dl,
+                        unsigned long long *qh, unsigned long long *ql,
+                        unsigned long long *rh, unsigned long long *rl) {
+    unsigned long long qho = 0, qlo = 0, rhi = 0, rlo = 0;
+    for (int i = 127; i >= 0; i--) {
+        unsigned long long bit;
+        rhi = (rhi << 1) | (rlo >> 63);
+        if (i >= 64) bit = (nh >> (i - 64)) & 1ULL;
+        else bit = (nl >> i) & 1ULL;
+        rlo = (rlo << 1) | bit;
+        if (rhi > dh || (rhi == dh && rlo >= dl)) {
+            unsigned long long borrow = (rlo < dl);
+            rlo -= dl;
+            rhi = rhi - dh - borrow;
+            if (i >= 64) qho |= 1ULL << (i - 64);
+            else qlo |= 1ULL << i;
+        }
+    }
+    *qh = qho; *ql = qlo; *rh = rhi; *rl = rlo;
+}
+__int128 __divti3(__int128 a, __int128 b) {
+    win_w128 ua, ub, out;
+    unsigned long long qh, ql, rh, rl;
+    ua.v = a; ub.v = b;
+    int na = (int)(ua.w.hi >> 63);
+    int nb = (int)(ub.w.hi >> 63);
+    if (na) win_neg128(&ua.w.hi, &ua.w.lo);
+    if (nb) win_neg128(&ub.w.hi, &ub.w.lo);
+    win_udiv128(ua.w.hi, ua.w.lo, ub.w.hi, ub.w.lo, &qh, &ql, &rh, &rl);
+    out.w.hi = qh; out.w.lo = ql;
+    if (na != nb) win_neg128(&out.w.hi, &out.w.lo);
+    return out.v;
+}
+__int128 __modti3(__int128 a, __int128 b) {
+    win_w128 ua, ub, out;
+    unsigned long long qh, ql, rh, rl;
+    ua.v = a; ub.v = b;
+    int na = (int)(ua.w.hi >> 63);
+    int nb = (int)(ub.w.hi >> 63);
+    if (na) win_neg128(&ua.w.hi, &ua.w.lo);
+    if (nb) win_neg128(&ub.w.hi, &ub.w.lo);
+    win_udiv128(ua.w.hi, ua.w.lo, ub.w.hi, ub.w.lo, &qh, &ql, &rh, &rl);
+    out.w.hi = rh; out.w.lo = rl;
+    if (na) win_neg128(&out.w.hi, &out.w.lo);
+    return out.v;
+}
+int DllMainCRTStartup(void *a, unsigned b, void *c) {
+    (void)a; (void)b; (void)c; return 1;
+}
+#endif
 """
 
 EDGES = [0, 1, 2, 3, 7, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF,
@@ -213,7 +271,9 @@ def main() -> int:
     opts = ("-O0", "-O1", "-O2")
     for opt in opts:
         lib = OUT / ("orig_%s%s" % (opt[1:], ".dll" if os.name == "nt" else ".so"))
-        extra = ["-Wl,--export-all-symbols"] if os.name == "nt" else []
+        extra = (["-nostdlib", "-fno-sanitize=all",
+                  "-mno-stack-arg-probe", "-Wl,-e,DllMainCRTStartup"]
+                 if os.name == "nt" else [])
         cmd = cc_prefix() + ["-std=gnu11", opt, "-fno-stack-protector",
                              "-fPIC", "-shared"] + extra + [
             "-o", str(lib), str(SRC)]
@@ -242,11 +302,11 @@ def main() -> int:
 
         sources = sorted(p for p in em.glob("*.c") if p.name != "compat.c")
         out_lib = em / ("emitted.dll" if os.name == "nt" else "emitted.so")
-        extra = ["-Wl,--export-all-symbols"] if os.name == "nt" else []
+        extra = (["-Wl,--export-all-symbols"] if os.name == "nt"
+                 else ["-Wl,--allow-multiple-definition"])
         comp = subprocess.run(
             cc_prefix() + ["-std=gnu11", "-O1", "-fPIC", "-shared"]
-            + extra + ["-Wl,--allow-multiple-definition",
-                       "-I", str(em), "-o", str(out_lib)]
+            + extra + ["-I", str(em), "-o", str(out_lib)]
             + [str(p) for p in sources],
             cwd=str(ROOT), capture_output=True, text=True)
         check("emitted compiles %s" % opt, comp.returncode == 0,

@@ -736,6 +736,7 @@ class Lifter:
         self._probe_cache_key = None
         self._sysv_sig_cache = {}
         self._sysv_stack_cache = {}
+        self._sysv_variadic_cache = {}
         self._ret_ld_cache = {}
         self._ret_ldc_cache = {}
         self._ret_fp_cache = {}
@@ -769,6 +770,7 @@ class Lifter:
             bundle = {
                 "sysv": {},
                 "sysv_stack": {},
+                "sysv_variadic": {},
                 "ret_ld": {},
                 "ret_ldc": {},
                 "ret_fp": {},
@@ -783,6 +785,7 @@ class Lifter:
         self._probe_cache_key = key
         self._sysv_sig_cache = bundle["sysv"]
         self._sysv_stack_cache = bundle["sysv_stack"]
+        self._sysv_variadic_cache = bundle["sysv_variadic"]
         self._ret_ld_cache = bundle["ret_ld"]
         self._ret_ldc_cache = bundle["ret_ldc"]
         self._ret_fp_cache = bundle["ret_fp"]
@@ -846,6 +849,7 @@ class Lifter:
         self._ld_stack_starts: Set[int] = set(
             getattr(self, "_pre_ld_stack_starts", ()))
         self._stack_alias_inits: List[Stmt] = []
+        self._stack_sub_offsets: Set[int] = set()
         self._push_src: Dict[int, Optional[str]] = {}
         self._ret_ld_active: Set[int] = set()
         self._stack_param_widths: Dict[int, int] = {}
@@ -910,6 +914,7 @@ class Lifter:
         self._finalize_stack_args()
         if getattr(self, "is_variadic", False):
             self._rewrite_variadic_overflow(lifted)
+        self._shadow_stack_params_in_frame(lifted)
         if self._stack_alias_inits and lifted:
             first_block = cfg.id_map.get(cfg.entry_block)
             first_lifted = lifted.get(first_block.id) if first_block else None
@@ -946,6 +951,15 @@ class Lifter:
         def walk(obj):
             if isinstance(obj, AddrOf) and isinstance(obj.target, Var) \
                     and obj.target.is_param and obj.target.key.startswith("stk:"):
+                key = obj.target.key
+                off = None
+                try:
+                    off = int(key.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    off = None
+                rel = self._stack_arg_rel.get(off, 0) if off is not None else 0
+                if rel:
+                    return Binary("+", va, Const(rel, 64), 64)
                 return va
             if isinstance(obj, list):
                 for i, item in enumerate(obj):
@@ -1228,57 +1242,251 @@ class Lifter:
 
     @staticmethod
     def _has_rbp_frame(cfg: CFG) -> bool:
-        """True when rbp is used as a frame pointer, not a saved register."""
-        for blk in cfg.blocks.values():
-            for insn in blk.insns:
-                m = (insn.mnem or "").lower()
-                ops = insn.ops
-                if m in ("enter", "leave"):
-                    return True
-                if m not in ("mov", "lea") or len(ops) < 2:
-                    continue
-                a, b = ops
-                if a.kind != "reg" or canon_reg(a.reg) not in ("RBP", "EBP"):
-                    continue
-                if m == "mov" and b.kind == "reg" \
+        """True when rbp is used as a frame pointer, not a saved register.
+
+        GCC emits two frame-pointer prologues: the classic push rbp/mov rbp,rsp
+        pair and, for Win64 and some PIC builds, push rbp followed by a stack
+        adjustment and lea rbp,[rsp+disp].  A plain lea rbp,[rsp+disp] can
+        also compute an ordinary local pointer, so require that the address is
+        subsequently dereferenced through rbp before rbp is overwritten.
+        """
+        saw_push_rbp = False
+        lea_fp = False
+        candidate = False
+        insns = sorted((i for blk in cfg.blocks.values() for i in blk.insns),
+                       key=lambda i: i.addr)
+        for insn in insns:
+            m = (insn.mnem or "").lower()
+            ops = insn.ops
+            if m == "push" and ops and ops[0].kind == "reg" \
+                    and canon_reg(ops[0].reg) in ("RBP", "EBP"):
+                saw_push_rbp = True
+            if m in ("enter", "leave"):
+                return True
+            if m == "mov" and len(ops) >= 2:
+                a, b = ops[0], ops[1]
+                if a.kind == "reg" and canon_reg(a.reg) in ("RBP", "EBP") \
+                        and b.kind == "reg" \
                         and canon_reg(b.reg) in ("RSP", "ESP"):
                     return True
-                if m == "lea" and b.kind == "mem" and b.mem is not None \
+            if m == "lea" and len(ops) >= 2:
+                a, b = ops[0], ops[1]
+                if a.kind == "reg" and canon_reg(a.reg) in ("RBP", "EBP") \
+                        and b.kind == "mem" and b.mem is not None \
                         and b.mem.base in ("RSP", "ESP") and not b.mem.index:
-                    return True
-        return False
+                    lea_fp = True
+                    candidate = True
+                    # lea writes rbp itself; do not treat it as a clobber.
+                    continue
+            if candidate:
+                for op in ops:
+                    if op.kind == "mem" and op.mem is not None \
+                            and canon_reg(op.mem.base) in ("RBP", "EBP"):
+                        return True
+            # A write to rbp/ebp that is not a frame setup ends the
+            # candidate lifetime; a memory base can also be the destination.
+            if ops and ops[0].kind == "reg" \
+                    and canon_reg(ops[0].reg) in ("RBP", "EBP") \
+                    and m not in ("cmp", "test", "bt"):
+                candidate = False
+        return lea_fp if not saw_push_rbp else False
 
     @staticmethod
-    def _detect_variadic_al(cfg: CFG) -> bool:
-        """True when the entry code tests AL before RAX is first written.
+    def _is_variadic_prologue(insns: List[Insn]) -> bool:
+        """Detect GCC/Clang SysV variadic entry sequences.
 
-        SysV variadic functions test AL to decide whether to save the XMM
-        argument registers into the register save area.
+        Besides the classic AL test that guards XMM saves, an integer-only
+        variadic function at -O1/-O2 omits the XMM block entirely and only
+        spills RSI..R9 into a contiguous register-save area before storing a
+        small multiple of 8 (the va_list gp_offset) next to it.
         """
+        rax_written = False
+        saves: Dict[str, int] = {}
+        imm_small = False
+        int_saved = ("RSI", "RDX", "RCX", "R8", "R9")
+        skip_dst = {"cmp", "test", "bt", "push", "pop", "jmp", "call",
+                    "ucomisd", "ucomiss", "comisd", "comiss", "ret",
+                    "retf", "iret", "iretq", "nop"}
+        for ins in insns:
+            m = (ins.mnem or "").lower()
+            ops = ins.ops
+            if m == "test":
+                for op in ops:
+                    if op.kind == "reg" and op.reg \
+                            and canon_reg(op.reg) == "RAX" \
+                            and (op.width or 0) == 8 and not rax_written:
+                        return True
+            if m in ("call", "ret", "retf", "iret", "iretq"):
+                break
+            if m in ("mov", "movq") and len(ops) == 2:
+                dst, src = ops
+                if dst.kind == "mem" and dst.mem is not None \
+                        and dst.mem.base in ("RSP", "ESP", "RBP", "EBP") \
+                        and not dst.mem.index and src.kind == "reg" \
+                        and src.reg:
+                    r = canon_reg(src.reg)
+                    if r in int_saved:
+                        saves.setdefault(r, dst.mem.disp)
+                if dst.kind == "mem" and dst.mem is not None \
+                        and dst.mem.base in ("RSP", "ESP", "RBP", "EBP") \
+                        and not dst.mem.index and src.kind == "imm":
+                    imm = int(src.imm)
+                    if 0 < imm <= 48 and imm % 8 == 0:
+                        imm_small = True
+            if ops and ops[0].kind == "reg" and ops[0].reg \
+                    and m not in skip_dst \
+                    and canon_reg(ops[0].reg) == "RAX":
+                rax_written = True
+        if imm_small and len(saves) >= 5:
+            seq = [saves[r] for r in int_saved]
+            if all(seq[i + 1] - seq[i] == 8 for i in range(4)):
+                return True
+        return False
+
+    @classmethod
+    def _detect_variadic_al(cls, cfg: CFG) -> bool:
+        """True when the SysV entry saves variadic argument registers."""
         if not cfg.order:
             return False
         entry = cfg.blocks.get(cfg.order[0])
         insns = entry.insns if entry is not None else []
-        for ins in insns:
-            m = (ins.mnem or "").lower()
-            if m == "test":
-                for op in ins.ops:
-                    if op.kind == "reg" and op.reg \
-                            and canon_reg(op.reg) == "RAX" \
-                            and (op.width or 0) == 8:
-                        return True
-            ops = ins.ops
-            if ops and ops[0].kind == "reg" and ops[0].reg \
-                    and m not in ("cmp", "test", "bt", "push", "pop", "jmp",
-                                  "call", "ucomisd", "ucomiss", "comisd",
-                                  "comiss") \
-                    and canon_reg(ops[0].reg) == "RAX":
-                return False
+        return cls._is_variadic_prologue(insns)
+
+    def _scan_stack_states(self, cfg: CFG) -> Dict[int, Tuple[Optional[int], int, bool]]:
+        """Abstract stack-pointer/frame-pointer state at each block entry.
+
+        Walking the blocks in cfg.order linearly lets an epilogue block reset
+        rsp_rel before a later branch that is still inside the body; that
+        shifted the frame origin and left negative br_frame indexes.  Merge
+        predecessor states per CFG edge instead, and keep conflicting states
+        explicitly unknown so the caller can refuse dynamic stack probes.
+        """
+        states: Dict[int, Tuple[Optional[int], int, bool]] = {}
+        out_states: Dict[int, Tuple[Optional[int], int, bool]] = {}
+        entry_ids = {b.id for b in cfg.blocks.values() if not b.pred}
+        root = getattr(cfg, "entry_block", None)
+        if root is not None:
+            entry_ids.add(root if isinstance(root, int) else root.id)
+        initial = (0, 0, False)
+
+        def step_block(blk, state) -> Tuple[Optional[int], int, bool]:
+            rsp, fp, uses = state
+            for insn in blk.insns:
+                m = (insn.mnem or "").lower()
+                ops = insn.ops
+                if m in ("push", "pop"):
+                    op = ops[0] if ops else None
+                    reg = (op.reg or "").upper() if (
+                        op is not None and op.kind == "reg") else ""
+                    if reg in ("RSP", "ESP"):
+                        rsp = None
+                    else:
+                        frame_save = reg in ("RBP", "EBP") and self._rbp_frame
+                        if not frame_save and rsp is not None:
+                            rsp += (self.bits // 8 if m == "pop"
+                                    else -(self.bits // 8))
+                    continue
+                if m == "leave":
+                    rsp = 0
+                    continue
+                if m == "lea" and len(ops) == 2:
+                    a, b = ops
+                    if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                        if (b.kind == "mem" and b.mem
+                                and b.mem.base in ("RSP", "ESP")
+                                and not b.mem.index and rsp is not None):
+                            rsp += b.mem.disp
+                        else:
+                            rsp = None
+                        continue
+                    if (a.kind == "reg" and a.reg in ("RBP", "EBP")
+                            and b.kind == "mem" and b.mem
+                            and b.mem.base in ("RSP", "ESP")
+                            and not b.mem.index):
+                        fp = (rsp if rsp is not None else 0) + b.mem.disp
+                        uses = True
+                        continue
+                if m == "mov" and len(ops) == 2:
+                    a, b = ops
+                    if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                        if (b.kind == "reg" and b.reg in ("RBP", "EBP")
+                                and uses):
+                            rsp = fp
+                        elif b.kind == "reg" and b.reg in ("RSP", "ESP"):
+                            pass
+                        else:
+                            rsp = None
+                        continue
+                    if (a.kind == "reg" and a.reg in ("RBP", "EBP")
+                            and b.kind == "reg" and b.reg in ("RSP", "ESP")):
+                        if rsp is not None:
+                            fp = rsp
+                        uses = True
+                        continue
+                if m in ("sub", "add") and len(ops) == 2:
+                    a, b = ops
+                    if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                        if b.kind == "imm" and rsp is not None:
+                            rsp += -b.imm if m == "sub" else b.imm
+                        else:
+                            rsp = None
+                        continue
+                if m in ("and", "or", "xor") and len(ops) == 2:
+                    a = ops[0]
+                    if a.kind == "reg" and a.reg in ("RSP", "ESP"):
+                        rsp = None
+            return (rsp, fp, uses)
+
+        changed = True
+        rounds = 0
+        while changed and rounds < max(4, len(cfg.blocks) * 4):
+            changed = False
+            rounds += 1
+            for va in cfg.order:
+                blk = cfg.blocks[va]
+                if blk.id in entry_ids:
+                    cur = initial
+                else:
+                    known = [out_states[p] for p in blk.pred
+                             if p in out_states]
+                    if not known:
+                        continue
+                    rsp_vals = [k[0] for k in known]
+                    fp_vals = [k[1] for k in known]
+                    use_vals = [k[2] for k in known]
+                    cur = (
+                        rsp_vals[0] if all(v == rsp_vals[0] for v in rsp_vals)
+                        and rsp_vals[0] is not None else None,
+                        fp_vals[0] if all(v == fp_vals[0] for v in fp_vals)
+                        else 0,
+                        use_vals[0] if all(v == use_vals[0] for v in use_vals)
+                        else False,
+                    )
+                states[blk.id] = cur
+                nxt = step_block(blk, cur)
+                if out_states.get(blk.id) != nxt:
+                    out_states[blk.id] = nxt
+                    changed = True
+        return states
+
+    def _block_uses_rsp(self, blk) -> bool:
+        """True when a block reads or writes the hardware stack pointer."""
+        for insn in blk.insns:
+            m = (insn.mnem or "").lower()
+            if m in ("push", "pop", "leave", "call", "ret", "retf", "iret", "iretq"):
+                return True
+            for op in insn.ops:
+                if op.kind == "reg" and (op.reg or "").upper() in ("RSP", "ESP"):
+                    return True
+                if (op.kind == "mem" and op.mem is not None
+                        and op.mem.base in ("RSP", "ESP")):
+                    return True
         return False
 
     def _scan_frame_layout(self, cfg: CFG,
                            force_indexed: bool = False) -> Tuple[bool, int, int]:
         """Find indexed stack accesses and size a byte-accurate local frame."""
+        block_states = self._scan_stack_states(cfg)
         rsp_rel: Optional[int] = 0
         fp_off = 0
         uses_fp = False
@@ -1318,6 +1526,12 @@ class Lifter:
 
         for va in cfg.order:
             blk = cfg.blocks[va]
+            state = block_states.get(blk.id)
+            if state is not None:
+                rsp_rel, fp_off, uses_fp = state
+                if rsp_rel is None and self._block_uses_rsp(blk):
+                    if self._dynamic_stack is None or blk.start < self._dynamic_stack:
+                        self._dynamic_stack = blk.start
             for insn in blk.insns:
                 m = (insn.mnem or "").lower()
                 ops = insn.ops
@@ -1999,6 +2213,7 @@ class Lifter:
         self._ret_rax_map = {}
         self.cdq_form = None
         self.rsp_rel = 0
+        self._body_rsp_rel: Optional[int] = None
         self.frame_size = 0
         self.fp_off = getattr(self, "_frame_fp_off", 0)
         self._rbp_mutated = False
@@ -2013,6 +2228,7 @@ class Lifter:
         self._ld_stack_starts: Set[int] = set(
             getattr(self, "_pre_ld_stack_starts", ()))
         self._stack_alias_inits = []
+        self._stack_sub_offsets = set()
         self._stack_param_widths = {}
         self._stack_param_fp = {}
         self._stack_fp = {}
@@ -2323,7 +2539,7 @@ class Lifter:
             return
         if len(known) == 1:
             base: Dict[str, Expr] = dict(known[0])
-            for r in self.materialize:
+            for r in sorted(self.materialize):
                 if r not in base:
                     old = self.regs.get(r)
                     if old is not None:
@@ -2331,11 +2547,11 @@ class Lifter:
         else:
             base = {}
             keys = {r for st in known for r in st}
-            for r in keys:
+            for r in sorted(keys):
                 vals = [st.get(r) for st in known]
                 if all(v is not None for v in vals) and all(v == vals[0] for v in vals[1:]):
                     base[r] = vals[0]
-            for r in self.materialize:
+            for r in sorted(self.materialize):
                 if r not in base:
                     base[r] = self._reg_var(r)
         for r in self._arg_regs:
@@ -3865,6 +4081,25 @@ class Lifter:
                     return True
         return False
 
+    def _comp_reads_before_write(self, comp: Set[int],
+                                 lifted: Dict[int, LiftedBlock],
+                                 reg: str) -> bool:
+        """True when reg may be read in the loop before it is (re)defined."""
+        for bid in comp:
+            lb = lifted.get(bid)
+            if lb is None:
+                continue
+            defined = False
+            for ins in lb.block.insns:
+                if ins.addr in getattr(self, "_canary_addrs", ()):
+                    continue
+                rds, wrs = self._insn_reads_writes(ins)
+                if reg in rds and not defined:
+                    return True
+                if reg in wrs:
+                    defined = True
+        return False
+
     @staticmethod
     def _comp_stores_xmm0(comp: Set[int],
                           lifted: Dict[int, LiftedBlock]) -> bool:
@@ -4309,6 +4544,89 @@ class Lifter:
                 bool(comp_fp.get(key, False))
                 and self._comp_stores_xmm0(comp, lifted)
                 and not has_rax_ret)
+        # A loop whose integer accumulator in RAX is live across iterations
+        # (read before written) while XMM0 is merely a per-iteration scratch
+        # value (always written before any read) returns RAX.  Do not let the
+        # later scratch XMM0 write at the end of the body masquerade as a
+        # floating-point return value.
+        int_ret_comp_bids: Set[int] = set()
+        for comp in loop_comps.values():
+            lb = lifted.get(next(iter(comp), -1))
+            if lb is None:
+                continue
+            rax_carried = self._comp_reads_before_write(
+                comp, lifted, "RAX")
+            xmm0_carried = self._comp_reads_before_write(
+                comp, lifted, "XMM0")
+            strong_rax = False
+            for bid in comp:
+                lbi = lifted.get(bid)
+                if lbi is None:
+                    continue
+                for ins in lbi.block.insns:
+                    if ins.addr in getattr(self, "_canary_addrs", ()):
+                        continue
+                    if not self._writes_reg_direct(ins, "RAX"):
+                        continue
+                    m = (ins.mnem or "").lower()
+                    ops = ins.ops
+                    zeroing = (
+                        (m in ("xor", "sub") and len(ops) >= 2
+                         and ops[0].kind == "reg" and ops[1].kind == "reg"
+                         and canon_reg(ops[0].reg) == "RAX"
+                         and canon_reg(ops[1].reg) == "RAX")
+                        or (m == "mov" and len(ops) >= 2
+                            and ops[1].kind == "imm" and ops[1].imm == 0))
+                    if not zeroing:
+                        strong_rax = True
+                        break
+                if strong_rax:
+                    break
+            if rax_carried and strong_rax and not xmm0_carried:
+                int_ret_comp_bids.update(comp)
+        if int_ret_comp_bids:
+            int_ret_blocks: Set[int] = set()
+            skipped_fp_exit = False
+            for bid, lb in lifted.items():
+                if bid not in int_ret_comp_bids \
+                        and not any(p in int_ret_comp_bids
+                                   for p in lb.block.pred):
+                    continue
+                if bid not in int_ret_comp_bids:
+                    # The loop exit may still materialise its floating
+                    # result into XMM0 (e.g. movapd xmm0, xmm3) before ret.
+                    exit_writes_fp = False
+                    for ins in lb.block.insns:
+                        wk = self._ret_write_kind(ins, xmm_widths)
+                        if wk is not None and wk[0] == "F":
+                            exit_writes_fp = True
+                            break
+                        for op in ins.ops[:1]:
+                            if op.kind == "reg" \
+                                    and canon_reg(op.reg) == "XMM0":
+                                exit_writes_fp = True
+                                break
+                        if exit_writes_fp:
+                            break
+                    if exit_writes_fp:
+                        skipped_fp_exit = True
+                        continue
+                int_ret_blocks.add(bid)
+            if int_ret_blocks:
+                for lb in lifted.values():
+                    if lb.block.id not in int_ret_blocks:
+                        continue
+                    for i, stmt in enumerate(lb.stmts):
+                        if not isinstance(stmt, Return):
+                            continue
+                        val = stmt.value
+                        if val is None or self._is_rax_value(val) \
+                                or (isinstance(val, Load) and val.fp
+                                    and val.width in (32, 64)):
+                            lb.stmts[i] = Return(self._reg_var("RAX"))
+                if not skipped_fp_exit:
+                    self.fp_ret_width = None
+                    return
         pre_xmm: Dict[int, bool] = {}
         for bid, b in lifted.items():
             if bid in comp_bids:
@@ -4430,6 +4748,9 @@ class Lifter:
                         store_fp_comp):
                     continue
                 wk = self._ret_write_kind(insn, xmm_widths)
+                if bid in int_ret_comp_bids and wk is not None \
+                        and wk[0] == "F":
+                    wk = None
                 if wk is not None:
                     kind = wk
                     if wk[0] == "I":
@@ -5036,7 +5357,10 @@ class Lifter:
             # and calls, whose caller-saved outputs are not one value.
             bad = False
             for node in list(self._expr_walk(lo)) + list(self._expr_walk(hi)):
-                if isinstance(node, Call):
+                if isinstance(node, Call) and (
+                        node.addr or getattr(node, "site", 0)
+                        or getattr(node, "indirect", False)
+                        or getattr(node, "target_expr", None) is not None):
                     bad = True
                     break
                 if isinstance(node, Var) and node.key.startswith("reg:"):
@@ -5167,15 +5491,30 @@ class Lifter:
                     saw_cmpxchg16b = True
                 writes_rdx = self._writes_reg_direct(ins, "RDX") \
                     or implicit_pair
-                if "RDX" in reads and not writes_rdx:
+                reads_rdx_copy = (
+                    m in ("mov", "movzx", "movsx", "movsxd")
+                    and len(ops) == 2
+                    and ops[0].kind == "reg" and ops[1].kind == "reg"
+                    and ops[0].reg and ops[1].reg
+                    and canon_reg(ops[1].reg) == "RDX"
+                    and canon_reg(ops[0].reg) in
+                        ("RBX", "RBP", "R12", "R13", "R14", "R15"))
+                if "RDX" in reads and not writes_rdx \
+                        and not reads_rdx_copy:
                     wr_rdx = False
                     blk_tail = False
                 elif wr_rdx and not writes_rdx \
                         and self._ins_is_atomic_mem(ins, m):
                     blk_tail = True
+                if "fs:" in (ins.op_str or "").lower() \
+                        and ("RDX" in reads or writes_rdx):
+                    # Stack canary comparison reuses RDX as scratch; it is
+                    # not the high half of a 128-bit return value.
+                    wr_rdx = False
+                    blk_tail = False
                 if self._writes_reg_direct(ins, "RAX") or implicit_pair:
                     wr_rax = True
-                if writes_rdx:
+                if writes_rdx and "fs:" not in (ins.op_str or "").lower():
                     wr_rdx = True
                     blk_tail = False
                 if single_div:
@@ -5724,7 +6063,9 @@ class Lifter:
     def _is_rax_value(e: Expr) -> bool:
         """True when e is the integer return register rather than a value."""
         if isinstance(e, Var):
-            return e.key in ("r:RAX", "reg:RAX") or e.name in ("rax", "r_rax")
+            return (e.key in ("r:RAX", "reg:RAX")
+                    or e.key.startswith("wb:RAX:")
+                    or e.name in ("rax", "r_rax"))
         if isinstance(e, Cast):
             return not getattr(e, "fp", False)
         return False
@@ -5855,6 +6196,8 @@ class Lifter:
                     and canon_reg(insn.ops[0].reg) == "RSP"
                     and insn.ops[1].kind == "imm")
                 if not (frame_setup or stack_alloc):
+                    if self._body_rsp_rel is None and self.rsp_rel is not None:
+                        self._body_rsp_rel = self.rsp_rel
                     self._in_prologue = False
             self._unsigned_cmp = None
             self._last_arith = None
@@ -6079,10 +6422,11 @@ class Lifter:
                 return
         if isinstance(new, Binary) and new.op in ("+", "-") and isinstance(new.left, Var):
             var = new.left
-            if var.is_param:
+            if var.is_param or var.key.startswith(("stk:", "frame:", "arg:", "argf:")):
                 self._wb_seq += 1
+                self._tmp_seq += 1
                 var = Var(key=f"wb:{dst.reg}:{self._wb_seq}",
-                          name=f"t{self._wb_seq}", width=width)
+                          name=f"t{self._tmp_seq}", width=width)
             else:
                 # The predicate may read operands of this arithmetic operation
                 # (carry/overflow and their aliases).  Materialising the result
@@ -6995,11 +7339,51 @@ class Lifter:
         if src is None:
             src = base
         obj = self._reloc_ptr_addr(src)
-        if obj is None:
-            return None
-        tgt = self.image.reloc_addends.get(obj + foff)
-        if tgt is not None and self.image.is_executable(tgt):
-            return tgt
+        if obj is not None:
+            tgt = self.image.reloc_addends.get(obj + foff)
+            if tgt is not None and self.image.is_executable(tgt):
+                return tgt
+        # The pointer-holding register can be loaded in predecessor blocks and
+        # consumed at a shared call block (for example a conditional struct
+        # pointer table).  Replay the predecessor register definition from its
+        # raw instructions so merge-block calls still resolve their target.
+        blk = getattr(self, "_cur_block", None)
+        if isinstance(base, Var) and blk is not None and blk.pred:
+            key = base.key
+            reg = key.rsplit(":", 1)[-1] if ":" in key else ""
+            cfg = getattr(self, "_cfg", None)
+            if reg and cfg is not None:
+                found: List[int] = []
+                for pid in blk.pred:
+                    pblk = cfg.id_map.get(pid)
+                    if pblk is None:
+                        return None
+                    tgt = None
+                    for ins in reversed(pblk.insns):
+                        m = (ins.mnem or "").lower()
+                        ops = ins.ops
+                        if not ops or ops[0].kind != "reg" \
+                                or not ops[0].reg:
+                            continue
+                        if canon_reg(ops[0].reg) != canon_reg(reg):
+                            continue
+                        if m == "mov" and len(ops) >= 2 \
+                                and ops[1].kind == "mem" \
+                                and ops[1].mem is not None:
+                            slot = self._mem_absolute(ops[1].mem, ins)
+                            if slot is not None:
+                                obj = self.image.reloc_addends.get(slot)
+                                if obj is not None:
+                                    t = self.image.reloc_addends.get(obj + foff)
+                                    if t is not None \
+                                            and self.image.is_executable(t):
+                                        tgt = t
+                        break
+                    if tgt is None:
+                        return None
+                    found.append(tgt)
+                if found and all(t == found[0] for t in found):
+                    return found[0]
         return None
 
     def _next_insn_reads_rax(self, insn: Insn) -> bool:
@@ -7473,6 +7857,38 @@ class Lifter:
                 and self._probe_target_ret_128(a)
                 == self._probe_target_ret_128(b))
 
+    def _same_indirect_target(self, a: int, b: int) -> bool:
+        """Whether two indirect-call targets share the active ABI signature."""
+        if self.abi.name == "win64":
+            return (self._probe_target_arg_sig(a) == self._probe_target_arg_sig(b)
+                    and self._probe_target_ret_fp(a)
+                    == self._probe_target_ret_fp(b))
+        return self._same_sysv_target(a, b)
+
+    def _probe_sysv_target_variadic(self, addr: int) -> bool:
+        """True when the SysV target starts with a variadic prologue."""
+        addr = self._probe_code_addr(addr)
+        cached = self._sysv_variadic_cache.get(addr)
+        if cached is not None:
+            return cached
+        if addr in self.image.imports or addr in self.image.plt_imports:
+            self._sysv_variadic_cache[addr] = False
+            return False
+        insns: List[Insn] = []
+        cur = addr
+        for _ in range(96):
+            ins = self.dis.decode_one(cur)
+            if ins is None:
+                break
+            insns.append(ins)
+            m = (ins.mnem or "").lower()
+            if m in ("ret", "retf", "iret", "iretq", "jmp", "call"):
+                break
+            cur = ins.end
+        result = self._is_variadic_prologue(insns)
+        self._sysv_variadic_cache[addr] = result
+        return result
+
     def _probe_sysv_target_args(
             self, addr: int, _depth: int = 0
     ) -> Optional[Tuple[int, List[int], List[Tuple[str, int]], List[Tuple[str, int]]]]:
@@ -7731,16 +8147,11 @@ class Lifter:
             if opaque or queue:
                 self._sysv_sig_cache[addr] = None
                 return None
-            suffix_vararg = (saved_i and 0 not in saved_i
-                             and len(saved_i) >= 2
-                             and set(saved_i) == set(range(min(saved_i),
-                                                           len(ints))))
-            if not suffix_vararg:
-                for idx in saved_i:
-                    if idx not in used_i:
-                        used_i.add(idx)
-                        seen_i.setdefault(idx, seq)
-                        seq += 1
+            for idx in saved_i:
+                if idx not in used_i:
+                    used_i.add(idx)
+                    seen_i.setdefault(idx, seq)
+                    seq += 1
             for idx in saved_f:
                 if idx not in used_f:
                     w = saved_f_widths.get(idx, 0)
@@ -8414,6 +8825,12 @@ class Lifter:
         external_target = (target_addr is not None and (
             target_addr in self.image.imports
             or target_addr in self.image.plt_imports))
+        variadic_target = False
+        if sig is not None and not external_target and target_addr is not None:
+            probe_addr = self.image.plt_targets.get(target_addr, target_addr)
+            if probe_addr not in self.image.imports \
+                    and probe_addr not in self.image.plt_imports:
+                variadic_target = self._probe_sysv_target_variadic(probe_addr)
         if sig is None and external_target:
             raw_name = self._import_raw_name(target_addr)
             var_n = LIBC_VARARGS_SIGS.get(raw_name)
@@ -8474,7 +8891,8 @@ class Lifter:
                 for r in list(ints_l) + list(floats_l))
             int_vals: Dict[int, Expr] = {}
             int_keep = 0
-            for i in range(n_int):
+            n_int_emit = len(ints) if variadic_target else n_int
+            for i in range(n_int_emit):
                 if i >= len(ints):
                     if tail and self.abi.name == "sysv":
                         int_vals[i] = self._thunk_param(i, "I", 64)
@@ -8483,6 +8901,11 @@ class Lifter:
                     break
                 r = ints[i]
                 v = self.regs.get(r)
+                if variadic_target:
+                    int_vals[i] = self._simplify(v) if v is not None \
+                        else Const(0, 64)
+                    int_keep = i + 1
+                    continue
                 explicit = (r != target_reg and (
                     self._reg_mentioned_before(r, insn)
                     or r in self._arg_written))
@@ -8500,6 +8923,21 @@ class Lifter:
             for i, w in enumerate(widths[:len(floats)]):
                 r = floats[i]
                 fv = self._xmm_arg_value(r, w)
+                if variadic_target:
+                    if fv is None:
+                        if w == 128:
+                            fv = Call(target="br_v16_from_bits",
+                                      args=[Const(0, 128)], width=128)
+                        else:
+                            fv = Cast(arg=Const(0, 64), width=w, fp=True)
+                    elif w in (32, 64) and isinstance(fv, Load) \
+                            and fv.fp and fv.width != w \
+                            and isinstance(fv.addr, AddrOf) \
+                            and isinstance(fv.addr.target, Var):
+                        fv = Load(addr=fv.addr, width=w, fp=True)
+                    float_vals[i] = self._simplify(fv)
+                    float_keep = i + 1
+                    continue
                 explicit = (r != target_reg and (
                     self._reg_mentioned_before(r, insn)
                     or r in self._arg_written
@@ -8656,6 +9094,37 @@ class Lifter:
                                              width=width, fp=True))
                         else:
                             args.append(var)
+            if variadic_target and not tail and self.rsp_rel is not None:
+                base = self._body_rsp_rel if self._body_rsp_rel is not None else 0
+                off = self.rsp_rel
+                added = 0
+                while off < base and added < 64:
+                    pushed = self._push_slots.get(off)
+                    if pushed is not None:
+                        args.append(self._simplify(pushed))
+                        off += 8
+                        added += 1
+                        continue
+                    svar = self.stackvars.get(f"stk:{off}")
+                    if svar is None:
+                        break
+                    fpw = self._stack_fp.get(off)
+                    if fpw == 64:
+                        args.append(Call(
+                            target="br_f64_to_bits",
+                            args=[Load(addr=AddrOf(target=svar),
+                                       width=64, fp=True)], width=64))
+                    elif fpw == 32:
+                        bits = Call(
+                            target="br_f32_to_bits",
+                            args=[Load(addr=AddrOf(target=svar),
+                                       width=32, fp=True)], width=32)
+                        args.append(Cast(arg=bits, width=64, signed=False))
+                    else:
+                        args.append(Load(addr=AddrOf(target=svar),
+                                         width=64, fp=False))
+                    off += 8
+                    added += 1
             return args
         stack_args: List[Expr] = []
         if self.rsp_rel is not None:
@@ -9351,6 +9820,94 @@ class Lifter:
         mixed = LIBC_LD_MIXED_SIGS.get(name)
         return mixed is not None and mixed[1] == "L"
 
+    def _block_liveness(self):
+        """Per-block register liveness sets for the current CFG (cached)."""
+        cfg = getattr(self, "_cfg", None)
+        key = id(cfg) if cfg is not None else None
+        if key is not None and getattr(self, "_liveness_key", None) == key:
+            return self._liveness_data
+        use: Dict[int, Set[str]] = {}
+        defs: Dict[int, Set[str]] = {}
+        insn_loc: Dict[int, Tuple[int, int]] = {}
+        if cfg is None or not cfg.id_map:
+            self._liveness_key = key
+            self._liveness_data = (use, defs, {}, {})
+            return self._liveness_data
+        for bid, blk in cfg.id_map.items():
+            u: Set[str] = set()
+            d: Set[str] = set()
+            for idx, ins in enumerate(blk.insns):
+                insn_loc[ins.addr] = (bid, idx)
+                rds, wrs = self._insn_reads_writes(ins)
+                if (ins.mnem or "").lower() == "call":
+                    # A call's ABI clobbers are already handled explicitly.
+                    # For cross-call value preservation we need to know if a
+                    # register is read after this call before any explicit
+                    # write, even if another call sits in between (GCC's IPA
+                    # register allocator may rely on local callees preserving
+                    # caller-saved registers).
+                    wrs = set()
+                u |= (rds - d)
+                d |= wrs
+            use[bid] = u
+            defs[bid] = d
+        live_in: Dict[int, Set[str]] = {bid: set() for bid in cfg.id_map}
+        live_out: Dict[int, Set[str]] = {bid: set() for bid in cfg.id_map}
+        changed = True
+        rounds = 0
+        while changed and rounds < 64:
+            changed = False
+            rounds += 1
+            for bid in cfg.id_map:
+                blk = cfg.id_map[bid]
+                out: Set[str] = set()
+                for succ in blk.succ:
+                    if succ in live_in:
+                        out |= live_in[succ]
+                inn = use[bid] | (out - defs[bid])
+                if out != live_out[bid] or inn != live_in[bid]:
+                    live_out[bid] = out
+                    live_in[bid] = inn
+                    changed = True
+        self._liveness_key = key
+        self._liveness_data = (use, defs, insn_loc, live_out)
+        return self._liveness_data
+
+    def _live_regs_after_call(self, insn: Insn) -> Set[str]:
+        """Registers read on a path after the call before being written."""
+        cfg = getattr(self, "_cfg", None)
+        if cfg is None or not cfg.id_map:
+            return set()
+        cache = getattr(self, "_live_after_cache", None)
+        if cache is None:
+            cache = {}
+            self._live_after_cache = cache
+        if insn.addr in cache:
+            return cache[insn.addr]
+        use, defs, insn_loc, live_out = self._block_liveness()
+        loc = insn_loc.get(insn.addr)
+        if loc is None:
+            cache[insn.addr] = set()
+            return set()
+        bid, idx = loc
+        blk = cfg.id_map[bid]
+        live = set(live_out.get(bid, set()))
+        for later in reversed(blk.insns[idx + 1:]):
+            rds, wrs = self._insn_reads_writes(later)
+            if (later.mnem or "").lower() == "call":
+                wrs = set()
+            live = rds | (live - wrs)
+        # A read of an XMM register is tracked in liveness, but preservation of
+        # caller-saved XMM buckets is already handled by local vec variables.
+        cache[insn.addr] = live
+        return live
+
+    def _caller_saved_gprs(self) -> Set[str]:
+        if self.abi.name == "win64":
+            return {"RAX", "RCX", "RDX", "R8", "R9", "R10", "R11"}
+        return {"RAX", "RCX", "RDX", "RSI", "RDI",
+                "R8", "R9", "R10", "R11"}
+
     def _handle_call(self, insn: Insn, stmts: List[Stmt]) -> None:
         """Emit a call statement and clobber the state a call destroys."""
         if not insn.ops:
@@ -9425,12 +9982,12 @@ class Lifter:
                 indirect = "value"
 
         if target_addr is None and target_expr is not None \
-                and self.abi.name == "sysv":
+                and self.abi.name in ("sysv", "win64"):
             field_tgt = self._mem_field_call_target(op, target_expr, stmts)
             if field_tgt is not None:
                 target_addr = field_tgt
         if target_addr is None and target_expr is not None \
-                and self.abi.name == "sysv":
+                and self.abi.name in ("sysv", "win64"):
             candidates: List[int] = []
             if isinstance(target_expr, Global):
                 tgt = self.image.reloc_addends.get(target_expr.addr)
@@ -9466,7 +10023,7 @@ class Lifter:
                 if len(candidates) == 1:
                     target_addr = candidates[0]
                 else:
-                    if all(self._same_sysv_target(t, candidates[0])
+                    if all(self._same_indirect_target(t, candidates[0])
                            for t in candidates[1:]):
                         target_addr = candidates[0]
 
@@ -9638,6 +10195,37 @@ class Lifter:
                               (X87_WIDTH if ret_ld else ret_fp)))
         if call_struct:
             call.abi_struct = call_struct
+        # Some optimized local callees preserve caller-saved registers beyond
+        # the ABI (GCC interprocedural register knowledge).  Any such register
+        # that is still read after the call must keep its pre-call value even
+        # when the generated callee (compiled from separate C) clobbers it.
+        return_regs: Set[str] = set()
+        if not ret_ld and not ret_ldc:
+            if call_struct == "sse2":
+                return_regs.update(("XMM0", "XMM1"))
+            elif call_struct == "sse_int":
+                return_regs.update(("XMM0", "RAX"))
+            elif ret_fp:
+                return_regs.add("XMM0")
+            elif ret_128:
+                return_regs.update(("RAX", "RDX"))
+            else:
+                return_regs.add("RAX")
+        live_after = self._live_regs_after_call(insn)
+        preserve_regs = sorted(
+            (self._caller_saved_gprs() & live_after) - return_regs)
+        saved_regs: List[Tuple[str, Var]] = []
+        for reg in preserve_regs:
+            val = self.regs.get(reg)
+            if val is None:
+                if reg in self._arg_regs and reg != "RAX" \
+                        and reg not in self._arg_written:
+                    val = self._read_reg(reg, 64)
+                else:
+                    continue
+            tmp = self._new_temp_var(64)
+            stmts.append(Assign(dst=tmp, src=self._simplify(val)))
+            saved_regs.append((reg, tmp))
         if ret_ldc:
             call.ldc = True
             tmp = self._new_ldc_var()
@@ -9748,6 +10336,14 @@ class Lifter:
         for r in self._arg_regs:
             if r not in ("RAX", "RDX"):
                 self.regs.pop(r, None)
+        for reg, tmp in saved_regs:
+            if reg in self.materialize:
+                var = self._reg_var(reg)
+                var.width = max(var.width, 64)
+                stmts.append(Assign(dst=var, src=tmp))
+                self.regs[reg] = var
+            else:
+                self.regs[reg] = tmp
 
     @staticmethod
     def _operand_regs(op: Operand) -> Set[str]:
@@ -10741,6 +11337,8 @@ class Lifter:
         materialized register at the merge block.  Looking only at the current
         block sees the variable itself, not the loads performed on each
         predecessor edge, so recover one source expression per predecessor.
+        Predecessors that have not been lifted yet (their address follows the
+        merge block) are decoded on the spot from their raw instructions.
         """
         if depth > 4 or not getattr(blk, "pred", None):
             return None
@@ -10748,17 +11346,50 @@ class Lifter:
         if lifted is None:
             return None
         by_id = getattr(self, "_block_by_id", {})
+        cfg = getattr(self, "_cfg", None)
+
+        def raw_source(reg_key: str, pblk: Block) -> Optional[Expr]:
+            reg = reg_key.rsplit(":", 1)[-1] if ":" in reg_key else ""
+            if not reg:
+                return None
+            for ins in reversed(pblk.insns):
+                m = (ins.mnem or "").lower()
+                ops = ins.ops
+                if not ops or ops[0].kind != "reg" or not ops[0].reg:
+                    continue
+                if canon_reg(ops[0].reg) != canon_reg(reg):
+                    continue
+                if m in ("cmp", "test", "bt") or m.startswith("j") \
+                        or m == "push":
+                    continue
+                if m == "mov" and len(ops) >= 2:
+                    src_op = ops[1]
+                    if src_op.kind == "mem" and src_op.mem is not None:
+                        slot = self._mem_absolute(src_op.mem, ins)
+                        if slot is not None:
+                            return Load(addr=self._global(slot), width=64)
+                    if src_op.kind == "imm":
+                        return Const(src_op.imm & ((1 << 64) - 1), 64)
+                return None
+            return None
+
         sources: List[Expr] = []
         for pid in blk.pred:
             plb = lifted.get(pid)
-            if plb is None:
-                return None
-            var = Var(key=key, name="", width=64)
-            src = self._var_assignment_source(var, plb.stmts)
+            src: Optional[Expr] = None
+            if plb is not None:
+                var = Var(key=key, name="", width=64)
+                src = self._var_assignment_source(var, plb.stmts)
+            pblk = None
+            if cfg is not None:
+                pblk = cfg.id_map.get(pid)
+            if pblk is None:
+                pblk = by_id.get(pid)
+            if src is None and pblk is not None:
+                src = raw_source(key, pblk)
             if src is None:
                 return None
             if isinstance(src, Var) and src.key == key:
-                pblk = by_id.get(pid)
                 if pblk is None:
                     return None
                 nested = self._pred_var_sources(key, pblk, depth + 1)
@@ -10976,7 +11607,7 @@ class Lifter:
                     desc = self._describe(target_expr)
                     name = f"(*({desc}))" if desc != "?" else "(*?)"
                     indirect = "slot"
-                    if all(self._same_sysv_target(t, targets[0])
+                    if all(self._same_indirect_target(t, targets[0])
                            for t in targets[1:]):
                         target_addr = targets[0]
                     if all(self._probe_target_ret_ld(t) for t in targets):
@@ -11025,7 +11656,7 @@ class Lifter:
         if name is None:
             return True
         if target_addr is None and target_expr is not None \
-                and self.abi.name == "sysv":
+                and self.abi.name in ("sysv", "win64"):
             candidates: List[int] = []
             if isinstance(target_expr, Global):
                 tgt = self.image.reloc_addends.get(target_expr.addr)
@@ -11061,7 +11692,7 @@ class Lifter:
                 if len(candidates) == 1:
                     target_addr = candidates[0]
                 else:
-                    if all(self._same_sysv_target(t, candidates[0])
+                    if all(self._same_indirect_target(t, candidates[0])
                            for t in candidates[1:]):
                         target_addr = candidates[0]
 
@@ -12632,20 +13263,22 @@ class Lifter:
         if m in ("cdq", "cqo", "cdqe", "cwde") and not ops:
             rax = self.regs.get("RAX") or self._read_reg("RAX", 64)
             if m == "cwde":
-                self.regs["RAX"] = Cast(arg=Cast(arg=rax, width=16, signed=True),
-                                        width=32, signed=True)
+                out.extend(self._store_reg_value(
+                    "RAX", Cast(arg=Cast(arg=rax, width=16, signed=True),
+                                width=32, signed=True)))
             elif m == "cdqe":
-                self.regs["RAX"] = Cast(arg=Cast(arg=rax, width=32, signed=True),
-                                        width=64, signed=True)
+                out.extend(self._store_reg_value(
+                    "RAX", Cast(arg=Cast(arg=rax, width=32, signed=True),
+                                width=64, signed=True)))
             elif m == "cdq":
                 wide = Cast(arg=Cast(arg=rax, width=32, signed=True), width=64, signed=True)
                 hi = Binary(">>", wide, Const(32, 64), 64)
-                self.regs["RAX"] = wide
-                self.regs["RDX"] = hi
+                out.extend(self._store_reg_value("RAX", wide))
+                out.extend(self._store_reg_value("RDX", hi))
                 self.cdq_form = (wide, hi, wide)
             else:
                 hi = Binary(">>", Cast(arg=rax, width=64, signed=True), Const(63, 64), 64)
-                self.regs["RDX"] = hi
+                out.extend(self._store_reg_value("RDX", hi))
                 dividend = Binary("|", Binary("<<", Cast(arg=hi, width=128, signed=True),
                                               Const(64, 128), 128),
                                   Cast(arg=rax, width=128, signed=True), 128)
@@ -15147,6 +15780,11 @@ class Lifter:
         rax_from_xmm = False
         used_rax = False
         wrote_rax = False
+        xmm0_from_gpr: Optional[str] = None
+        xmm0_reads_rax = False
+        post_call_rax_addr = -1
+        post_call_rax_copy = False
+        post_call_rax_int = False
         keep_derived_ops = {
             "add", "sub", "and", "or", "xor", "not", "neg", "inc", "dec",
             "shl", "shr", "sar", "sal", "rol", "ror", "btc", "btr", "bts",
@@ -15185,6 +15823,23 @@ class Lifter:
                 rax_int = False
                 rax_from_xmm = False
                 wrote_rax = False
+                xmm0_from_gpr = None
+                xmm0_reads_rax = False
+                post_call_rax_addr = ins.addr
+                post_call_rax_copy = False
+                post_call_rax_int = False
+                if ops and ops[0].kind == "imm":
+                    tgt = self._probe_local_target(ops[0].imm)
+                    syms = getattr(self.image, "symbols", {})
+                    if tgt is not None and (tgt in syms
+                                            or tgt in self.image.symbol_sizes):
+                        try:
+                            tstruct = self._probe_target_ret_struct(tgt)
+                            tfp = self._probe_target_ret_fp(tgt)
+                        except Exception:
+                            tstruct, tfp = "", 0
+                        if not tstruct and tfp not in (32, 64, 80, 128):
+                            post_call_rax_int = True
                 continue
             wrote_xmm = None
             if m in ("pcmpistrm", "pcmpestrm"):
@@ -15226,6 +15881,17 @@ class Lifter:
                     if last_xmm1 >= 0:
                         used_xmm1 = True
             wrote_rax = self._writes_reg_direct(ins, "RAX")
+            if post_call_rax_addr >= 0:
+                if wrote_rax:
+                    post_call_rax_addr = -1
+                    post_call_rax_copy = False
+                    post_call_rax_int = False
+                elif len(ops) >= 2 and ops[0].kind == "reg" \
+                        and ops[1].kind == "reg" \
+                        and canon_reg(ops[1].reg) == "RAX" \
+                        and canon_reg(ops[0].reg) in (
+                            "RBX", "RBP", "R12", "R13", "R14", "R15"):
+                    post_call_rax_copy = True
             if wrote_rax:
                 used_rax = False
             else:
@@ -15243,6 +15909,8 @@ class Lifter:
                             used_rax = True
             if wrote_xmm == "XMM0":
                 wrote_xmm0 = True
+                xmm0_from_gpr = None
+                xmm0_reads_rax = False
                 if (m in self._SSE64_DEST or m in self._SSE_COPY_DEST
                         or m in self._SSE_PACK64_DEST
                         or m in self._SSE_PACK_OP_DEST) \
@@ -15250,6 +15918,24 @@ class Lifter:
                     xmm0_64 = True
                     last_xmm0 = ins.addr
                     last_xmm0_mnem = m
+                    for op in ops[1:]:
+                        if op.kind == "reg" and op.reg \
+                                and canon_reg(op.reg) == "RAX":
+                            xmm0_reads_rax = True
+                        if op.kind == "mem" and op.mem is not None:
+                            if (op.mem.base
+                                    and canon_reg(op.mem.base) == "RAX") \
+                                    or (op.mem.index
+                                        and canon_reg(op.mem.index) == "RAX"):
+                                xmm0_reads_rax = True
+                    if len(ops) >= 2 and ops[0].kind == "reg" \
+                            and ops[1].kind == "reg" \
+                            and canon_reg(ops[0].reg) == "XMM0":
+                        srcr = canon_reg(ops[1].reg)
+                        if srcr in ("RAX", "RBX", "RCX", "RDX", "RSI",
+                                    "RDI", "RBP", "R8", "R9", "R10",
+                                    "R11", "R12", "R13", "R14", "R15"):
+                            xmm0_from_gpr = srcr
                 else:
                     xmm0_64 = False
                     last_xmm0 = -1
@@ -15284,6 +15970,15 @@ class Lifter:
                     rax_from_xmm = False
                     rax_int = True
                     last_rax = ins.addr
+        post_call_lane = (post_call_rax_addr >= 0
+                          and (post_call_rax_copy or post_call_rax_int)
+                          and xmm0_64 and not xmm0_reads_rax
+                          and xmm0_from_gpr != "RAX")
+        if post_call_lane:
+            rax_int = True
+            wrote_rax = True
+            last_rax = post_call_rax_addr
+            used_rax = False
         if all_insns is not None:
             if xmm0_64 and last_xmm0 >= 0 and not used_xmm0:
                 used_xmm0 = self._struct_reg_read_after(
@@ -15291,8 +15986,8 @@ class Lifter:
             if xmm1_64 and last_xmm1 >= 0 and not used_xmm1:
                 used_xmm1 = self._struct_reg_read_after(
                     all_insns, last_xmm1, "XMM1")
-            if (rax_int or rax_from_xmm) and last_rax >= 0 \
-                    and not used_rax:
+            if not post_call_lane and (rax_int or rax_from_xmm) \
+                    and last_rax >= 0 and not used_rax:
                 used_rax = self._struct_reg_read_after(
                     all_insns, last_rax, "RAX")
         kind = ""
@@ -15692,6 +16387,92 @@ class Lifter:
                     rets.append((bid, s))
         if not rets:
             return
+        # A function can forward both lanes of an aggregate-returning call
+        # through the XMM0 and RAX registers without touching them.  The call
+        # lowering split the result into a struct temporary and field stores;
+        # recognise that pair before the scalar return classifier runs, or the
+        # wrapper is emitted as double and its integer lane is lost.
+        cfg = getattr(self, "_cfg", None)
+
+        def block_assignment(bid, key):
+            lb = lifted.get(bid)
+            if lb is None:
+                return None
+            for st in reversed(lb.stmts):
+                if not isinstance(st, Assign):
+                    continue
+                dst = st.dst
+                if isinstance(dst, Var) and dst.key == key:
+                    return st.src
+                if isinstance(dst, Load) and isinstance(dst.addr, AddrOf) \
+                        and isinstance(dst.addr.target, Var) \
+                        and dst.addr.target.key == key:
+                    return st.src
+            return None
+
+        def field_source(expr, bid, depth=0):
+            if expr is None or depth > 12:
+                return None
+            if isinstance(expr, StructField):
+                return expr
+            key = None
+            if isinstance(expr, Var):
+                key = expr.key
+            elif isinstance(expr, Load) and isinstance(expr.addr, AddrOf) \
+                    and isinstance(expr.addr.target, Var):
+                key = expr.addr.target.key
+            if key is None:
+                return None
+            src = block_assignment(bid, key)
+            if src is not None:
+                return field_source(src, bid, depth + 1)
+            if cfg is None:
+                return None
+            blk = cfg.id_map.get(bid)
+            if blk is None or not blk.pred:
+                return None
+            resolved = []
+            for pid in blk.pred:
+                fs = field_source(expr, pid, depth + 1)
+                if fs is None:
+                    return None
+                resolved.append(fs)
+            first = resolved[0]
+            for fs in resolved[1:]:
+                if fs.base.key != first.base.key \
+                        or fs.field_name != first.field_name:
+                    return None
+            return first
+
+        for bid, s in rets:
+            if isinstance(s.value, (Call, StructMake)):
+                continue
+            stmts = lifted[bid].stmts
+            x0 = self._ret_xmm0_map.get(bid) or s.value
+            rax = self._ret_rax_map.get(bid)
+            fx = field_source(x0, bid)
+            fy = field_source(rax, bid)
+            if fx is None or fy is None:
+                continue
+            if not isinstance(fx.base, Var) or not isinstance(fy.base, Var) \
+                    or fx.base.key != fy.base.key:
+                continue
+            if fx.field_name != "x" or fy.field_name != "y":
+                continue
+            call_kind = ""
+            for other in lifted.values():
+                for st in other.stmts:
+                    if isinstance(st, Assign) and isinstance(st.dst, Var) \
+                            and st.dst.key == fx.base.key \
+                            and isinstance(st.src, Call) \
+                            and st.src.abi_struct in ("sse2", "sse_int"):
+                        call_kind = st.src.abi_struct
+                        break
+                if call_kind:
+                    break
+            if not call_kind:
+                continue
+            s.value = StructMake(kind=call_kind, fields=[fx, fy], width=128)
         agg_kind = ""
         agg_ok = True
         for _, s in rets:
@@ -16028,6 +16809,12 @@ class Lifter:
                 self._stack_arg_slots[off] = slot
                 self._stack_arg_rel[off] = off - start
                 var.is_param = True
+        if (is_read is True and self.abi.name == "sysv"
+                and start is not None and off >= start
+                and (off - start) % self.abi.stack_slot_size != 0):
+            slot = (off - start) // self.abi.stack_slot_size
+            if slot < MAX_STACK_PARAM_SLOTS:
+                self._stack_sub_offsets.add(off)
         return var
 
     def _stack_arg_start(self, mem: MemRef) -> Optional[int]:
@@ -16056,7 +16843,6 @@ class Lifter:
         """Name and register one incoming stack argument slot."""
         var.is_param = True
         var.name = f"a{slot + 1}"
-        var.key = f"stk:{slot}"
         self.params_used.add(slot)
         if width_bits:
             self._stack_param_widths[slot] = width_bits
@@ -16094,6 +16880,105 @@ class Lifter:
         var.is_param = True
         return var
 
+    @staticmethod
+    def _rewrite_stmt_vars(stmt: Stmt, mapping: Dict[str, Expr]) -> Stmt:
+        """Rewrite Var references inside one structured statement."""
+        rv = Lifter._replace_vars
+        if isinstance(stmt, Assign):
+            out = Assign(dst=rv(stmt.dst, mapping), src=rv(stmt.src, mapping))
+            w = getattr(stmt, "width", None)
+            if w is not None:
+                out.width = w
+            return out
+        if isinstance(stmt, CallStmt):
+            return CallStmt(call=rv(stmt.call, mapping),
+                            result=rv(stmt.result, mapping))
+        if isinstance(stmt, Return):
+            return Return(value=rv(stmt.value, mapping))
+        if isinstance(stmt, If):
+            return If(cond=rv(stmt.cond, mapping),
+                      then_body=[Lifter._rewrite_stmt_vars(s, mapping)
+                                 for s in stmt.then_body],
+                      else_body=[Lifter._rewrite_stmt_vars(s, mapping)
+                                 for s in stmt.else_body])
+        if isinstance(stmt, While):
+            return While(cond=rv(stmt.cond, mapping),
+                         body=[Lifter._rewrite_stmt_vars(s, mapping)
+                               for s in stmt.body],
+                         do_while=stmt.do_while)
+        if isinstance(stmt, For):
+            return For(init=(Lifter._rewrite_stmt_vars(stmt.init, mapping)
+                             if stmt.init is not None else None),
+                       cond=rv(stmt.cond, mapping),
+                       step=(Lifter._rewrite_stmt_vars(stmt.step, mapping)
+                             if stmt.step is not None else None),
+                       body=[Lifter._rewrite_stmt_vars(s, mapping)
+                             for s in stmt.body])
+        if isinstance(stmt, Switch):
+            return Switch(value=rv(stmt.value, mapping),
+                          cases=[(vals, [Lifter._rewrite_stmt_vars(s, mapping)
+                                         for s in body])
+                                 for vals, body in stmt.cases],
+                          default=[Lifter._rewrite_stmt_vars(s, mapping)
+                                   for s in stmt.default])
+        return stmt
+
+    def _shadow_stack_params_in_frame(self, lifted: Dict[int, LiftedBlock]) -> None:
+        """Copy incoming stack words into the indexed frame and read them there.
+
+        A frame-mode function accesses some locals through computed offsets.
+        Incoming SysV stack arguments live in that same frame address range, so
+        an indexed read (for example a float array inside a by-value struct on
+        the stack) would otherwise hit zeroed frame storage while direct reads
+        still used the formal parameter variable.  Keep the parameter in the
+        signature, copy its raw stack word into the frame at entry, and point
+        all body references at the frame slot so direct and indexed accesses
+        share one storage location.
+        """
+        if not lifted or not getattr(self, "_frame_array_size", 0):
+            return
+        if not self._stack_arg_offsets:
+            return
+        mapping: Dict[str, Expr] = {}
+        copy_inits: List[Stmt] = []
+        for off in sorted(self._stack_arg_offsets):
+            key = f"stk:{off}"
+            var = self.stackvars.get(key)
+            if var is None or not var.is_param:
+                continue
+            width = var.width or 64
+            if width > 128:
+                width = 128
+            shadow = Var(key=key, name="", width=width, is_param=False,
+                         struct_kind=var.struct_kind)
+            pvar = Var(key=f"param:{off}", name=var.name, width=width,
+                       is_param=True, struct_kind=var.struct_kind)
+            mapping[var.key] = shadow
+            if var.key != key:
+                mapping[key] = shadow
+            src = Load(addr=AddrOf(target=pvar), width=width, fp=False)
+            st = Assign(dst=shadow, src=src)
+            st.width = width
+            copy_inits.append(st)
+            self.stackvars[key] = shadow
+            # Incoming stack arguments live above the local frame; shadowing
+            # them into br_frame extends the array past fsize, so make sure
+            # the emitted array really covers every copied slot.
+            fidx = off - getattr(self, "_frame_array_origin", 0)
+            need = fidx + max(1, (width + 7) // 8)
+            if need > getattr(self, "_frame_array_size", 0):
+                self._frame_array_size = (need + 7) & ~7
+        if not mapping:
+            return
+        for lb in lifted.values():
+            lb.stmts[:] = [self._rewrite_stmt_vars(s, mapping)
+                           for s in lb.stmts]
+        if self._stack_alias_inits:
+            self._stack_alias_inits[:] = [
+                self._rewrite_stmt_vars(s, mapping)
+                for s in self._stack_alias_inits]
+        self._stack_alias_inits[:0] = copy_inits
+
     def _finalize_stack_args(self) -> None:
         """Assign SysV stack slots after all register arguments are known.
 
@@ -16102,17 +16987,19 @@ class Lifter:
         lift. SysV has no shadow space and its stack arguments continue after
         the registers actually used, which can only be counted at the end.
         """
-        if not self._stack_arg_offsets or self.abi.name != "sysv":
+        if self.abi.name != "sysv":
             return
+        if not self._stack_arg_offsets and not self._stack_sub_offsets:
+            return
+        arg_start = (self.abi.stack_arg_start_rbp
+                     if getattr(self, "_frame_uses_fp", False)
+                     else self.abi.stack_arg_start_rsp)
+        slot_size = self.abi.stack_slot_size or 8
         ld_starts: Set[int] = set()
         for off in self._stack_arg_offsets:
             var = self.stackvars.get(f"stk:{off}")
             if var is not None and var.width == X87_WIDTH:
                 ld_starts.add(off)
-        arg_start = (self.abi.stack_arg_start_rbp
-                     if getattr(self, "_frame_uses_fp", False)
-                     else self.abi.stack_arg_start_rsp)
-        slot_size = self.abi.stack_slot_size or 8
         for off in self._ld_stack_starts:
             if off < arg_start or (off - arg_start) % slot_size:
                 continue
@@ -16128,6 +17015,45 @@ class Lifter:
             var.width = X87_WIDTH
             self._fp_slot_keys.add(var.key)
             ld_starts.add(off)
+
+        def ensure_stack_slot_param(boff: int) -> Optional[Var]:
+            """Promote an aligned incoming stack slot referenced by a subfield."""
+            bvar = self.stackvars.get(f"stk:{boff}")
+            if bvar is None:
+                bvar = Var(key=f"stk:{boff}", name=f"v_{abs(boff):x}", width=64)
+                self.stackvars[f"stk:{boff}"] = bvar
+                self._stack_access[boff] = True
+            elif boff not in self._stack_arg_offsets:
+                if self._stack_access.get(boff) is False:
+                    return None
+                self._stack_access[boff] = True
+            if boff not in self._stack_arg_offsets:
+                self._stack_arg_offsets.add(boff)
+                self._stack_arg_slots[boff] = (boff - arg_start) // slot_size
+                self._stack_arg_rel[boff] = boff - arg_start
+                bvar.is_param = True
+            # A subfield may occupy bits above the naturally loaded scalar
+            # (for example the high half of a float stack slot).  Expand the
+            # base slot to the raw 64-bit stack word so alias extraction can
+            # see every bit; keeping it typed float/uint32 loses the upper half.
+            if self._stack_fp.pop(boff, None) is not None:
+                bvar.width = 64
+                self._fp_slot_keys.discard(bvar.key)
+            elif bvar.width != X87_WIDTH and boff not in self._stack_fp:
+                bvar.width = max(bvar.width or 64, 64)
+            return bvar
+
+        for off in sorted(self._stack_sub_offsets):
+            subvar = self.stackvars.get(f"stk:{off}")
+            if subvar is None or (subvar.width or 0) > 64:
+                continue
+            boff = arg_start + ((off - arg_start) // slot_size) * slot_size
+            if ensure_stack_slot_param(boff) is None:
+                continue
+            delta_bits = (off - boff) * 8
+            if delta_bits + (subvar.width or 64) > 64:
+                ensure_stack_slot_param(boff + slot_size)
+
         covered: Set[int] = set()
         for start in sorted(ld_starts):
             if start in covered:
@@ -16148,6 +17074,51 @@ class Lifter:
                         dst=var,
                         src=Call(target="br_f80_hi", args=[start_var],
                                  width=64)))
+
+        def slot_raw_bits(boff: int) -> Optional[Expr]:
+            bvar = self.stackvars.get(f"stk:{boff}")
+            if bvar is None:
+                return None
+            fpw = self._stack_fp.get(boff)
+            if fpw == 32:
+                bits = Call(target="br_f32_to_bits", args=[bvar], width=32)
+                return Cast(arg=bits, width=64, signed=False)
+            if fpw == 64:
+                return Call(target="br_f64_to_bits", args=[bvar], width=64)
+            if bvar.width == X87_WIDTH:
+                return None
+            if (bvar.width or 64) < 64:
+                return Cast(arg=bvar, width=64, signed=False)
+            return bvar
+
+        for off in sorted(self._stack_sub_offsets):
+            if off in covered:
+                continue
+            subvar = self.stackvars.get(f"stk:{off}")
+            if subvar is None or (subvar.width or 0) > 64:
+                continue
+            boff = arg_start + ((off - arg_start) // slot_size) * slot_size
+            base_bits = slot_raw_bits(boff)
+            if base_bits is None:
+                continue
+            width = subvar.width or 64
+            delta_bits = (off - boff) * 8
+            raw: Expr
+            if delta_bits + width <= 64:
+                raw = base_bits
+                if delta_bits:
+                    raw = Binary(">>", raw, Const(delta_bits, 64), 64)
+            else:
+                next_bits = slot_raw_bits(boff + slot_size)
+                if next_bits is None or delta_bits == 0:
+                    continue
+                lo = Binary(">>", base_bits, Const(delta_bits, 64), 64)
+                hi = Binary("<<", next_bits, Const(64 - delta_bits, 64), 64)
+                raw = Binary("|", lo, hi, 64)
+            src: Expr = raw
+            if width < 64:
+                src = Cast(arg=raw, width=width, signed=False)
+            self._stack_alias_inits.append(Assign(dst=subvar, src=src))
         effective = {off for off in self._stack_arg_offsets
                      if off not in covered}
         float_slots = {s for s in self.float_params if s >= 0}

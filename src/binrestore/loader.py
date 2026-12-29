@@ -409,6 +409,26 @@ def _pe_imports(blob: bytes, sections: List[Section], base: int, dirs, bits: int
             break
 
 
+def _pe_relocation_addends(image: Image) -> None:
+    """Record the pointer stored at each base relocation slot.
+
+    For PE images the relocated slot holds an absolute VA based on the
+    preferred image base, unlike ELF RELA files which store an addend.  The
+    lifter uses this map to recover function-pointer tables and conditional
+    table-base selects whose entries are base-relocated.
+    """
+    for va, rtype in image.relocs.items():
+        size = 8 if rtype == 10 else 4 if rtype == 3 else 0
+        if not size:
+            continue
+        raw = image.read(va, size)
+        if raw is None or len(raw) < size:
+            continue
+        value = struct.unpack_from("<Q" if size == 8 else "<I", raw)[0]
+        if value:
+            image.reloc_addends[va] = value
+
+
 def _pe_relocations(blob: bytes, sections: List[Section], base: int, dirs,
                     relocs: Dict[int, int], warnings: List[str]) -> None:
     """Walk the base relocation directory into a VA -> type map."""
@@ -536,6 +556,7 @@ def _load_pe_manual(path: str, blob: bytes, info: dict,
                 image.imports, warnings)
     _pe_relocations(blob, image.sections, base, info["dirs"],
                     image.relocs, warnings)
+    _pe_relocation_addends(image)
     if len(info["dirs"]) > 0 and info["dirs"][0][0]:
         warnings.append("export directory not recovered in fallback mode")
     return image
@@ -637,6 +658,7 @@ def _load_pe(path: str, strict: bool = False) -> Image:
         if not image.relocs:
             _pe_relocations(blob, image.sections, base, info["dirs"],
                             image.relocs, image.warnings)
+        _pe_relocation_addends(image)
 
         image.symbol_sizes = {
             va: max(0, nxt - va)

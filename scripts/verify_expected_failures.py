@@ -43,12 +43,20 @@ def build() -> None:
         "",
         "BR_EXPORT uint64_t br_two(uint64_t a) { return a + 2; }",
         "",
+        "#if defined(_WIN32)",
+        "int DllMainCRTStartup(void *h, unsigned r, void *p) "
+        "{ (void)h; (void)r; (void)p; return 1; }",
+        "#endif",
+        "",
     ]), encoding="utf-8")
     cc = find_cc("")
     cmd = cc.split()
+    extra = []
     if "ziglang" in cc and os.name == "nt":
         cmd += ["-target", "x86_64-windows-gnu"]
-    cmd += ["-O1", "-fPIC", "-shared", "-o", str(TARGET), str(source)]
+    if os.name == "nt":
+        extra = ["-nostdlib"]
+    cmd += ["-O0", "-fPIC", "-shared"] + extra + ["-o", str(TARGET), str(source)]
     proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(proc.stderr or proc.stdout or "compiler failed")

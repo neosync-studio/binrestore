@@ -116,6 +116,11 @@ EX u64 partial_slot(u64 a, u64 b) {
     }
     return t;
 }
+#if defined(_WIN32)
+int DllMainCRTStartup(void *a, unsigned b, void *c) {
+    (void)a; (void)b; (void)c; return 1;
+}
+#endif
 """
 
 EDGES = [0, 1, 2, 3, 7, 0x7F, 0x80, 0xFF, 0x7FFF, 0x8000, 0xFFFF,
@@ -190,7 +195,9 @@ def main() -> int:
     opts = ("-O0", "-O1", "-O2")
     for opt in opts:
         lib = OUT / ("orig_%s%s" % (opt[1:], ".dll" if os.name == "nt" else ".so"))
-        extra = ["-Wl,--export-all-symbols"] if os.name == "nt" else []
+        extra = (["-nostdlib", "-fno-sanitize=all",
+                  "-mno-stack-arg-probe", "-Wl,-e,DllMainCRTStartup"]
+                 if os.name == "nt" else [])
         cmd = cc_prefix() + ["-std=gnu11", opt, "-fno-stack-protector",
                              "-fno-builtin", "-fPIC", "-shared"] + extra + [
             "-o", str(lib), str(SRC)]
@@ -212,11 +219,11 @@ def main() -> int:
 
         sources = sorted(p for p in em.glob("*.c") if p.name != "compat.c")
         out_lib = em / ("emitted.dll" if os.name == "nt" else "emitted.so")
-        extra = ["-Wl,--export-all-symbols"] if os.name == "nt" else []
+        extra = (["-Wl,--export-all-symbols"] if os.name == "nt"
+                 else ["-Wl,--allow-multiple-definition"])
         comp = subprocess.run(
             cc_prefix() + ["-std=gnu11", "-O1", "-fPIC", "-shared"]
-            + extra + ["-Wl,--allow-multiple-definition",
-                       "-I", str(em), "-o", str(out_lib)]
+            + extra + ["-I", str(em), "-o", str(out_lib)]
             + [str(p) for p in sources],
             cwd=str(ROOT), capture_output=True, text=True)
         check("emitted compiles %s" % opt, comp.returncode == 0,

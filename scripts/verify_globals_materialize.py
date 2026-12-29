@@ -111,7 +111,13 @@ def link_recovered() -> subprocess.CompletedProcess:
     cmd = cc_prefix() + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O1",
                          "-shared", "-nostdlib"]
     if os.name == "nt":
-        cmd += ["-Wl,--export-all-symbols", "-Wl,-e,DllMain"]
+        entry = REC_DIR.parent / "dll_entry.c"
+        entry.write_text(
+            "int DllMainCRTStartup(void *h, unsigned r, void *p) "
+            "{ (void)h; (void)r; (void)p; return 1; }\n",
+            encoding="utf-8")
+        cmd += ["-Wl,--export-all-symbols", "-Wl,-e,DllMainCRTStartup"]
+        sources.append(entry)
     else:
         cmd += ["-fPIC"]
     cmd += ["-I", str(REC_DIR), "-o", str(RECOVERED)] + [str(p) for p in sources]

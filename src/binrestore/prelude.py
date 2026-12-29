@@ -107,9 +107,11 @@ PRELUDE = r"""/* binrestore_prelude.h -- helper definitions for code emitted by 
 #  pragma clang diagnostic ignored "-Wimplicit-function-declaration"
 #  pragma clang diagnostic ignored "-Wnull-dereference"
 #  pragma clang diagnostic ignored "-Winfinite-recursion"
+#  pragma clang diagnostic ignored "-Wbitwise-instead-of-logical"
 #endif
 
 typedef unsigned __int128 br_u128;
+typedef struct { uint64_t lo, hi; } br_stk128; /* align-8 16-byte stack argument */
 typedef unsigned char br_v16 __attribute__((vector_size(16)));
 typedef struct { double x; double y; } br_sse2;
 typedef struct { double x; uint64_t y; } br_sse_int;
@@ -227,12 +229,25 @@ static inline br_u128 br_frame_load(const void *p, unsigned n)
     return v;
 }
 
+/* GCC at -O2 can prove an unmodeled syscall path leaves a pointer at 0
+ * and then reports an inlined null store as -Wstringop-overflow. The path is
+ * already unreachable in recovered code; keep the byte-copy warning local
+ * so strict -Werror builds of generated libc helpers stay clean. Clang does
+ * not know -Wstringop-overflow, so the pragma must stay GCC-only or a strict
+ * clang -Werror build fails on -Wunknown-warning-option. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstringop-overflow"
+#endif
 static inline void br_frame_store(void *p, br_u128 v, unsigned n)
 {
     unsigned char *d = (unsigned char *)p;
     for (unsigned i = 0; i < n && i < 16; ++i)
         d[i] = (unsigned char)(v >> (8 * i));
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 /* The original code divides by a constant zero (it traps at run time). A
  * literal x / 0 is a compile error under -Werror, so the zero is loaded
