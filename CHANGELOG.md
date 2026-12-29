@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4.2] - 2026-12-30
+
+Pro Preview patch release. Research code, not a stable product.
+
+### Fixed
+- Source distribution completeness: MANIFEST.in now includes install.ps1,
+  requirements.txt, test_run.py, examples/*.c and the non-Python script
+  assets scripts/expected_failures.json, scripts/diff_corpus.c and
+  scripts/prelude_check.c alongside the Python verify scripts. The
+  0.5.4.1 sdist omitted these repository files, which made
+  verify_expected_failures.py fail with FileNotFoundError, broke
+  build_corpus.py, silently dropped the compile_gate.py whitelist and left
+  Windows users without install.ps1. The wheel was unaffected.
+
+### Verification
+- Rebuilt sdist from the fixed tree contains every tracked example, script
+  asset and top-level install file; verify_expected_failures.py passes
+  15 passed / 0 failed from the installed sdist tree, and build_corpus.py,
+  compile_gate.py, install.ps1, requirements.txt, test_run.py,
+  scripts/diff_corpus.c, scripts/prelude_check.c and examples/*.c are all
+  present. The wheel contents and selftest remain unchanged (38 passed /
+  0 failed), and all 98 scripts/verify_*.py plus libc strict O1/O2 compile
+  checks remain passing.
+
 ## [0.5.4.1] - 2026-12-30
 
 Pro Preview patch release. Research code, not a stable product.
