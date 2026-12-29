@@ -5,11 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.4] - 2026-12-25
+## [0.5.4.1] - 2026-12-30
 
-Pro Preview release. Research code, not a stable product.
+Pro Preview patch release. Research code, not a stable product.
 
 ### Fixed
+- Round forty-three strict-aliasing, CFG, aggregate-return, prelude and
+  self-call padding fixes uncovered by the follow-up full libc sweep:
+  generated frame accesses now go through byte-safe br_frame_load /
+  br_frame_store helpers instead of type-punned pointer casts; indirect
+  tail jmp instructions no longer synthesize a fallthrough edge into the
+  canary failure block; a noreturn call followed by alignment padding inside
+  the same block is still treated as noreturn, and common noreturn imports
+  such as __chk_fail, longjmp and C++ throw helpers are recognized;
+  _has_rbp_frame now rejects Win64 lea-rbp frames unless rbp is really used
+  as a memory base; indirect struct-field call targets and aggregate
+  passthrough returns resolve predecessors and raw mov [rip+slot] sources;
+  br_frame_store suppresses GCC's -Wstringop-overflow around unreachable
+  null stores; and self calls with fewer arguments than declared parameters
+  pad omitted br_v16 parameters with typed vector zeros instead of int
+  literals (fixes sub_3dd00.c and sub_f95b0.c). verify_round43_fixes.py
+  covers these paths with 27 checks and 0 failures, including strict
+  -Werror compilation, runtime differential dispatch at -O1/-O2
+  -fstack-protector-all, byte-helper unaligned access, __chk_fail CFG
+  recovery and stack-probe refusal. Full libc --all --min-size 0 now yields
+  3607 function files (96 dynamic-stack comment stubs) plus globals and
+  prelude, all 3608 C files compile with 0 failures under strict -Werror at
+  both -O1 and -O2.
+- Round forty-two self-call argument conversion fix: non-variable vector
+  expressions such as br_v16_from_bits(xmmN) passed to scalar or integer
+  parameters in a direct self call are now converted bit-exactly to double,
+  float or integer argument types, and an already vector-typed expression is
+  no longer double-wrapped for a br_v16 parameter. This restores strict
+  -Werror compilation for sub_dd620.c and sub_fcbc0.c in the full libc
+  sweep. verify_round42_fixes.py checks scalar, vector, integer and float
+  self-call argument conversions with strict compilation (7 checks, 0
+  failed).
 - Round forty-one SysV scalar/vector and vector-return ABI fixes uncovered
   by a strict compile sweep of the full libc: incoming XMM slots now keep a
   single consistent parameter representation when scalar double and 128-bit
@@ -217,6 +248,59 @@ Pro Preview release. Research code, not a stable product.
   three-operand imul no longer marks its destination as an incoming argument.
   verify_round15_fixes.py with BR_STACK_PROTECTOR=all passes 234 checks at
   each of -O0/-O1/-O2/-O3/-Os (1170 total, 0 failed).
+- Integer flag and condition-code modeling is fixed for memory-destination
+  arithmetic: ADD/SUB/INC/DEC/NEG keep OF, logical memory operations clear
+  stale OF, CMP/SUB setcc SF uses the subtraction result sign bit, signed
+  l/g/le/ge conditions use SF^OF and ZF for setcc/cmov/jcc, narrow zero tests
+  truncate operands before comparison, 64-bit CMP+SBB no longer folds into a
+  128-bit compare, and constant boolean NOT plus (x | nonzero) == 0 folding
+  are corrected without tautological-compare or unsigned-less-than-zero
+  warnings. verify_round40_fixes.py covers all sixteen setcc conditions,
+  conditional branches after register/memory arithmetic, XADD/CMPXCHG values
+  and flags, and BT/BTS/BTR/BTC negative memory offsets: 81896 checks per
+  variant at -O0/-O1/-O2/-Os/-O3 (409480 total), 0 failed.
+- Final pre-release ABI and stack-layout hardening: SysV stack parameters whose
+  recovered width is 128 bits now use an align-8 two-word br_stk128 struct
+  in generated signatures instead of unsigned __int128, whose 16-byte
+  alignment inserted an extra 8-byte pad before following stack arguments
+  and broke -fstack-protector-all sa_sb_mix; the body reconstructs a local
+  128-bit value from the incoming slot and counts the slot as 16 bytes.
+  Floating-return recovery keeps a normal XMM0 floating return when the
+  int-return loop candidate skips an XMM0-writing exit block, instead of
+  clearing the return width and misclassifying the function as a 128-bit
+  integer return (verify_elf_edge_semantics -O1 ret_float_copy). Register
+  read-before-write tracking now checks read sets before marking writes, so
+  read-modify-write SSE instructions such as addss xmm1,xmm0 count as reads
+  during loop return classification (round24/round25 regressions).
+  Shadowing incoming stack parameters into the inline br_frame array now
+  extends the frame size to cover every copied slot, preventing
+  out-of-bounds br_frame writes and stack-smashing failures in
+  -Os -fstack-protector-all aggregate-parameter functions
+  (round23 sum3/w3/fwds).
+
+### Verification
+- Round forty full-suite verification (2026-12-27):
+  verify_round40_fixes.py passed 409480 checks / 0 failures across
+  -O0/-O1/-O2/-Os/-O3; all 94 other scripts/verify_*.py exited 0 on the
+  final source state (95 verify scripts total); selftest 38/0; smoke
+  ALL OK (10/10); out/fuzz fuzz1-6 and fuzz8-13 all exited 0 with 0
+  mismatches and 0 -Werror failures.
+- Final 0.5.4.1 verification (2026-12-30): all 98 scripts/verify_*.py
+  passed with 0 failures (ALL_DONE, no FAIL_RC); selftest 38 passed / 0
+  failed; stress_round45 passed all 7 compiler variants (1120 checks,
+  bad=0); full libc --all --min-size 0 produced 3607 function files
+  (96 dynamic-stack comment stubs) plus globals and prelude, and all 3608
+  C files compiled with 0 failures under strict
+  gcc -std=gnu11 -O1/-O2 -Wall -Wextra -Werror
+  -Wno-builtin-declaration-mismatch; the clean Windows environment passed
+  31 compatible verify scripts, smoke ALL OK (10/10) and selftest
+  38 passed / 0 failed.
+
+## [0.5.4] - 2026-12-25
+
+Pro Preview release. Research code, not a stable product.
+
+### Fixed
 - SysV target argument, x87 return and mixed float/integer probes are cached
   across passes and across functions of one image. Recursive probing now has
   a 64-level depth cap and active-target guards; the 300-function libc sample
@@ -299,17 +383,6 @@ Pro Preview release. Research code, not a stable product.
   verify_loop_int_return.py, and documents it in docs/release-0.5.4.md;
   -O1 pr12 remains on the older double pointer path and is also noted.
 
-- Integer flag and condition-code modeling is fixed for memory-destination
-  arithmetic: ADD/SUB/INC/DEC/NEG keep OF, logical memory operations clear
-  stale OF, CMP/SUB setcc SF uses the subtraction result sign bit, signed
-  l/g/le/ge conditions use SF^OF and ZF for setcc/cmov/jcc, narrow zero tests
-  truncate operands before comparison, 64-bit CMP+SBB no longer folds into a
-  128-bit compare, and constant boolean NOT plus (x | nonzero) == 0 folding
-  are corrected without tautological-compare or unsigned-less-than-zero
-  warnings. verify_round40_fixes.py covers all sixteen setcc conditions,
-  conditional branches after register/memory arithmetic, XADD/CMPXCHG values
-  and flags, and BT/BTS/BTR/BTC negative memory offsets: 81896 checks per
-  variant at -O0/-O1/-O2/-Os/-O3 (409480 total), 0 failed.
 ### Verification
 - Linux x86-64 GCC Python 3.12: all 60 scripts/verify_*.py exited 0,
   including zig cross-compiled verify_abi.py (10/10, 144s),
@@ -398,13 +471,6 @@ Pro Preview release. Research code, not a stable product.
   seconds with 2638/2638 strict compiles; 384MB limit passed 3/3 in
   16.8-17.2 seconds and 192MB exited rc=1 with MemoryError in 5.3-5.4
   seconds in 3/3 runs.
-
-- Round forty full-suite verification (2026-12-27):
-  verify_round40_fixes.py passed 409480 checks / 0 failures across
-  -O0/-O1/-O2/-Os/-O3; all 94 other scripts/verify_*.py exited 0 on the
-  final source state (95 verify scripts total); selftest 38/0; smoke
-  ALL OK (10/10); out/fuzz fuzz1-6 and fuzz8-13 all exited 0 with 0
-  mismatches and 0 -Werror failures.
 
 ## [0.5.3.5] - 2026-12-24
 
