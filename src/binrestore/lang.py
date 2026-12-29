@@ -255,8 +255,11 @@ class BaseEmitter:
             return f"({text})" if parent_prec > prec else text
 
         if isinstance(e, Select):
+            cond = self.expr(e.cond, 0)
+            if isinstance(e.cond, (Binary, Select)):
+                cond = f"({cond})"
             text = "{c} ? {a} : {b}".format(
-                c=self.expr(e.cond, SELECT_PREC),
+                c=cond,
                 a=self.expr(e.a, SELECT_PREC),
                 b=self.expr(e.b, SELECT_PREC + 1),
             )

@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4.3] - 2026-12-30
+
+Pro Preview patch release. Research code, not a stable product.
+
+### Fixed
+- Select condition parenthesisation: the C emitter (src/binrestore/emit.py)
+  and the shared language emitter (src/binrestore/lang.py) now wrap composite
+  ternary conditions in parentheses, so a bitwise condition is emitted as
+  `(A | B) ? X : Y` rather than `A | B ? X : Y`. This prevents Clang 22
+  `-Wbitwise-conditional-parentheses` from failing strict `-Werror` builds
+  (reported on sub_180003790.c from the diff_corpus.dll compile gate). It
+  also parenthesises nested ternary conditions, which C requires for correct
+  grouping.
+- Source distribution completeness: MANIFEST.in now also includes .gitignore,
+  .github/workflows/ci.yml and docs/notepad-baseline.sha256. The 0.5.4.2
+  report overstated the archive as 224 files; tar listing is 200 entries
+  (190 files and 10 directories). The 0.5.4.3 archive contains 207 entries
+  (195 files and 12 directories), including every tracked repository file
+  present at the tagged release commit.
+
+### Verification
+- New scripts/verify_round46_fixes.py covers bitwise or/and/xor, logical and,
+  comparison and nested Select conditions through emit.py and lang.py (C and
+  Rust), and compiles the bitwise cases with gcc -Wall -Wextra -Werror:
+  21 checks, 0 failures.
+- Rebuilt sdist contains every tracked repository file except the release
+  note added after the tag, including install.ps1, requirements.txt,
+  test_run.py, examples/*.c, scripts/*.c, scripts/expected_failures.json,
+  docs/notepad-baseline.sha256 and .github/workflows/ci.yml.
+- All packaging checks from 0.5.4.2 remain passing:
+  verify_expected_failures.py 15 passed / 0 failed, build_corpus.py OK,
+  compile_gate.py small corpus 4 files / 0 failed, isolated sdist and wheel
+  selftest 38 passed / 0 failed.
+- On a Windows host with ziglang 0.17.1 (Clang 22), build_corpus.py produces
+  the 218624-byte diff_corpus.dll; compile_gate.py with its default 300
+  function limit reports 301 files, 0 failed (previously 1 failed at
+  sub_180003790.c). The generated condition now reads
+  `((...) | (...)) ? ... : ...`.
+
 ## [0.5.4.2] - 2026-12-30
 
 Pro Preview patch release. Research code, not a stable product.

@@ -851,8 +851,11 @@ class Emitter:
                      else Cast(arg=a, width=w, signed=True))
                 b = (b if isinstance(b, Cast) and b.signed and b.width >= w
                      else Cast(arg=b, width=w, signed=True))
+            cond = self.expr(e.cond, 0)
+            if isinstance(e.cond, (Binary, Select)):
+                cond = f"({cond})"
             text = "{c} ? {a} : {b}".format(
-                c=self.expr(e.cond, SELECT_PREC),
+                c=cond,
                 a=self.expr(a, SELECT_PREC),
                 b=self.expr(b, SELECT_PREC + 1),
             )
