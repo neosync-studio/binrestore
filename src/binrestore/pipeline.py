@@ -550,6 +550,18 @@ class Decompiler:
                 elif isinstance(s, While):
                     visit(s.cond)
                     scan(s.body)
+                elif isinstance(s, For):
+                    visit(s.cond)
+                    if s.init is not None:
+                        scan([s.init])
+                    if s.step is not None:
+                        scan([s.step])
+                    scan(s.body)
+                elif isinstance(s, Switch):
+                    visit(s.value)
+                    for _, case_body in s.cases:
+                        scan(case_body)
+                    scan(s.default)
 
         scan(body)
         return out

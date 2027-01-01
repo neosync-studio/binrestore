@@ -20,7 +20,8 @@ import urllib.request
 from typing import Dict, List, Optional, Set
 
 from .ir import (
-    Assign, Binary, CallStmt, Expr, If, Load, Return, Stmt, Var, While, walk_expr,
+    Assign, Binary, CallStmt, Expr, For, If, Load, Return, Stmt, Switch, Var,
+    While, walk_expr,
 )
 
 
@@ -53,6 +54,20 @@ def rename_locals(lf, body: List[Stmt]) -> None:
             elif isinstance(s, While):
                 visit(s.cond)
                 scan(s.body)
+            elif isinstance(s, For):
+                if isinstance(s.init, Assign):
+                    visit(s.init.dst)
+                    visit(s.init.src)
+                visit(s.cond)
+                if isinstance(s.step, Assign):
+                    visit(s.step.dst)
+                    visit(s.step.src)
+                scan(s.body)
+            elif isinstance(s, Switch):
+                visit(s.value)
+                for _, case_body in s.cases:
+                    scan(case_body)
+                scan(s.default)
 
     scan(body)
 
@@ -79,6 +94,12 @@ def _flatten(sts: List[Stmt]):
             yield from _flatten(s.else_body)
         elif isinstance(s, While):
             yield from _flatten(s.body)
+        elif isinstance(s, For):
+            yield from _flatten(s.body)
+        elif isinstance(s, Switch):
+            for _, case_body in s.cases:
+                yield from _flatten(case_body)
+            yield from _flatten(s.default)
 
 
 C_KEYWORDS = frozenset("""

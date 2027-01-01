@@ -12,7 +12,7 @@ The goal is not compilable code but readable pseudo C:
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, List, Mapping, Optional, Sequence
 
 from .ir import (
     AddrOf, Assign, AsmHint, Binary, Break, Call, CallStmt, Cast, Comment, Const,
@@ -34,7 +34,7 @@ PREC = {
     "*": 10, "/": 10, "%": 10,
 }
 UNARY_PREC = 11
-SELECT_PREC = 2
+SELECT_PREC = 0
 
 LIBRARY_NAMES = frozenset({
     "br_cpuid", "br_xgetbv", "br_fastfail",
@@ -1661,6 +1661,8 @@ def _flat(sts: List[Stmt]):
             yield from _flat(s.then_body)
             yield from _flat(s.else_body)
         elif isinstance(s, While):
+            yield from _flat(s.body)
+        elif isinstance(s, For):
             yield from _flat(s.body)
         elif isinstance(s, Switch):
             for _, body in s.cases:

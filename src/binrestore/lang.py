@@ -754,6 +754,8 @@ def _flat(sts: List[Stmt]):
             yield from _flat(s.else_body)
         elif isinstance(s, While):
             yield from _flat(s.body)
+        elif isinstance(s, For):
+            yield from _flat(s.body)
         elif isinstance(s, Switch):
             for _, b in s.cases:
                 yield from _flat(b)

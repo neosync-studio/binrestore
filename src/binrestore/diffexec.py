@@ -226,6 +226,7 @@ def screen(body: Sequence[Stmt], image: Image, fn=None) -> dict:
 
     def check_expr(e) -> None:
         """Reject the function when an expression touches memory we cannot model."""
+        nonlocal avoid_zero
         for node in walk_expr(e):
             if isinstance(node, Global):
                 allow_global(node)
