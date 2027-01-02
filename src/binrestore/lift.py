@@ -2745,11 +2745,16 @@ class Lifter:
             return reads, writes
         single = m in ("mul", "imul", "div", "idiv") and len(ops) == 1
         if single and m in ("mul", "imul"):
+            # Byte mul/imul writes AX only and leaves RDX untouched.
+            mul_regs = ("RAX",) if ops and ops[0].width == 8 else ("RAX", "RDX")
             reads.add("RAX")
-            writes.update(("RAX", "RDX"))
+            writes.update(mul_regs)
         elif single and m in ("div", "idiv"):
-            reads.update(("RAX", "RDX"))
-            writes.update(("RAX", "RDX"))
+            # div/idiv r/m8 divides AX by the byte operand; only r/m16+
+            # consumes the DX:AX / EDX:EAX / RDX:RAX high half.
+            div_regs = ("RAX",) if ops and ops[0].width == 8 else ("RAX", "RDX")
+            reads.update(div_regs)
+            writes.update(div_regs)
         elif m in ("cdq", "cqo"):
             reads.add("RAX")
             writes.add("RDX")
@@ -2942,14 +2947,18 @@ class Lifter:
                 elif r not in written:
                     out.add(r)
             if single and m in ("mul", "imul"):
+                mul_regs = ("RAX",) if insn.ops and insn.ops[0].width == 8 \
+                    else ("RAX", "RDX")
                 if "RAX" not in written:
                     out.add("RAX")
-                written.update(("RAX", "RDX"))
+                written.update(mul_regs)
             elif single and m in ("div", "idiv"):
-                for r in ("RAX", "RDX"):
+                div_regs = ("RAX",) if insn.ops and insn.ops[0].width == 8 \
+                    else ("RAX", "RDX")
+                for r in div_regs:
                     if r not in written:
                         out.add(r)
-                written.update(("RAX", "RDX"))
+                written.update(div_regs)
             elif m in ("cdq", "cqo"):
                 if "RAX" not in written:
                     out.add("RAX")
@@ -3020,10 +3029,12 @@ class Lifter:
             if single_mul:
                 if reg == "RAX":
                     return n
-                if reg == "RDX":
+                if reg == "RDX" and ops[0].width != 8:
                     return None
             elif m in ("div", "idiv") and len(ops) == 1:
-                if reg in ("RAX", "RDX"):
+                if reg == "RAX":
+                    return n
+                if reg == "RDX" and ops[0].width != 8:
                     return n
             elif m in ("cdq", "cqo"):
                 if reg == "RAX":
@@ -5458,9 +5469,11 @@ class Lifter:
                     if canon_reg(ops[0].reg) in ("RAX", "RDX"):
                         strong = True
                 elif m == "mul":
-                    strong = True
+                    if not (ops and ops[0].width == 8):
+                        strong = True
                 elif m == "imul" and len(ops) == 1:
-                    strong = True
+                    if not (ops and ops[0].width == 8):
+                        strong = True
                 elif m == "jmp" and ops and ops[0].kind == "imm":
                     tgt = ops[0].imm
                     nm = self.image.name_at(tgt) or ""
@@ -5476,7 +5489,8 @@ class Lifter:
                         if pa is not None \
                                 and self._probe_target_ret_128(pa):
                             strong = True
-                single_div = m in ("div", "idiv") and len(ops) == 1
+                single_div = (m in ("div", "idiv") and len(ops) == 1
+                              and bool(ops) and ops[0].width != 8)
                 reads = set(self._operand_read_regs(ops))
                 if ops and ops[0].kind == "reg" and m in self.READ_MODIFY:
                     reads.add(canon_reg(ops[0].reg))
@@ -5489,8 +5503,8 @@ class Lifter:
                     and ops[0].kind == "mem"
                 if implicit_pair:
                     saw_cmpxchg16b = True
-                writes_rdx = self._writes_reg_direct(ins, "RDX") \
-                    or implicit_pair
+                insn_writes = self._insn_reads_writes(ins)[1]
+                writes_rdx = "RDX" in insn_writes or implicit_pair
                 reads_rdx_copy = (
                     m in ("mov", "movzx", "movsx", "movsxd")
                     and len(ops) == 2
@@ -5512,7 +5526,7 @@ class Lifter:
                     # not the high half of a 128-bit return value.
                     wr_rdx = False
                     blk_tail = False
-                if self._writes_reg_direct(ins, "RAX") or implicit_pair:
+                if "RAX" in insn_writes or implicit_pair:
                     wr_rax = True
                 if writes_rdx and "fs:" not in (ins.op_str or "").lower():
                     wr_rdx = True
@@ -5651,14 +5665,19 @@ class Lifter:
                     if pa is not None and pa != addr \
                             and self._probe_target_ret_128(pa):
                         strong = True
-            single_div = m in ("div", "idiv") and len(ops) == 1
-            writes_rdx = self._writes_reg_direct(ins, "RDX")
+            single_div = (m in ("div", "idiv") and len(ops) == 1
+                          and bool(ops) and ops[0].width != 8)
+            # Calls clobber argument registers but are handled through the
+            # target-return probe above rather than as a direct write here.
+            insn_writes = set() if m == "call" \
+                else self._insn_reads_writes(ins)[1]
+            writes_rdx = "RDX" in insn_writes
             reads = set(self._operand_read_regs(ops))
             if ops and ops[0].kind == "reg" and m in self.READ_MODIFY:
                 reads.add(canon_reg(ops[0].reg))
             if "RDX" in reads and rdx_written and not writes_rdx:
                 rdx_consumed = True
-            if self._writes_reg_direct(ins, "RAX"):
+            if "RAX" in insn_writes:
                 saw_rax = True
             if writes_rdx:
                 saw_rdx = True
@@ -8025,7 +8044,7 @@ class Lifter:
                     and len(ops) == 1
                 reads: List[str] = []
                 if single_arith:
-                    if m in ("div", "idiv"):
+                    if m in ("div", "idiv") and ops[0].width != 8:
                         reads.append("RDX")
                     reads.extend(self._operand_read_regs(ops))
                 elif zeroing or m == "pop" or (
@@ -8107,7 +8126,13 @@ class Lifter:
                     if m == "call":
                         out_def = all_args
                     elif single_arith:
-                        out_def = defined | {"RAX", "RDX"}
+                        # Byte mul/imul/div/idiv writes AX only; RDX remains
+                        # an incoming value unless the function defines it.
+                        if m in ("mul", "imul", "div", "idiv") \
+                                and ops and ops[0].width == 8:
+                            out_def = defined | {"RAX"}
+                        else:
+                            out_def = defined | {"RAX", "RDX"}
                     elif m in ("cqo", "cdq", "cwd"):
                         out_def = defined | {"RDX"}
                     elif m in ("cdqe", "cwde"):
@@ -12414,6 +12439,11 @@ class Lifter:
                 return self._simplify(Binary(
                     "&", Binary(">>", e, b, w), Const(1, w), w))
 
+            def narrow(e: Expr) -> Expr:
+                if w < 64:
+                    return Cast(arg=e, width=w, signed=False)
+                return e
+
             old_carry = self.carry
             old_ovf = self.overflow
             if ops[2].kind == "imm":
@@ -12423,8 +12453,8 @@ class Lifter:
                     # left untouched.
                     self._shld_flags_done = True
                     return []
-                dst = self._read_operand(ops[0], insn)
-                src = self._read_operand(ops[1], insn)
+                dst = narrow(self._read_operand(ops[0], insn))
+                src = narrow(self._read_operand(ops[1], insn))
                 if m == "shld":
                     nv = self._simplify(Binary(
                         "|", Binary("<<", dst, Const(n, 64), w),
@@ -12448,8 +12478,8 @@ class Lifter:
                     self.overflow = Const(0, w)
                 return self._write_operand(ops[0], nv, insn)
             if ops[2].kind == "reg":
-                dst = self._read_operand(ops[0], insn)
-                src = self._read_operand(ops[1], insn)
+                dst = narrow(self._read_operand(ops[0], insn))
+                src = narrow(self._read_operand(ops[1], insn))
                 old_cmp = self.cmp
                 old_cmp_fp = self.cmp_fp
                 old_cmp_width = self.cmp_width or 64
@@ -12958,9 +12988,13 @@ class Lifter:
 
         if m in ("mul", "imul") and len(ops) == 1:
             w = ops[0].width or width
+            signed = (m == "imul")
             src = self._read_operand(ops[0], insn)
             rax = self.regs.get("RAX") or self._read_reg("RAX", w)
-            keys = {self._reg_var(r).key for r in ("RAX", "RDX") if r in self.materialize}
+            partial_regs = {r for r, pw in (("RAX", w in (8, 16)),
+                                            ("RDX", w == 16)) if pw}
+            keys = {self._reg_var(r).key for r in ("RAX", "RDX")
+                    if r in self.materialize or r in partial_regs}
             if self._mentions(rax, keys):
                 pinned_a = Var(key=f"tmp:mul_a:{insn.addr}",
                                name=f"mul_a_{insn.addr:x}", width=w)
@@ -12971,14 +13005,53 @@ class Lifter:
                                name=f"mul_b_{insn.addr:x}", width=w)
                 out.append(Assign(dst=pinned_b, src=self._simplify(src)))
                 src = pinned_b
-            out.extend(self._store_reg_value(
-                "RAX", self._simplify(Binary("*", rax, src, w))))
-            hi = Call(target=f"__mulhi_{'s' if m == 'imul' else 'u'}{w}",
-                      args=[self._simplify(rax), self._simplify(src)], width=w)
-            out.extend(self._store_reg_value("RDX", hi))
-            ovf = self._mul_overflow(rax, src,
-                                     self._simplify(Binary("*", rax, src, w)), w,
-                                     m == "imul")
+            if w == 8:
+                # AL * r/m8 produces the 16-bit AX result; bits 16-63 of RAX
+                # and all of RDX are preserved.
+                a8 = Cast(arg=rax, width=8, signed=signed)
+                b8 = Cast(arg=src, width=8, signed=signed)
+                a16 = Cast(arg=a8, width=16, signed=signed)
+                b16 = Cast(arg=b8, width=16, signed=signed)
+                prod16 = self._simplify(Binary("*", a16, b16, 16))
+                out.extend(self._store_partial("RAX", prod16, 16))
+                low8 = self._simplify(Cast(arg=prod16, width=8, signed=False))
+                ovf = self._mul_overflow(rax, src, low8, 8, signed)
+            elif w == 16:
+                # mulw/imulw write AX and DX and preserve bits 16-63 of
+                # RAX and RDX. Evaluate the product in a 64-bit C type so the
+                # 16-bit unsigned multiply cannot overflow a promoted int.
+                a16 = self._as_width(rax, 16, signed)
+                b16 = self._as_width(src, 16, signed)
+                prod = self._simplify(Binary("*", a16, b16, 64))
+                low16 = self._simplify(Cast(arg=prod, width=16,
+                                            signed=False))
+                hi = Call(target=f"__mulhi_{'s' if signed else 'u'}16",
+                          args=[a16, b16], width=16)
+                out.extend(self._store_partial("RAX", low16, 16))
+                out.extend(self._store_partial("RDX", hi, 16))
+                ovf = self._mul_overflow(rax, src, low16, 16, signed)
+            elif w == 32:
+                # mull/imull write EAX and EDX, zero-extending both to
+                # RAX and RDX. The 64-bit product only supplies the low half.
+                a32 = self._as_width(rax, 32, signed)
+                b32 = self._as_width(src, 32, signed)
+                prod = self._simplify(Binary("*", a32, b32, 64))
+                low32 = self._simplify(Cast(arg=prod, width=32,
+                                            signed=False))
+                hi = Call(target=f"__mulhi_{'s' if signed else 'u'}32",
+                          args=[a32, b32], width=32)
+                hi32 = self._simplify(Cast(arg=hi, width=32, signed=False))
+                out.extend(self._store_reg_value("RAX", low32))
+                out.extend(self._store_reg_value("RDX", hi32))
+                ovf = self._mul_overflow(rax, src, low32, 32, signed)
+            else:
+                out.extend(self._store_reg_value(
+                    "RAX", self._simplify(Binary("*", rax, src, w))))
+                hi = Call(target=f"__mulhi_{'s' if signed else 'u'}{w}",
+                          args=[self._simplify(rax), self._simplify(src)], width=w)
+                out.extend(self._store_reg_value("RDX", hi))
+                ovf = self._mul_overflow(
+                    rax, src, self._simplify(Binary("*", rax, src, w)), w, signed)
             self.cmp = None
             self.overflow = ovf
             self.carry = ovf
@@ -13197,7 +13270,16 @@ class Lifter:
             signed = (m == "idiv")
             divisor = Cast(arg=self._read_operand(ops[0], insn), width=w, signed=signed)
             rax = self.regs.get("RAX") or self._read_reg("RAX", w)
-            hi = self._simplify(self.regs.get("RDX"))
+            if w == 8:
+                hi = None
+            else:
+                hi = self.regs.get("RDX")
+                if hi is None:
+                    # RDX is an implicit input for DX:AX / EDX:EAX / RDX:RAX.
+                    # Reading it through _read_reg also marks the incoming
+                    # argument slot as used so the signature keeps a3.
+                    hi = self._read_reg("RDX", 64)
+                hi = self._simplify(hi)
             form = self.cdq_form
             dividend: Expr
             if w == 8:
@@ -13213,17 +13295,37 @@ class Lifter:
                     dw = 64
                 else:
                     dividend, dw = form[2], w * 2 if w < 64 else 128
-            elif hi is None or (isinstance(hi, Const) and hi.value == 0):
-                dividend, dw = rax, w
             else:
-                dw = w * 2
-                dividend = Binary(
-                    "|",
-                    Binary("<<", self._widen(hi, dw, signed), Const(w, 64), dw),
-                    self._widen(rax, dw, signed),
-                    dw,
-                )
-            keys = {self._reg_var(r).key for r in ("RAX", "RDX") if r in self.materialize}
+                # DX:AX / EDX:EAX / RDX:RAX are the only dividend bits the
+                # hardware reads.  Truncate both halves to the operand width
+                # before combining them, otherwise high bits from the full
+                # 64-bit register expressions leak into the quotient.
+                rax_w = self._simplify(Cast(
+                    arg=rax, width=w, signed=False))
+                hi_w = (None if hi is None else self._simplify(Cast(
+                    arg=hi, width=w, signed=False)))
+                if hi_w is None or (isinstance(hi_w, Const) and hi_w.value == 0):
+                    if signed and w < 64:
+                        # A zero high half makes the 2w-bit signed dividend
+                        # the positive value 0:low_w(rax), not a sign-extended
+                        # w-bit operand.
+                        dw = w * 2
+                        dividend = self._simplify(Cast(
+                            arg=rax_w, width=dw, signed=False))
+                    else:
+                        dividend, dw = rax_w, w
+                else:
+                    dw = w * 2
+                    dividend = Binary(
+                        "|",
+                        Binary("<<", self._widen(hi_w, dw, False),
+                               Const(w, 64), dw),
+                        self._widen(rax_w, dw, False),
+                        dw,
+                    )
+            partial_write = w < 32
+            keys = {self._reg_var(r).key for r in ("RAX", "RDX")
+                    if r in self.materialize or partial_write}
             if self._mentions(dividend, keys):
                 pinned = Var(key=f"tmp:dividend:{insn.addr}",
                              name=f"dividend_{insn.addr:x}", width=dw)
@@ -13249,12 +13351,22 @@ class Lifter:
                 rem = Cast(arg=rem, width=w, signed=(False if zext else signed))
             if w == 8:
                 # div/idiv r/m8 leaves AL=quotient, AH=remainder in AX and
-                # does not write RDX.
-                q16 = Cast(arg=quot, width=16, signed=False)
-                r16 = Cast(arg=rem, width=16, signed=False)
+                # does not write RDX.  Only AX is written: the upper half of
+                # RAX keeps its previous value.
+                q8 = Cast(arg=quot, width=8, signed=False)
+                r8 = Cast(arg=rem, width=8, signed=False)
+                q16 = Cast(arg=q8, width=16, signed=False)
+                r16 = Cast(arg=r8, width=16, signed=False)
                 packed = Binary("|", q16,
                                 Binary("<<", r16, Const(8, 16), 16), 16)
-                out.extend(self._store_reg_value("RAX", self._simplify(packed)))
+                out.extend(self._store_partial(
+                    "RAX", self._simplify(packed), 16))
+                return out
+            if w == 16:
+                # div/idiv r/m16 writes only AX and DX; bits 16-63 of RAX
+                # and RDX are preserved.
+                out.extend(self._store_partial("RAX", quot, 16))
+                out.extend(self._store_partial("RDX", rem, 16))
                 return out
             out.extend(self._store_reg_value("RAX", quot))
             out.extend(self._store_reg_value("RDX", rem))
