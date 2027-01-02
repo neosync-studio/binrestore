@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4.4] - 2027-01-02
+
+Pro Preview patch release. Research code, not a stable product.
+
+### Fixed
+- Round forty-seven Select and traversal fixes: Select now has the lowest C
+  emitter precedence, so ternary expressions are parenthesised as operands of
+  `||`, `&&` and struct-field bases; `diffexec.screen()` now reports IR-level
+  division guards through `avoid_zero`; For/Switch nodes are traversed by the
+  shared statement flatteners, local renaming, call collection and pipeline
+  scans; delayed annotations for `Sequence` in emit.py and `Tuple` in cfg.py
+  are fixed.
+- Round forty-eight arithmetic width fixes: byte `mul`/`imul` now writes only
+  AX and preserves RAX bits 16-63 plus all of RDX, while word forms write
+  AX/DX partially and dword forms zero-extend EAX/EDX into RAX/RDX. Byte and
+  word `div`/`idiv` preserve untouched upper bits; 16/32-bit forms truncate
+  both halves of DX:AX / EDX:EAX / RDX:RAX to the operand width before
+  dividing, and 8-bit division no longer consumes or defines RDX. Call-site
+  argument inference, implicit-definition scans and 128-bit return probes
+  follow the same width rules. 16/32-bit `shld`/`shrd` operands are narrowed
+  to their operand width for immediate and CL counts, including carry and
+  overflow calculations.
+
+### Verification
+- `scripts/verify_round47_fixes.py`: 34 checks, 0 failures.
+- `scripts/verify_round48_fixes.py`: 210 checks, 0 failures.
+- All 101 `scripts/verify_*.py` scripts pass on the release tree (three long
+  compile sweeps need more than 180 seconds on the Linux cloud host).
+- Packaging and installed-artifact checks are recorded in
+  `docs/release-0.5.4.4.md`.
+
 ## [0.5.4.3] - 2026-12-30
 
 Pro Preview patch release. Research code, not a stable product.
